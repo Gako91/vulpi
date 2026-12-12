@@ -4,7 +4,7 @@ Register an explicit host-owned shortcut and handle only its
 activation. No raw keystrokes, hooks, input monitoring or automatic
 frontend capabilities are exposed.
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {

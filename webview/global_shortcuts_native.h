@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int vulpi_shortcut_fn_index(const char *key) {
+    long n = strtol(key + 1, NULL, 10);
+    if (n < 1 || n > 11) return 0;
+    return (int)(n - 1);
+}
+
 #if defined(_WIN32)
 #include <windows.h>
 typedef struct {
@@ -23,7 +29,7 @@ static LRESULT CALLBACK vulpi_shortcut_wndproc(HWND window, UINT msg,
 static void *vulpi_shortcut_register(const char *key, int mask,
     const char *id, const char *description) {
     (void)id; (void)description;
-    UINT vk = key[1] ? VK_F1 + (UINT)atoi(key + 1) - 1 : (UINT)key[0];
+    UINT vk = key[1] ? VK_F1 + (UINT)vulpi_shortcut_fn_index(key) : (UINT)key[0];
     UINT mods = MOD_NOREPEAT | (mask & 1 ? MOD_CONTROL : 0) |
         (mask & 2 ? MOD_ALT : 0) | (mask & 4 ? MOD_SHIFT : 0) |
         (mask & 8 ? MOD_WIN : 0);
@@ -89,7 +95,7 @@ static UInt32 vulpi_shortcut_keycode(const char *key) {
         kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
         kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11
     };
-    if (key[1]) return functions[atoi(key + 1) - 1];
+    if (key[1]) return functions[vulpi_shortcut_fn_index(key)];
     if (key[0] >= '0' && key[0] <= '9') return digits[key[0] - '0'];
     return letters[key[0] - 'A'];
 }
