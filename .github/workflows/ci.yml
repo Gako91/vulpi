@@ -1,12 +1,16 @@
 name: CI
 on: [push, pull_request]
-permissions: contents: read
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: vlang/setup-v@v1.7
-        with: { version: '0.5.3', check-latest: false, stable: true }
+        with:
+          version: '0.5.3'
+          check-latest: false
+          stable: true
       - run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
       - run: ./bin/test
