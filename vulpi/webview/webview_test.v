@@ -104,6 +104,10 @@ fn test_create_without_display_returns_typed_error() {
 			mut view := create(Config{}) or {
 				$if linux || darwin {
 					assert err is NoDisplayError, 'expected NoDisplayError, got ${err}'
+				} $else $if windows {
+					// Windows has no DISPLAY contract; WebView2 creation
+					// fails with a typed BackendError when no runtime is present.
+					assert err is BackendError, 'expected BackendError, got ${err}'
 				} $else {
 					assert err is UnsupportedError, 'expected UnsupportedError, got ${err}'
 				}
@@ -113,6 +117,13 @@ fn test_create_without_display_returns_typed_error() {
 				// macOS runners have a live WindowServer even with DISPLAY
 				// cleared, so creation may succeed; close without run().
 				if mut view is DarwinWebView {
+					view.close()
+				}
+				return
+			} $else $if windows {
+				// Windows runners have a desktop and Evergreen runtime,
+				// so creation may succeed; close without run().
+				if mut view is WindowsWebView {
 					view.close()
 				}
 				return
@@ -183,6 +194,11 @@ fn test_bridge_noop_handler_is_safe() {
 	$if darwin {
 		unsafe {
 			on_darwin_script_message(nil, nil)
+		}
+	}
+	$if windows {
+		unsafe {
+			on_windows_script_message(nil, nil)
 		}
 	}
 	assert bridge_handler_name == 'vulpi'

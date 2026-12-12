@@ -39,6 +39,61 @@ jobs:
         run: |
           set -euo pipefail
           v -o "${RUNNER_TEMP}/vulpi-bridge-probe" examples/bridge-probe/
+  windows-webview:
+    name: windows webview (windows-2022)
+    runs-on: windows-2022
+    env:
+      VJOBS: '1'
+      WEBVIEW2_VERSION: '1.0.4370.26'
+      # SHA-256 of microsoft.web.webview2.1.0.4370.26.nupkg from nuget.org (recorded 2026-12-12).
+      WEBVIEW2_NUPKG_SHA256: '1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version: 'master'
+          check-latest: true
+          stable: false
+      # Fetch the pinned WebView2 SDK; do not vendor Microsoft binaries
+      # into git. LICENSE.txt stays inside the extracted SDK directory.
+      - name: Fetch pinned WebView2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:WEBVIEW2_VERSION
+          $dest = "vulpi/webview/thirdparty/webview2/$ver"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.web.webview2.$ver.nupkg"
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg" -OutFile $nupkg
+          $hash = (Get-FileHash $nupkg -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:WEBVIEW2_NUPKG_SHA256) { throw "WebView2 nupkg SHA-256 mismatch: $hash" }
+          $zip = Join-Path $env:RUNNER_TEMP "webview2.$ver.zip"
+          Copy-Item $nupkg $zip
+          Expand-Archive $zip -DestinationPath $dest -Force
+          if (-not (Test-Path (Join-Path $dest 'LICENSE.txt'))) { throw 'WebView2 LICENSE.txt missing after extract' }
+          if (-not (Test-Path (Join-Path $dest 'build/native/include/WebView2.h'))) { throw 'WebView2.h missing after extract' }
+      # Precompile the C++ shim (ADR 0007 step 0: prebuilt object + gcc, never tcc).
+      - name: Precompile WebView2 shim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inc = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
+          & g++ -std=c++17 -c vulpi/webview/webview_windows_shim.cpp -o vulpi/webview/webview_windows_shim.o -I $inc
+          if ($LASTEXITCODE -ne 0) { throw 'g++ shim precompile failed' }
+      # Build + unit tests only: never runs a GUI (no bridge-probe run, no run()).
+      - name: Test vulpi/webview on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & v -cc gcc test vulpi/webview/
+          if ($LASTEXITCODE -ne 0) { throw 'v test vulpi/webview failed' }
+      - name: Build bridge-probe example (link check only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'vulpi-bridge-probe.exe'
+          & v -cc gcc -o $out examples/bridge-probe/
+          if ($LASTEXITCODE -ne 0) { throw 'bridge-probe build failed' }
   compile:
     name: compile (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -57,12 +112,11 @@ jobs:
           stable: false
       # This job intentionally covers only platform-independent modules.
       # vulpi/webview and vulpi/window (the GUI backends, via vulpi/runtime
-      # and examples/minimal) are NOT built or tested here: Windows has
-      # no implemented webview backend yet (see
-      # vulpi/webview/webview_unsupported.v), and no GTK/WebKitGTK system
-      # packages are installed. The Linux `test` job exercises the Linux
-      # GUI backend via ./bin/test; the `darwin-webview` job above covers
-      # vulpi/webview and examples/bridge-probe on macOS (build + tests).
+      # and examples/minimal) are NOT built or tested here, and no
+      # GTK/WebKitGTK system packages are installed. The Linux `test` job
+      # exercises the Linux GUI backend via ./bin/test; the
+      # `darwin-webview` and `windows-webview` jobs above cover
+      # vulpi/webview and examples/bridge-probe on macOS/Windows.
       - name: Note skipped GUI backends
         shell: bash
         run: echo "Skipping vulpi/webview, vulpi/window, vulpi/runtime and examples (GUI backends) on ${{ matrix.os }}; compiling platform-independent modules only."

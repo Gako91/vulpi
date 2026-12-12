@@ -1,6 +1,6 @@
 # ADR 0007: Windows WebView2 backend plan
 
-Status: Proposed (research only, baseline `main@79f9b9f`; not implemented)
+Status: Implemented in code (Windows backend + C++ shim + windows-2022 CI build/test job); pending Windows CI platform verification (no local Windows host). SDK pinned 1.0.4370.26, nupkg SHA-256 `1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4`, fetched in CI (never vendored)
 
 Step 0 spike resolved on 2026-12-12: the manual `windows-spike.yml`
 workflow (run 48925800358, windows-2022, V 0.5.3) reported

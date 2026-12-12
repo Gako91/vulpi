@@ -19,3 +19,6 @@ examples/minimal/minimal
 
 # Local environment
 .env
+
+# WebView2 SDK fetched in CI (pinned 1.0.4370.26, Microsoft license; never vendored)
+/vulpi/webview/thirdparty/

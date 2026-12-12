@@ -50,6 +50,13 @@ fn main() {
 		} else {
 			panic('bridge-probe: Darwin backend required')
 		}
+	} $else $if windows {
+		if mut view is webview.WindowsWebView {
+			view.attach_bridge(mut router, perms, 'main', 'file://')
+			view.run()
+		} else {
+			panic('bridge-probe: Windows backend required')
+		}
 	} $else $if linux {
 		if mut view is webview.LinuxWebView {
 			view.attach_bridge(mut router, perms, 'main', 'file://')
