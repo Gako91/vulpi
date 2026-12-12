@@ -1,15 +1,17 @@
 // Command vulpi is the Vulpi command entry point.
 module main
 
+import os
+
 // ParsedArgs is the parsed command-line invocation for the vulpi command.
 pub struct ParsedArgs {
 pub:
 	// command is the subcommand name: doctor, info, capabilities, build,
-	// dev, check, or help.
+	// dev, check, bundle, or help.
 	command string
 	// json requests machine-readable output where the subcommand supports it.
 	json bool
-	// path is the optional project directory for build, dev, and check.
+	// path is the optional project directory for build, dev, check, and bundle.
 	// It defaults to the current directory.
 	path string = '.'
 }
@@ -17,7 +19,7 @@ pub:
 // parse_args parses arguments after the program name into a ParsedArgs.
 //
 // It accepts no arguments (help), a subcommand, and the --json flag in any
-// position. Build, dev, and check also accept one optional project path.
+// position. Build, dev, check, and bundle also accept one optional project path.
 // Unknown commands and unknown flags are errors.
 pub fn parse_args(args []string) !ParsedArgs {
 	mut command := ''
@@ -35,7 +37,7 @@ pub fn parse_args(args []string) !ParsedArgs {
 				}
 				command = 'help'
 			}
-			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check' {
+			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check', 'bundle' {
 				if command != '' {
 					return error('unexpected argument: ${arg}')
 				}
@@ -45,7 +47,7 @@ pub fn parse_args(args []string) !ParsedArgs {
 				if arg.starts_with('-') {
 					return error('unknown flag: ${arg}')
 				}
-				if command in ['build', 'dev', 'check'] && !has_path {
+				if command in ['build', 'dev', 'check', 'bundle'] && !has_path {
 					path = arg
 					has_path = true
 					continue
@@ -78,16 +80,17 @@ pub fn help_text() string {
 		'  build [path]  Build a project to target/release/<name>\n' +
 		'  dev [path]    Build a project, then run its binary\n' +
 		'  check [path]  Verify formatting and run project tests\n' +
+		'  bundle [path] Bundle a built project into target/bundle (run build first)\n' +
 		'  help          Print this help text\n' +
 		'\nFlags:\n' +
-		'  --json        Print machine-readable JSON (doctor, build, dev, check); dev --json prints the plan only\n' +
+		'  --json        Print machine-readable JSON (doctor, build, dev, check, bundle); dev/bundle --json prints the plan only\n' +
 		'  -h, --help    Print this help text\n'
 }
 
 // info_text returns framework information for the info command.
 pub fn info_text() string {
 	return 'name: vulpi\n' +
-		'version: 0.8.0\n' +
+		'version: 0.9.0\n' +
 		'license: MIT\n' +
 		'language: V (no Rust or Go core)\n' +
 		'maturity: pre-1.0; Linux CLI released, desktop backends in progress\n' +
@@ -163,6 +166,25 @@ pub fn run_cli(argv []string) int {
 			}
 			println('running ${plan.output}')
 			return run_exec_in(plan.project_dir, plan.run_cmd)
+		}
+		'bundle' {
+			plan := bundle_plan(parsed.path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.json {
+				println(bundle_plan_json(plan))
+				return 0
+			}
+			written := run_bundle_plan(plan) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			println('bundled ${plan.package_name} -> ${plan.output}')
+			for rel in written {
+				println(os.join_path(plan.project_dir, plan.output, rel))
+			}
+			return 0
 		}
 		'check' {
 			plan := check_plan(parsed.path) or {
