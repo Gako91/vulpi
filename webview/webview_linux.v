@@ -56,6 +56,8 @@ mut:
 	policy_handler_id u64
 	// delete_handler_id is the GLib signal id for delete-event.
 	delete_handler_id u64
+	// destroy_handler_id is the GLib signal id for destroy.
+	destroy_handler_id u64
 	// closed records whether `close` has released the window.
 	closed bool
 }
@@ -300,20 +302,23 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 			voidptr(on_linux_delete_event), voidptr(view_id), nil, 0)
 		C.gtk_window_set_title(window, cfg.title.str)
 		C.gtk_window_set_default_size(window, cfg.width, cfg.height)
-		C.gtk_container_add(window, view)
+		C.vulpi_gtk_menu_layout(window, view)
+		destroy_id := C.g_signal_connect_data(window, c'destroy',
+			voidptr(on_linux_window_destroy), voidptr(bridge_ctx), nil, 0)
 		if cfg.visible {
 			C.gtk_widget_show_all(window)
 		}
 		mut wv := LinuxWebView{
-			window:            window
-			view:              view
-			manager:           manager
-			cfg:               cfg
-			bridge_ctx:        bridge_ctx
-			view_id:           view_id
-			signal_handler_id: signal_id
-			policy_handler_id: policy_id
-			delete_handler_id: delete_id
+			window:             window
+			view:               view
+			manager:            manager
+			cfg:                cfg
+			bridge_ctx:         bridge_ctx
+			view_id:            view_id
+			signal_handler_id:  signal_id
+			policy_handler_id:  policy_id
+			delete_handler_id:  delete_id
+			destroy_handler_id: destroy_id
 		}
 		if cfg.url != '' {
 			wv.navigate(cfg.url) or {
@@ -322,6 +327,21 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 			}
 		}
 		return wv
+	}
+}
+
+// on_linux_window_destroy invalidates the borrowed handles and wakes
+// the GTK main loop when a user closes the window.
+fn on_linux_window_destroy(_window voidptr, user_data voidptr) {
+	unsafe {
+		if user_data != nil {
+			mut ctx := &BridgeContext(user_data)
+			ctx.native_closed = true
+			ctx.enabled = false
+		}
+		if C.gtk_main_level() > 0 {
+			C.gtk_main_quit()
+		}
 	}
 }
 
@@ -438,7 +458,7 @@ fn install_bridge(view voidptr, ctx &BridgeContext, cfg Config) !(voidptr, u64) 
 pub fn (wv LinuxWebView) navigate(url string) ! {
 	validate_url(url)!
 	assert_main_thread()!
-	if wv.closed || wv.view == nil {
+	if wv.closed || wv.view == nil || (wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed) {
 		return BackendError{
 			message: 'webview: navigate called on a closed webview'
 		}
@@ -469,7 +489,7 @@ pub fn (wv LinuxWebView) eval(js string) ! {
 		}
 	}
 	assert_main_thread()!
-	if wv.closed || wv.view == nil {
+	if wv.closed || wv.view == nil || (wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed) {
 		return BackendError{
 			message: 'webview: eval called on a closed webview'
 		}
@@ -539,7 +559,7 @@ pub fn (wv LinuxWebView) emit(event string, payload_json string) ! {
 // set_title sets the GTK window title. Main thread only.
 pub fn (wv LinuxWebView) set_title(title string) ! {
 	assert_main_thread()!
-	if wv.closed || wv.window == nil {
+	if wv.closed || wv.window == nil || (wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed) {
 		return BackendError{
 			message: 'webview: set_title called on a closed webview'
 		}
@@ -614,6 +634,9 @@ pub fn (mut wv LinuxWebView) close() {
 		if wv.window != nil && wv.delete_handler_id != 0 {
 			C.g_signal_handler_disconnect(wv.window, wv.delete_handler_id)
 		}
+		if wv.window != nil && wv.destroy_handler_id != 0 {
+			C.g_signal_handler_disconnect(wv.window, wv.destroy_handler_id)
+		}
 	}
 	mut reg := unsafe { g_linux_registry }
 	reg.mu.lock()
@@ -621,7 +644,7 @@ pub fn (mut wv LinuxWebView) close() {
 	reg.mu.unlock()
 	release_bridge_context(wv.view_id)
 	unsafe {
-		if wv.window != nil {
+		if wv.window != nil && (wv.bridge_ctx == nil || !wv.bridge_ctx.native_closed) {
 			C.gtk_widget_destroy(wv.window)
 		}
 	}
@@ -631,6 +654,7 @@ pub fn (mut wv LinuxWebView) close() {
 	wv.signal_handler_id = 0
 	wv.policy_handler_id = 0
 	wv.delete_handler_id = 0
+	wv.destroy_handler_id = 0
 	if mark_window_closed(wv.view_id) {
 		unsafe {
 			C.gtk_main_quit()
@@ -643,10 +667,61 @@ pub fn (mut wv LinuxWebView) close() {
 // It is not called by `create`, so headless callers and tests never
 // enter the GUI loop implicitly.
 pub fn (wv &LinuxWebView) run() {
-	if wv.closed || wv.window == nil {
+	if wv.closed || wv.window == nil || (wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed) {
 		return
 	}
 	unsafe {
 		C.gtk_main()
 	}
+}
+
+// run_tray starts the opt-in tray event loop for an existing webview.
+// The tray owns its resources only while this call blocks; the webview
+// remains owned by V and is closed on successful return.
+fn (mut wv LinuxWebView) run_tray(cfg TrayConfig) ! {
+	if wv.closed || wv.window == nil {
+		return BackendError{
+			message: 'webview: cannot run tray on a closed webview'
+		}
+	}
+	unsafe {
+		if wv.window != nil && wv.delete_handler_id != 0 {
+			C.g_signal_handler_disconnect(wv.window, wv.delete_handler_id)
+			wv.delete_handler_id = 0
+		}
+	}
+	result := unsafe { C.vulpi_linux_run_tray(wv.window, cfg.icon_name.str, cfg.tooltip.str) }
+	if result == 0 {
+		unsafe {
+			if wv.window != nil && wv.delete_handler_id == 0 {
+				wv.delete_handler_id = C.g_signal_connect_data(wv.window, c'delete-event',
+					voidptr(on_linux_delete_event), voidptr(wv.view_id), nil, 0)
+			}
+		}
+		return BackendError{
+			message: 'webview: could not create tray (missing themed icon, session bus setup failure, or active GTK main loop)'
+		}
+	}
+	if result == 2 {
+		// The native window was destroyed during the loop. Do not destroy
+		// its released handle again, but still clean up bridge/window state.
+		wv.closed = true
+		if wv.bridge_ctx != unsafe { nil } {
+			wv.bridge_ctx.enabled = false
+		}
+		mut reg := unsafe { g_linux_registry }
+		reg.mu.lock()
+		reg.guards.delete(wv.view_id)
+		reg.mu.unlock()
+		release_bridge_context(wv.view_id)
+		mark_window_closed(wv.view_id)
+		wv.window = unsafe { nil }
+		wv.view = unsafe { nil }
+		wv.manager = unsafe { nil }
+		wv.signal_handler_id = 0
+		wv.policy_handler_id = 0
+		wv.delete_handler_id = 0
+		return
+	}
+	wv.close()
 }
