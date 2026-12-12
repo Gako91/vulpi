@@ -2,6 +2,13 @@
 
 Status: Proposed (research only, baseline `main@79f9b9f`; not implemented)
 
+Step 0 spike resolved on 2026-12-12: the manual `darwin-spike.yml`
+workflow (run 48924674009, macos-15) reported `objc: PASS` and
+`plainc: PASS`. Textual Objective-C inclusion in V's generated
+translation unit works, so the shim will be written in real
+Objective-C (the preferred path below); the plain-C runtime shim
+remains a proven fallback.
+
 ## Context
 
 The Linux backend (`vulpi/webview/webview_linux.v`) satisfies
