@@ -83,6 +83,7 @@ pub fn supports(cap Capability) bool {
 // core of `supports`: `.unknown` and unimplemented mobile targets
 // (`.android`, `.ios`) fail closed, while every known desktop OS supports
 // the capabilities Vulpi is built on.
+// A true tray result does not guarantee an available desktop tray host.
 pub fn supports_on(os OS, cap Capability) bool {
 	return match os {
 		.linux, .macos, .windows { true }

@@ -438,6 +438,15 @@ jobs:
           if (Test-Path $link) { Remove-Item -Force $link }
           New-Item -ItemType Junction -Path $link -Target (Join-Path (Get-Location).Path 'vulpi') | Out-Null
 
+      - name: Install pinned V SQLite amalgamation (Windows)
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vRoot = Split-Path (Get-Command v).Source
+          & v -cc gcc run (Join-Path $vRoot 'vlib/db/sqlite/install_thirdparty_sqlite.vsh')
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned SQLite setup failed' }
+
       - name: Test platform-independent modules
         shell: bash
         run: |

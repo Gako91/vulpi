@@ -25,6 +25,8 @@ $if linux {
 	#include <gtk/gtk.h>
 	#include <webkit2/webkit2.h>
 	#include <string.h>
+	#include "@VMODROOT/tray_linux.h"
+	#include "@VMODROOT/menu_linux.h"
 }
 
 // memcpy copies `n` bytes from `src` to `dest`.
@@ -170,6 +172,22 @@ fn C.jsc_value_to_string(value voidptr) &char
 // the string returned by `jsc_value_to_string`.
 // Header evidence: glib-2.0/glib/gmem.h declares `void g_free(gpointer)`.
 fn C.g_free(mem voidptr)
+
+// gtk_main_level reports the nesting level of the GTK main loop.
+fn C.gtk_main_level() u32
+
+// vulpi_gtk_menu_layout prepares the window container for a menu bar and view.
+fn C.vulpi_gtk_menu_layout(window voidptr, view voidptr)
+
+// vulpi_gtk_menu_set installs or clears the GTK application menu bar.
+fn C.vulpi_gtk_menu_set(window voidptr, view voidptr, entries voidptr, count int) int
+
+// vulpi_gtk_menu_popup shows a GTK context menu at the pointer.
+fn C.vulpi_gtk_menu_popup(window voidptr, view voidptr, entries voidptr, count int) int
+
+// vulpi_linux_run_tray runs the GTK tray loop for a borrowed window.
+// 0 = setup failed, 1 = quit requested, 2 = window destroyed externally.
+fn C.vulpi_linux_run_tray(window voidptr, icon_name &char, tooltip &char) int
 
 // g_malloc allocates `n_bytes` from GLib's allocator.
 fn C.g_malloc(n_bytes u64) voidptr

@@ -7,19 +7,19 @@ $if windows {
 		if wv.closed || wv.handle == nil {
 			return error('webview: window is closed')
 		}
-		mut x := 0
-		mut y := 0
-		mut width := 0
-		mut height := 0
-		mut position := 0
+		mut x := i32(0)
+		mut y := i32(0)
+		mut width := i32(0)
+		mut height := i32(0)
+		mut position := i32(0)
 		if C.vulpi_wv2_bounds_get(wv.handle, &x, &y, &width, &height, &position) != 1 {
 			return error('webview: normal window bounds unavailable')
 		}
 		bounds := WindowBounds{
-			x:            x
-			y:            y
-			width:        width
-			height:       height
+			x:            int(x)
+			y:            int(y)
+			width:        int(width)
+			height:       int(height)
 			has_position: position != 0
 		}
 		bounds.validate()!

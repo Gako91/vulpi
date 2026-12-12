@@ -15,11 +15,15 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shlwapi.h>
+#include <cwchar>
 
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
+#include <utility>
 
 #include "WebView2.h"
 
@@ -87,6 +91,9 @@ struct VulpiWv2Handle {
     VulpiWv2NavCallback nav_cb = nullptr;
     void *ctx = nullptr;
     std::wstring bridge_script;
+    std::vector<std::string> menu_scripts;
+    HMENU pending_popup = nullptr;
+    std::vector<std::string> popup_scripts;
     int debug_flag = 0;
     int visible_flag = 1;
     int exit_on_last = 1;
@@ -95,6 +102,11 @@ struct VulpiWv2Handle {
     bool counted_closed = false;
     bool create_done = false;
     HRESULT create_hr = S_OK;
+    NOTIFYICONDATAW tray{};
+    bool tray_active = false;
+    bool tray_mode = false;
+    UINT taskbar_created = 0;
+    UINT_PTR tray_timer = 0;
 };
 
 struct VulpiWv2SchemeRequestCtx {
@@ -127,6 +139,119 @@ void update_bounds(VulpiWv2Handle *handle) {
     }
 }
 
+// Menu ids are one-based indices into the corresponding script array.
+// All captions and scripts are copied before returning across the C ABI.
+constexpr UINT kPopupMessage = WM_APP + 1;
+
+std::wstring literal_menu_label(const char *label) {
+    std::wstring wide = utf8_to_utf16(label);
+    std::wstring escaped;
+    for (wchar_t ch : wide) {
+        if (ch == L'&') escaped += L'&';
+        escaped += ch;
+    }
+    return escaped;
+}
+
+HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
+    bool application, std::vector<std::string> &scripts) {
+    HMENU root = application ? CreateMenu() : CreatePopupMenu();
+    if (root == nullptr) return nullptr;
+    std::vector<HMENU> parents(static_cast<size_t>(count), nullptr);
+    scripts.resize(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const VulpiMenuEntry &entry = entries[i];
+        HMENU parent = entry.parent < 0 ? root : parents[entry.parent];
+        UINT flags = entry.enabled ? MF_ENABLED : MF_GRAYED;
+        BOOL ok = FALSE;
+        if (entry.kind == 2) {
+            ok = AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
+        } else {
+            std::wstring label = literal_menu_label(entry.label);
+            if (entry.kind == 1) {
+                HMENU child = CreatePopupMenu();
+                if (child != nullptr) {
+                    ok = AppendMenuW(parent, flags | MF_POPUP,
+                        reinterpret_cast<UINT_PTR>(child), label.c_str());
+                    if (ok) parents[i] = child;
+                    else DestroyMenu(child);
+                }
+            } else {
+                ok = AppendMenuW(parent, flags | MF_STRING,
+                    static_cast<UINT_PTR>(i + 1), label.c_str());
+                if (ok && entry.enabled) scripts[i] = entry.script;
+            }
+        }
+        if (!ok) {
+            DestroyMenu(root); // recursively destroys attached submenus
+            return nullptr;
+        }
+    }
+    return root;
+}
+
+void dispatch_menu_action(VulpiWv2Handle *handle,
+    const std::vector<std::string> &scripts, UINT id) {
+    if (handle == nullptr || handle->closed || id == 0 || id > scripts.size()) return;
+    if (!scripts[id - 1].empty()) vulpi_wv2_eval(handle, scripts[id - 1].c_str());
+}
+
+void clear_pending_popup(VulpiWv2Handle *handle) {
+    if (handle->pending_popup != nullptr) DestroyMenu(handle->pending_popup);
+    handle->pending_popup = nullptr;
+    handle->popup_scripts.clear();
+}
+
+constexpr UINT kTrayMessage = WM_APP + 31;
+constexpr UINT_PTR kTrayTimer = 0x5654;
+
+void tray_show(VulpiWv2Handle *handle) {
+    if (!handle || !handle->hwnd || handle->closed) return;
+    ShowWindow(handle->hwnd, SW_RESTORE);
+    SetForegroundWindow(handle->hwnd);
+}
+
+void tray_remove(VulpiWv2Handle *handle) {
+    if (!handle) return;
+    if (handle->tray_active) Shell_NotifyIconW(NIM_DELETE, &handle->tray);
+    handle->tray_active = false;
+    if (handle->tray_timer && handle->hwnd)
+        KillTimer(handle->hwnd, handle->tray_timer);
+    handle->tray_timer = 0;
+    handle->tray_mode = false;
+}
+
+bool tray_add(VulpiWv2Handle *handle) {
+    handle->tray_active = Shell_NotifyIconW(NIM_ADD, &handle->tray) != FALSE;
+    if (handle->tray_active) {
+        handle->tray.uVersion = NOTIFYICON_VERSION_4;
+        // If version negotiation fails, keep legacy mouse notifications.
+        if (!Shell_NotifyIconW(NIM_SETVERSION, &handle->tray))
+            handle->tray.uVersion = 0;
+    }
+    return handle->tray_active;
+}
+
+void tray_menu(VulpiWv2Handle *handle) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Show");
+    AppendMenuW(menu, MF_STRING, 2, L"Quit");
+    POINT pt{};
+    GetCursorPos(&pt);
+    // A notification icon's menu must be foreground-owned and followed by WM_NULL.
+    SetForegroundWindow(handle->hwnd);
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY |
+        TPM_RIGHTBUTTON, pt.x, pt.y, 0, handle->hwnd, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(handle->hwnd, WM_NULL, 0, 0);
+    if (command == 1) tray_show(handle);
+    if (command == 2) {
+        handle->closed = true;
+        PostQuitMessage(0);
+    }
+}
+
 LRESULT CALLBACK vulpi_dispatch_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_VULPI_DISPATCH) {
         auto fn = reinterpret_cast<VulpiWv2DispatchFn>(wparam);
@@ -141,23 +266,84 @@ LRESULT CALLBACK vulpi_dispatch_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
 LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     VulpiWv2Handle *handle = handle_from_hwnd(hwnd);
+    if (handle && handle->tray_mode && handle->taskbar_created &&
+        msg == handle->taskbar_created) {
+        // Explorer restarted; the shell has discarded the old icon.
+        handle->tray_active = false;
+        if (!tray_add(handle)) tray_show(handle);
+        return 0;
+    }
     switch (msg) {
+        case WM_COMMAND:
+            if (handle != nullptr && HIWORD(wparam) == 0 && lparam == 0) {
+                dispatch_menu_action(handle, handle->menu_scripts, LOWORD(wparam));
+                return 0;
+            }
+            break;
+        case kPopupMessage:
+            if (handle != nullptr && !handle->closed && handle->pending_popup != nullptr) {
+                HMENU menu = handle->pending_popup;
+                handle->pending_popup = nullptr;
+                auto scripts = std::move(handle->popup_scripts);
+                POINT point{};
+                UINT chosen = 0;
+                if (GetCursorPos(&point)) {
+                    chosen = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY |
+                        TPM_RIGHTBUTTON, point.x, point.y, hwnd, nullptr);
+                }
+                DestroyMenu(menu);
+                // Tracking pumps messages. Resolve the owner again in case
+                // the window was closed while the popup was open.
+                if (IsWindow(hwnd)) dispatch_menu_action(handle_from_hwnd(hwnd), scripts, chosen);
+            }
+            return 0;
+        case kTrayMessage:
+            if (handle && handle->tray_active) {
+                const UINT event = LOWORD(lparam);
+                if (event == WM_LBUTTONUP || event == NIN_SELECT ||
+                    event == NIN_KEYSELECT) tray_show(handle);
+                if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU)
+                    tray_menu(handle);
+            }
+            return 0;
+        case WM_TIMER:
+            if (handle && handle->tray_mode && wparam == handle->tray_timer) {
+                // Recover if Explorer disappears before TaskbarCreated arrives.
+                if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                    handle->tray_active = false;
+                    if (!IsWindowVisible(hwnd)) tray_show(handle);
+                } else if (!handle->tray_active) {
+                    if (!tray_add(handle) && !IsWindowVisible(hwnd)) tray_show(handle);
+                }
+                return 0;
+            }
+            break;
         case WM_SIZE:
             update_bounds(handle);
             return 0;
         case WM_CLOSE:
+            if (handle && handle->tray_active &&
+                FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
             if (handle != nullptr) handle->closed = true;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
             if (handle != nullptr) {
+                tray_remove(handle);
+                clear_pending_popup(handle);
+                handle->menu_scripts.clear();
                 handle->closed = true;
+                handle->hwnd = nullptr;
                 vulpi_wv2_maybe_quit(handle);
             }
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 // --- COM event handlers (manual IUnknown refcounting, no WRL) ---
@@ -673,6 +859,9 @@ extern "C" void vulpi_wv2_destroy(void *handle_ptr) {
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr) return;
     handle->closed = true;
+    clear_pending_popup(handle);
+    tray_remove(handle);
+    // Disable the bridge before releasing anything it can reach.
     handle->callback = nullptr;
     handle->scheme_cb = nullptr;
     handle->nav_cb = nullptr;
@@ -775,6 +964,44 @@ extern "C" void vulpi_wv2_run(void *handle_ptr) {
     }
 }
 
+extern "C" int vulpi_wv2_menu_set(void *handle_ptr,
+    const VulpiMenuEntry *entries, int count) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
+    std::vector<std::string> scripts;
+    HMENU menu = count > 0 ? build_native_menu(entries, count, true, scripts) : nullptr;
+    if (count > 0 && menu == nullptr) return 0;
+    HMENU old = GetMenu(handle->hwnd);
+    if (!SetMenu(handle->hwnd, menu)) {
+        if (menu != nullptr) DestroyMenu(menu);
+        return 0;
+    }
+    if (old != nullptr) DestroyMenu(old);
+    handle->menu_scripts = std::move(scripts);
+    DrawMenuBar(handle->hwnd);
+    update_bounds(handle);
+    return 1;
+}
+
+extern "C" int vulpi_wv2_menu_popup(void *handle_ptr,
+    const VulpiMenuEntry *entries, int count) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd) ||
+        count <= 0 || handle->pending_popup != nullptr) return 0;
+    std::vector<std::string> scripts;
+    HMENU menu = build_native_menu(entries, count, false, scripts);
+    if (menu == nullptr) return 0;
+    handle->pending_popup = menu;
+    handle->popup_scripts = std::move(scripts);
+    // WebView2 disallows nested modal message loops from its callbacks.
+    // Track only after returning to the Win32 message loop.
+    if (!PostMessageW(handle->hwnd, kPopupMessage, 0, 0)) {
+        clear_pending_popup(handle);
+        return 0;
+    }
+    return 1;
+}
+
 extern "C" void vulpi_wv2_dispatch_main(VulpiWv2DispatchFn fn, void *data) {
     if (fn == nullptr) return;
     HWND target = g_dispatch_hwnd.load();
@@ -817,4 +1044,45 @@ extern "C" int vulpi_wv2_bounds_set(void *ptr, int x, int y, int w, int h, int p
     if (y + h > area.bottom) y = area.bottom - h;
     return SetWindowPos(handle->hwnd, nullptr, x, y, w, h,
         SWP_NOZORDER | SWP_NOACTIVATE) ? 1 : 0;
+}
+extern "C" int vulpi_wv2_run_tray(void *handle_ptr, const char *icon_name,
+                                  const char *tooltip) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (!handle || handle->closed || !handle->hwnd || handle->tray_mode)
+        return 0;
+    const std::wstring name = utf8_to_utf16(icon_name);
+    LPCWSTR resource = nullptr;
+    if (name == L"application-x-executable") resource = IDI_APPLICATION;
+    else if (name == L"dialog-information") resource = IDI_INFORMATION;
+    else if (name == L"dialog-warning") resource = IDI_WARNING;
+    else if (name == L"dialog-error") resource = IDI_ERROR;
+    if (!resource) return 0;
+    HICON icon = LoadIconW(nullptr, resource); // shared system icon; do not destroy
+    if (!icon) return 0;
+    handle->tray = {};
+    handle->tray.cbSize = sizeof(handle->tray);
+    handle->tray.hWnd = handle->hwnd;
+    handle->tray.uID = 1;
+    handle->tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    handle->tray.uCallbackMessage = kTrayMessage;
+    handle->tray.hIcon = icon;
+    const std::wstring tip = utf8_to_utf16(tooltip);
+    if (tip.empty()) return 0;
+    const size_t capacity = sizeof(handle->tray.szTip) / sizeof(wchar_t);
+    size_t length = tip.size() < capacity - 1 ? tip.size() : capacity - 1;
+    // Avoid leaving an unmatched UTF-16 high surrogate on truncation.
+    if (length && tip[length - 1] >= 0xd800 && tip[length - 1] <= 0xdbff) --length;
+    std::wmemcpy(handle->tray.szTip, tip.data(), length);
+    handle->tray.szTip[length] = L'\0';
+    handle->taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (!tray_add(handle)) return 0;
+    handle->tray_mode = true;
+    handle->tray_timer = SetTimer(handle->hwnd, kTrayTimer, 1000, nullptr);
+    if (!handle->tray_timer) {
+        tray_remove(handle);
+        return 0;
+    }
+    vulpi_wv2_run(handle);
+    tray_remove(handle);
+    return 1;
 }

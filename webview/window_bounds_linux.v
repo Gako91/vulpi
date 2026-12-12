@@ -6,19 +6,19 @@ pub fn (wv LinuxWebView) capture_bounds() !WindowBounds {
 	if wv.closed || wv.window == nil || !bounds_window_live(wv.view_id) {
 		return error('webview: window is closed')
 	}
-	mut x := 0
-	mut y := 0
-	mut width := 0
-	mut height := 0
-	mut position := 0
+	mut x := i32(0)
+	mut y := i32(0)
+	mut width := i32(0)
+	mut height := i32(0)
+	mut position := i32(0)
 	if C.vulpi_gtk_bounds_get(wv.window, &x, &y, &width, &height, &position) != 1 {
 		return error('webview: normal window bounds unavailable')
 	}
 	bounds := WindowBounds{
-		x:            x
-		y:            y
-		width:        width
-		height:       height
+		x:            int(x)
+		y:            int(y)
+		width:        int(width)
+		height:       int(height)
 		has_position: position != 0
 	}
 	bounds.validate()!

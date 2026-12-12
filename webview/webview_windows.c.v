@@ -20,7 +20,7 @@ $if windows {
 	fn C.vulpi_wv2_scheme_reply(req_ctx voidptr, status int, reason &char, mime_type &char, csp &char, body voidptr, body_len int)
 
 	// vulpi_wv2_create builds the Win32 window and WebView2 controller.
-	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, debug int, visible int, exit_on_last int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &int) voidptr
+	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, debug int, visible int, exit_on_last int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &i32) voidptr
 
 	// vulpi_wv2_destroy closes the controller/window and releases the handle.
 	fn C.vulpi_wv2_destroy(handle voidptr)
@@ -54,6 +54,15 @@ $if windows {
 
 	// vulpi_wv2_run runs the Win32 message loop until close.
 	fn C.vulpi_wv2_run(handle voidptr)
+
+	// vulpi_wv2_menu_set installs or clears the Win32 menu bar.
+	fn C.vulpi_wv2_menu_set(handle voidptr, entries voidptr, count int) int
+
+	// vulpi_wv2_menu_popup queues a Win32 context menu at the pointer.
+	fn C.vulpi_wv2_menu_popup(handle voidptr, entries voidptr, count int) int
+
+	// vulpi_wv2_run_tray runs the native tray loop; 0 means setup failed.
+	fn C.vulpi_wv2_run_tray(handle voidptr, icon_name &char, tooltip &char) int
 
 	// vulpi_wv2_dispatch_main posts `cb(data)` to the main-thread message loop.
 	fn C.vulpi_wv2_dispatch_main(cb voidptr, data voidptr)

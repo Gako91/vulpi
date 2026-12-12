@@ -1,7 +1,7 @@
 // Native normal-window geometry and persistent state helpers.
 module webview
 
-import json
+import x.json2
 import vulpi.plugins.storage
 
 // WindowBounds stores normal (not maximized or minimized) window geometry.
@@ -80,12 +80,12 @@ pub fn restore_window_bounds(view WebView, bounds WindowBounds) ! {
 // save_window_bounds persists a validated geometry snapshot in an app-owned store.
 pub fn save_window_bounds(store storage.Store, key string, bounds WindowBounds) ! {
 	bounds.validate()!
-	store.set(key, json.encode(bounds))!
+	store.set(key, json2.encode(bounds))!
 }
 
 // load_window_bounds loads and validates a previously saved snapshot.
 pub fn load_window_bounds(store storage.Store, key string) !WindowBounds {
-	bounds := json.decode(WindowBounds, store.get(key)!)!
+	bounds := json2.decode[WindowBounds](store.get(key)!)!
 	bounds.validate()!
 	return bounds
 }

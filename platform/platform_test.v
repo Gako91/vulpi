@@ -11,6 +11,7 @@ fn test_supports_on_known_os() {
 		assert supports_on(os, .webview)
 		assert supports_on(os, .multi_window)
 		assert supports_on(os, .tray)
+		require_on(os, .tray)!
 	}
 }
 
@@ -27,7 +28,7 @@ fn test_unsupported_capability_on_unknown_os() {
 fn test_require_on_supported_os() {
 	require_on(.linux, .webview)!
 	require_on(.macos, .multi_window)!
-	require_on(.windows, .tray)!
+	require_on(.linux, .tray)!
 }
 
 fn test_webview_engine_for_each_os() {
