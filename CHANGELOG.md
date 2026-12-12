@@ -10,6 +10,10 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
   crash when running WebKitGTK applications via `v run main.v`
   (`webview/boehm_fork_linux.h`, `webview_linux.v`, and menu lifecycle updates),
   plus replaced deprecated `usize` with `uint` for `-prod` builds.
+- **IPC Binary, Channel & Window Title Fixes (`#33`):** Preserved `invokeBinary`
+  metadata in `fs.write_bytes`, fixed structured `ChannelFrame` JSON payload
+  encoding, added `window.set_title` to `plugins/adapters/window_host.v`, and
+  expanded adapter/codegen coverage to 81 `CommandSpecs`.
 
 ### Added
 
@@ -26,7 +30,7 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
     DNS-rebinding protections).
   - Process confinement (`plugins/confinement`, `ADR-0011`: Linux Landlock +
     Seccomp-BPF, macOS Seatbelt, Windows Job Objects).
-  - New official non-reserved plugins (`opener`, `idle`, `paths`), 80-command
+  - New official non-reserved plugins (`opener`, `idle`, `paths`), 81-command
     adapter/TS codegen coverage (`plugins/adapters/dez_adapters.v`), bundler
     enhancements, `vulpi migrate` updates, and migration guides
     (`docs/migrations/dez-to-vulpi.md`, `docs/migrations/tauri-to-vulpi.md`).
