@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vulpi native menus</title>
+<h1>Native menus</h1>
+<p>Select an item from File, or right-click here for the context menu.</p>
+<p id="result" aria-live="polite">No selection yet.</p>
+<script>
+const result = document.getElementById('result');
+window.__vulpi__.listen('menu:action', id => {
+  result.textContent = 'Selected: ' + id;
+});
+window.addEventListener('contextmenu', async event => {
+  event.preventDefault();
+  try {
+    await window.__vulpi__.invoke('example.context_menu', '');
+  } catch (error) {
+    result.textContent = error.message;
+  }
+});
+</script>
