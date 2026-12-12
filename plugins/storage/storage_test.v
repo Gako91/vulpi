@@ -88,6 +88,43 @@ fn test_validate_key_denies_traversal() {
 	assert !os.exists(escape)
 }
 
+// test_symlink_escape_denied covers resolved-path containment via the
+// scoped fs: an entry file that is a symlink to a file outside the
+// root must be rejected for get, set, and delete, the outside file
+// must stay unchanged, and normal in-root keys must still work.
+fn test_symlink_escape_denied() {
+	$if !windows {
+		root := make_test_root('symlink')
+		outside := os.join_path(os.temp_dir(), 'vulpi_plugins_storage_outside_${os.getpid()}')
+		os.rmdir_all(outside) or {}
+		defer { os.rmdir_all(root) or {} }
+		defer { os.rmdir_all(outside) or {} }
+		os.mkdir_all(outside)!
+		outside_file := os.join_path(outside, 'escape.json')
+		os.write_file(outside_file, '"outside"')!
+		store := new_store(root)!
+		store.set('theme', 'dark')!
+		assert store.get('theme')! == 'dark'
+		os.mkdir_all(root)!
+		os.symlink(outside_file, os.join_path(root, 'escape.json'))!
+		store.get('escape') or {
+			store.set('escape', 'pwned') or {
+				store.delete('escape') or {
+					assert os.read_file(outside_file)! == '"outside"'
+					assert !store.has('escape')
+					store.set('after', 'still works')!
+					assert store.get('after')! == 'still works'
+					assert store.list()! == ['after', 'theme']
+					return
+				}
+				assert false, 'expected symlink delete to be denied'
+			}
+			assert false, 'expected symlink set to be denied'
+		}
+		assert false, 'expected symlink get to be denied'
+	}
+}
+
 // test_new_store_denies_empty_root covers empty-root denial.
 fn test_new_store_denies_empty_root() {
 	new_store('  ') or {
