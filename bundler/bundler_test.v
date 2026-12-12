@@ -409,6 +409,148 @@ fn test_materialize_windows_bundle_missing_loader() {
 	assert false, 'expected missing loader to be denied'
 }
 
+// test_macos_bundle_plan_with_icon covers the icon plan shape.
+fn test_macos_bundle_plan_with_icon() {
+	plan := valid_config().macos_bundle_plan()!
+	assert plan == ['My-app.app/Contents/MacOS/my-app', 'My-app.app/Contents/Info.plist',
+		'My-app.app/Contents/Resources/my-app.png']
+	for file in plan {
+		assert !file.starts_with('/')
+		assert !file.contains('..')
+	}
+}
+
+// test_macos_bundle_plan_without_icon covers the icon-free plan.
+fn test_macos_bundle_plan_without_icon() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	plan := cfg.macos_bundle_plan()!
+	assert plan == ['Tool.app/Contents/MacOS/tool', 'Tool.app/Contents/Info.plist']
+}
+
+// test_info_plist_contents covers plist generation.
+fn test_info_plist_contents() {
+	plist := valid_config().info_plist()!
+	assert plist.starts_with('<?xml version="1.0" encoding="UTF-8"?>\n')
+	assert plist.contains('<plist version="1.0">')
+	assert plist.contains('<key>CFBundleName</key>')
+	assert plist.contains('<string>My-app</string>')
+	assert plist.contains('<key>CFBundleExecutable</key>')
+	assert plist.contains('<string>my-app</string>')
+	assert plist.contains('<key>CFBundleIdentifier</key>')
+	assert plist.contains('<string>dev.vulpi.my-app</string>')
+	assert plist.contains('<key>CFBundleShortVersionString</key>')
+	assert plist.contains('<string>1.2.3</string>')
+	assert plist.contains('<key>CFBundlePackageType</key>')
+	assert plist.contains('<string>APPL</string>')
+	assert plist.contains('<key>CFBundleIconFile</key>')
+	assert plist.contains('<string>my-app.png</string>')
+	assert plist.ends_with('</plist>\n')
+}
+
+// test_info_plist_without_icon covers icon omission in the plist.
+fn test_info_plist_without_icon() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	plist := cfg.info_plist()!
+	assert !plist.contains('CFBundleIconFile')
+	assert plist.contains('<string>Tool</string>')
+	assert plist.contains('<string>dev.vulpi.tool</string>')
+}
+
+// test_info_plist_escapes_values covers XML escaping: the icon
+// basename is the one plist value a valid config can make
+// contain markup characters.
+fn test_info_plist_escapes_values() {
+	cfg := PackageConfig{
+		name:    'app'
+		version: '1.0.0'
+		binary:  'app'
+		icon:    'assets/a&<b>.png'
+	}
+	plist := cfg.info_plist()!
+	assert plist.contains('<string>a&amp;&lt;b&gt;.png</string>')
+	assert !plist.contains('<string>a&<b>.png</string>')
+}
+
+// test_materialize_macos_bundle_writes_files covers the happy
+// path: binary copied byte-for-byte into Contents/MacOS and made
+// executable, Info.plist written, icon copied into Resources.
+fn test_materialize_macos_bundle_writes_files() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-macos-happy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'binary-bytes')!
+	os.write_file(os.join_path(src, 'assets', 'my-app.png'), 'icon-bytes')!
+	cfg := valid_config()
+	written := cfg.materialize_macos_bundle(src, out)!
+	assert written == cfg.macos_bundle_plan()!
+	bin_out := os.join_path(out, 'My-app.app', 'Contents', 'MacOS', 'my-app')
+	assert os.read_file(bin_out)! == 'binary-bytes'
+	$if !windows {
+		assert os.is_executable(bin_out)
+	}
+	plist := os.read_file(os.join_path(out, 'My-app.app', 'Contents', 'Info.plist'))!
+	assert plist == cfg.info_plist()!
+	assert os.read_file(os.join_path(out, 'My-app.app', 'Contents', 'Resources', 'my-app.png'))! == 'icon-bytes'
+}
+
+// test_materialize_macos_bundle_without_icon covers the icon-free
+// path: exactly the binary and Info.plist are written.
+fn test_materialize_macos_bundle_without_icon() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-macos-no-icon')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'dist', 'tool'), 'tool-bytes')!
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	written := cfg.materialize_macos_bundle(src, out)!
+	assert written == ['Tool.app/Contents/MacOS/tool', 'Tool.app/Contents/Info.plist']
+	assert os.read_file(os.join_path(out, 'Tool.app', 'Contents', 'MacOS', 'tool'))! == 'tool-bytes'
+	assert !os.exists(os.join_path(out, 'Tool.app', 'Contents', 'Resources'))
+}
+
+// test_materialize_macos_bundle_missing_binary covers the denial
+// path: a missing binary errors and writes nothing.
+fn test_materialize_macos_bundle_missing_binary() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-macos-missing')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(src)!
+	cfg := valid_config()
+	cfg.materialize_macos_bundle(src, out) or {
+		assert err.msg().contains('does not exist')
+		assert !os.exists(os.join_path(out, 'My-app.app', 'Contents', 'Info.plist'))
+		assert !os.exists(out)
+		return
+	}
+	assert false, 'expected missing binary to be denied'
+}
+
 // test_bundle_plan_rejects_invalid_config covers validation
 // being applied before planning.
 fn test_bundle_plan_rejects_invalid_config() {

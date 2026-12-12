@@ -1,8 +1,9 @@
-// Module vulpi.bundler provides bundle planning and Linux and
-// Windows bundle materialization for Vulpi. It validates a
-// package description, renders a Linux desktop entry, returns
-// the relative files a bundle contains, and can copy those
-// files into an output directory. It never executes an installer.
+// Module vulpi.bundler provides bundle planning and Linux,
+// Windows, and macOS bundle materialization for Vulpi. It
+// validates a package description, renders a Linux desktop
+// entry and a macOS Info.plist, returns the relative files a
+// bundle contains, and can copy those files into an output
+// directory. It never executes an installer.
 module bundler
 
 import os
@@ -187,6 +188,114 @@ pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir s
 		written << rel
 	}
 	return written
+}
+
+// macos_bundle_plan returns the relative destination files a
+// macOS `.app` bundle for the package would contain, in install
+// order. It always contains the executable as
+// `<Name>.app/Contents/MacOS/<name>` and the property list as
+// `<Name>.app/Contents/Info.plist`, where `<Name>` is the
+// package name with its first letter uppercased and `<name>` is
+// the package name as-is, and it contains the icon as
+// `<Name>.app/Contents/Resources/<iconbase>` only when an icon
+// is configured. The configuration is validated first. No files
+// are created.
+pub fn (c PackageConfig) macos_bundle_plan() ![]string {
+	c.validate()!
+	app := '${macos_display_name(c.name)}.app'
+	mut plan := []string{}
+	plan << '${app}/Contents/MacOS/${c.name}'
+	plan << '${app}/Contents/Info.plist'
+	if c.icon != '' {
+		plan << '${app}/Contents/Resources/${base_name(c.icon)}'
+	}
+	return plan
+}
+
+// info_plist returns the text of a valid macOS `Info.plist` for
+// the package. All rendered values are XML-escaped. The
+// `CFBundleIconFile` entry is present only when an icon is
+// configured. The configuration is validated first, so an
+// invalid configuration never produces a plist.
+pub fn (c PackageConfig) info_plist() !string {
+	c.validate()!
+	mut lines := []string{}
+	lines << '<?xml version="1.0" encoding="UTF-8"?>'
+	lines << '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+	lines << '<plist version="1.0">'
+	lines << '<dict>'
+	lines << '\t<key>CFBundleName</key>'
+	lines << '\t<string>${xml_escape(macos_display_name(c.name))}</string>'
+	lines << '\t<key>CFBundleExecutable</key>'
+	lines << '\t<string>${xml_escape(c.name)}</string>'
+	lines << '\t<key>CFBundleIdentifier</key>'
+	lines << '\t<string>${xml_escape('dev.vulpi.' + c.name)}</string>'
+	lines << '\t<key>CFBundleShortVersionString</key>'
+	lines << '\t<string>${xml_escape(c.version)}</string>'
+	lines << '\t<key>CFBundlePackageType</key>'
+	lines << '\t<string>APPL</string>'
+	if c.icon != '' {
+		lines << '\t<key>CFBundleIconFile</key>'
+		lines << '\t<string>${xml_escape(base_name(c.icon))}</string>'
+	}
+	lines << '</dict>'
+	lines << '</plist>'
+	return lines.join('\n') + '\n'
+}
+
+// materialize_macos_bundle writes the macOS `.app` bundle into
+// `out_dir`, copying the binary and, when configured, the icon
+// from `source_dir` and writing the Info.plist. It returns the
+// written relative paths in macOS bundle plan order. The binary
+// and icon sources must exist before any file is written, so a
+// missing source never leaves a partial bundle that looks
+// complete. Destination paths come only from the validated
+// configuration, so they cannot escape `out_dir`.
+pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir string) ![]string {
+	plan := c.macos_bundle_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	plist := c.info_plist()!
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel.ends_with('/Info.plist') {
+			os.write_file(dest, plist)!
+		} else if rel.contains('/Contents/MacOS/') {
+			os.cp(bin_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		} else {
+			os.cp(icon_src, dest)!
+		}
+		written << rel
+	}
+	return written
+}
+
+// macos_display_name returns `name` with its first letter
+// uppercased. The name is validated before this is called, so
+// it starts with a lowercase ASCII letter.
+fn macos_display_name(name string) string {
+	if name == '' {
+		return name
+	}
+	return name[..1].to_upper() + name[1..]
+}
+
+// xml_escape escapes a value for use in XML text content.
+fn xml_escape(value string) string {
+	mut escaped := value.replace('&', '&amp;')
+	escaped = escaped.replace('<', '&lt;')
+	escaped = escaped.replace('>', '&gt;')
+	escaped = escaped.replace('"', '&quot;')
+	escaped = escaped.replace("'", '&apos;')
+	return escaped
 }
 
 // windows_exe_name returns the Windows executable file name for
