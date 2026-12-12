@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export VJOBS="${VJOBS:-1}"
-v fmt -verify vulpi cmd examples
-for m in capabilities ipc platform window runtime webview plugins updater bundler; do v test "vulpi/$m/"; done
+v fmt -verify bundler capabilities ipc platform runtime updater webview window plugins cmd examples
+for m in capabilities ipc platform window runtime webview plugins updater bundler; do v test "$m/"; done
 v test cmd/vulpi/
 v -o /tmp/vulpi-cli-test cmd/vulpi/
 v -o /tmp/vulpi-minimal-test examples/minimal/

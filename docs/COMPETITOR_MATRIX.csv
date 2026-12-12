@@ -1,7 +1,7 @@
 feature,competitor_support,platform,vulpi_status,priority,owner,acceptance,evidence
 system-webview,Tauri/Wails/Neutralino yes,all,implemented-linux P0 vulpi,webview tests pass,docs/adr/0002
-typed-ipc,Tauri invoke,all,implemented P0 vulpi,ipc tests pass,vulpi/ipc
-capabilities-deny-default,Tauri v2,all,implemented P0 vulpi,capabilities tests pass,vulpi/capabilities
+typed-ipc,Tauri invoke,all,implemented P0 vulpi,ipc tests pass,ipc
+capabilities-deny-default,Tauri v2,all,implemented P0 vulpi,capabilities tests pass,capabilities
 signed-updater,Tauri plugin,all,not-started P0 updater,verify signature before install,
 bundler,Tauri/Electron,all,not-started P0 bundler,real installer install/launch test,
 js-sdk,Tauri/Electron,web,not-started P0 js,typed invoke in browser test,

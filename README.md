@@ -45,37 +45,66 @@ observations, not yet exact pins enforced by CI:
 Exact dependency pins will be recorded per module as implementation lands,
 following the standards in [AGENTS.md](AGENTS.md).
 
+## Installing
+
+The repository root is the `vulpi` module (root `v.mod`, name `vulpi`),
+so it installs directly:
+
+```bash
+v install --git https://github.com/vulpi-apps/vulpi
+```
+
+That makes `import vulpi.ipc`, `import vulpi.platform`, and the other
+`vulpi.*` modules available. Alternatively, link the repository root
+itself (not a `vulpi/` subdirectory) as `~/.vmodules/vulpi`:
+
+```bash
+ln -s /path/to/vulpi ~/.vmodules/vulpi
+```
+
+Breaking change: existing `~/.vmodules/vulpi` links that pointed at the
+old nested `vulpi/` directory inside the checkout must be re-pointed at
+the repository root, or replaced by `v install --git` above.
+
 ## Repository layout
 
-There is intentionally **no `v.mod` at the repository root**. Each
-submodule carries its own `v.mod`, following the V `~/.vmodules` layout,
-so the directory path is the import path. For example, placing or linking
-this repository's `vulpi/` directory under `~/.vmodules/vulpi/` makes
-`vulpi.platform` import the code in `vulpi/platform/`.
+The root `v.mod` declares module `vulpi`; each module directory at the
+repository root is a submodule. Each submodule also keeps its own
+`v.mod` (needed for `@VMODROOT` in the webview `.c.v` files), with a
+`name` matching its import path.
 
 ```text
 .
+├── v.mod                 # root module: name 'vulpi'
 ├── cmd/
-│   └── vulpi/            # vulpi command entry point (skeleton)
+│   └── vulpi/            # vulpi command entry point
 ├── docs/
 │   └── adr/              # Architecture Decision Records
 ├── examples/
-│   └── minimal/          # Minimal example application (skeleton)
-└── vulpi/                # Importable V modules (import path prefix: vulpi.)
-    ├── capabilities/     # vulpi.capabilities — deny-by-default capability model
-    ├── ipc/              # vulpi.ipc — typed IPC between web UI and V
-    ├── platform/         # vulpi.platform — OS platform abstraction
-    ├── runtime/          # vulpi.runtime — application runtime and lifecycle
-    ├── webview/          # vulpi.webview — system webview bindings
-    └── window/           # vulpi.window — native window management
+│   ├── bridge-probe/     # Bridge dispatch probe
+│   └── minimal/          # Minimal example application
+├── capabilities/         # vulpi.capabilities — deny-by-default capability model
+├── ipc/                  # vulpi.ipc — typed IPC between web UI and V
+├── platform/             # vulpi.platform — OS platform abstraction
+├── plugins/              # vulpi.plugins (+ fs/log/osinfo/storage/i18n/http/adapters)
+├── runtime/              # vulpi.runtime — application runtime and lifecycle
+├── updater/              # vulpi.updater
+├── bundler/              # vulpi.bundler
+├── webview/              # vulpi.webview — system webview bindings
+└── window/               # vulpi.window — native window management
 ```
 
-Each `vulpi/<name>/` directory contains:
+Each `<name>/` directory contains:
 
 - `v.mod` — module manifest; its `name` matches the import path
   (for example `vulpi.platform`).
 - `<name>.v` — module implementation with documented public APIs.
 - `<name>_test.v` — unit tests. Run `bin/test` for the full gate.
+
+Note: in-repo examples resolve `vulpi.*` because V resolves the parent
+module from the checkout when the checkout directory is named `vulpi`
+(as in CI). A checkout under a different name needs the install or the
+`~/.vmodules/vulpi` link above.
 
 ## Website
 

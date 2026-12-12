@@ -1,8 +1,11 @@
-// Module vulpi.bundler provides bundle planning for Vulpi.
-// It validates a package description, renders a Linux desktop
-// entry, and returns the relative files a bundle would contain.
-// It never executes an installer or writes to the filesystem.
+// Module vulpi.bundler provides bundle planning and Linux
+// bundle materialization for Vulpi. It validates a package
+// description, renders a Linux desktop entry, returns the
+// relative files a bundle contains, and can copy those files
+// into an output directory. It never executes an installer.
 module bundler
+
+import os
 
 // PackageConfig describes an application package to bundle.
 pub struct PackageConfig {
@@ -93,6 +96,55 @@ pub fn (c PackageConfig) bundle_plan() ![]string {
 		plan << 'share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
 	}
 	return plan
+}
+
+// materialize_bundle writes the bundle into `out_dir`, copying
+// the binary and optional icon from `source_dir` and writing the
+// desktop entry. It returns the written relative paths in bundle
+// plan order. The binary and icon sources must exist before any
+// file is written, so a missing source never leaves a partial
+// bundle that looks complete. The copied binary is made
+// executable. Destination paths come only from the validated
+// configuration, so they cannot escape `out_dir`.
+pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) ![]string {
+	plan := c.bundle_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	entry := c.desktop_entry()!
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel.starts_with('bin/') {
+			os.cp(bin_src, dest)!
+			os.chmod(dest, 0o755)!
+		} else if rel.ends_with('.desktop') {
+			os.write_file(dest, entry)!
+		} else {
+			os.cp(icon_src, dest)!
+		}
+		written << rel
+	}
+	return written
+}
+
+// resolve_bundle_source finds a configured source file inside
+// `source_dir`: first at its configured relative path, then by
+// basename directly in `source_dir`. This lets callers pass
+// either a project tree or a flat build-output directory.
+fn resolve_bundle_source(source_dir string, field string, rel string) !string {
+	full := os.join_path(source_dir, rel)
+	if os.is_file(full) {
+		return full
+	}
+	flat := os.join_path(source_dir, base_name(rel))
+	if flat != full && os.is_file(flat) {
+		return flat
+	}
+	return error('bundle ${field} source "${full}" does not exist')
 }
 
 // is_valid_name reports whether `name` is a safe package name.
