@@ -378,16 +378,23 @@ pub fn (c PackageConfig) build_tar_gz(source_dir string, out_dir string) !string
 			c.name, 'dist'), 'share/${c.name}/dist')!
 	}
 	os.mkdir_all(out_dir)!
-	archive_path := os.join_path(out_dir, c.tar_gz_file_name()!)
+	file_name := c.tar_gz_file_name()!
+	abs_out_dir := os.abs_path(out_dir)
+	archive_path := os.join_path(abs_out_dir, file_name)
 	if os.exists(archive_path) {
 		os.rm(archive_path)!
 	}
 	epoch := c.effective_epoch()
+	prev_dir := os.getwd()
+	os.chdir(abs_out_dir)!
+	defer {
+		os.chdir(prev_dir) or {}
+	}
 	mut res := os.exec([tar_bin, '--sort=name', '--mtime=@${epoch}', '--owner=0', '--group=0',
-		'--numeric-owner', '-czf', archive_path, '-C', stage_root, c.name])
+		'--numeric-owner', '-czf', file_name, '-C', 'tar-stage', c.name])
 	if res.exit_code != 0 {
-		// BSD/macOS tar fallback without GNU-specific flags
-		res = os.exec([tar_bin, '-czf', archive_path, '-C', stage_root, c.name])
+		// BSD/macOS/Windows tar fallback without GNU-specific flags
+		res = os.exec([tar_bin, '-czf', file_name, '-C', 'tar-stage', c.name])
 	}
 	if res.exit_code != 0 {
 		if os.exists(archive_path) {
