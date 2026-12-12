@@ -90,13 +90,14 @@ fn ensure_linux_protocol_registered() {
 		reg.mu.unlock()
 		return
 	}
-	reg.scheme_registered = true
-	reg.mu.unlock()
 	unsafe {
 		ctx := C.webkit_web_context_get_default()
 		if ctx == nil {
+			reg.mu.unlock()
 			return
 		}
+		reg.scheme_registered = true
+		reg.mu.unlock()
 		C.webkit_web_context_register_uri_scheme(ctx, c'vulpi',
 			voidptr(on_linux_uri_scheme), nil, nil)
 		sec := C.webkit_web_context_get_security_manager(ctx)
@@ -142,7 +143,22 @@ fn on_linux_uri_scheme(request voidptr, _user_data voidptr) {
 		} else {
 			stream = C.g_memory_input_stream_new_from_data(nil, 0, nil)
 		}
+		if stream == nil {
+			quark := C.g_quark_from_static_string(c'vulpi-protocol')
+			gerr := C.g_error_new_literal(quark, 500, c'failed to create response stream')
+			C.webkit_uri_scheme_request_finish_error(request, gerr)
+			C.g_error_free(gerr)
+			return
+		}
 		scheme_resp := C.webkit_uri_scheme_response_new(stream, i64(body_len))
+		if scheme_resp == nil {
+			C.g_object_unref(stream)
+			quark := C.g_quark_from_static_string(c'vulpi-protocol')
+			gerr := C.g_error_new_literal(quark, 500, c'failed to create scheme response')
+			C.webkit_uri_scheme_request_finish_error(request, gerr)
+			C.g_error_free(gerr)
+			return
+		}
 		C.webkit_uri_scheme_response_set_status(scheme_resp, u32(resp.status),
 			resp.reason.str)
 		C.webkit_uri_scheme_response_set_content_type(scheme_resp, resp.mime_type.str)
@@ -228,7 +244,9 @@ fn on_linux_delete_event(_widget voidptr, _event voidptr, user_data voidptr) boo
 	release_bridge_context(view_id)
 	if mark_window_closed(view_id) {
 		unsafe {
-			C.gtk_main_quit()
+			if C.gtk_main_level() > 0 {
+				C.gtk_main_quit()
+			}
 		}
 	}
 	return false
@@ -379,7 +397,7 @@ fn on_script_message_received(_manager voidptr, js_result voidptr, user_data voi
 			return
 		}
 		ctx := &BridgeContext(user_data)
-		if ctx == nil || !ctx.enabled || ctx.view == nil {
+		if ctx == nil || !ctx.enabled || ctx.native_closed || ctx.view == nil {
 			return
 		}
 		js_value := C.webkit_javascript_result_get_js_value(js_result)
@@ -617,25 +635,28 @@ pub fn (mut wv LinuxWebView) close() {
 		return
 	}
 	wv.closed = true
+	native_closed := wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed
 	if wv.bridge_ctx != unsafe { nil } {
 		wv.bridge_ctx.enabled = false
 	}
-	unsafe {
-		if wv.manager != nil {
-			if wv.signal_handler_id != 0 {
-				C.g_signal_handler_disconnect(wv.manager, wv.signal_handler_id)
+	if !native_closed {
+		unsafe {
+			if wv.manager != nil {
+				if wv.signal_handler_id != 0 {
+					C.g_signal_handler_disconnect(wv.manager, wv.signal_handler_id)
+				}
+				C.webkit_user_content_manager_unregister_script_message_handler(wv.manager,
+					bridge_handler_name.str)
 			}
-			C.webkit_user_content_manager_unregister_script_message_handler(wv.manager,
-				bridge_handler_name.str)
-		}
-		if wv.view != nil && wv.policy_handler_id != 0 {
-			C.g_signal_handler_disconnect(wv.view, wv.policy_handler_id)
-		}
-		if wv.window != nil && wv.delete_handler_id != 0 {
-			C.g_signal_handler_disconnect(wv.window, wv.delete_handler_id)
-		}
-		if wv.window != nil && wv.destroy_handler_id != 0 {
-			C.g_signal_handler_disconnect(wv.window, wv.destroy_handler_id)
+			if wv.view != nil && wv.policy_handler_id != 0 {
+				C.g_signal_handler_disconnect(wv.view, wv.policy_handler_id)
+			}
+			if wv.window != nil && wv.delete_handler_id != 0 {
+				C.g_signal_handler_disconnect(wv.window, wv.delete_handler_id)
+			}
+			if wv.window != nil && wv.destroy_handler_id != 0 {
+				C.g_signal_handler_disconnect(wv.window, wv.destroy_handler_id)
+			}
 		}
 	}
 	mut reg := unsafe { g_linux_registry }
@@ -644,7 +665,7 @@ pub fn (mut wv LinuxWebView) close() {
 	reg.mu.unlock()
 	release_bridge_context(wv.view_id)
 	unsafe {
-		if wv.window != nil && (wv.bridge_ctx == nil || !wv.bridge_ctx.native_closed) {
+		if wv.window != nil && !native_closed {
 			C.gtk_widget_destroy(wv.window)
 		}
 	}
@@ -657,7 +678,9 @@ pub fn (mut wv LinuxWebView) close() {
 	wv.destroy_handler_id = 0
 	if mark_window_closed(wv.view_id) {
 		unsafe {
-			C.gtk_main_quit()
+			if C.gtk_main_level() > 0 {
+				C.gtk_main_quit()
+			}
 		}
 	}
 }

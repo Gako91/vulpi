@@ -25,6 +25,7 @@ $if linux {
 	#include <gtk/gtk.h>
 	#include <webkit2/webkit2.h>
 	#include <string.h>
+	#include "@VMODROOT/boehm_fork_linux.h"
 	#include "@VMODROOT/tray_linux.h"
 	#include "@VMODROOT/menu_linux.h"
 }
