@@ -432,7 +432,7 @@ fn test_linux_close_after_native_destroy_and_nil_callbacks_safe() {
 		}
 		view_id := register_window(true)
 		ctx := &BridgeContext{
-			view:          voidptr(usize(0x1))
+			view:          voidptr(uint(0x1))
 			router:        &ipc.Router{}
 			view_id:       view_id
 			enabled:       true
@@ -443,12 +443,12 @@ fn test_linux_close_after_native_destroy_and_nil_callbacks_safe() {
 		assert open_window_count() == 1
 		unsafe {
 			// Must drop immediately without touching GTK because native_closed is true.
-			on_script_message_received(nil, voidptr(usize(0x1)), voidptr(ctx))
+			on_script_message_received(nil, voidptr(uint(0x1)), voidptr(ctx))
 		}
 		mut wv := LinuxWebView{
-			window:             voidptr(usize(0x1))
-			view:               voidptr(usize(0x1))
-			manager:            voidptr(usize(0x1))
+			window:             voidptr(uint(0x1))
+			view:               voidptr(uint(0x1))
+			manager:            voidptr(uint(0x1))
 			bridge_ctx:         ctx
 			view_id:            view_id
 			signal_handler_id:  11
