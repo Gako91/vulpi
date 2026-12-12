@@ -9,12 +9,12 @@ static void vulpi_credential_wipe(void *data, size_t n) {
     while (n--) *p++ = 0;
 }
 static void vulpi_credential_free(char *value) {
-    if (value) { vulpi_credential_wipe(value, strlen(value)); free(value); }
+    if (value) { vulpi_credential_wipe(value, strnlen(value, 2049)); free(value); }
 }
 static char *vulpi_credential_copy(const void *value, size_t n) {
     if (n > 2048 || (n && (!value || memchr(value, 0, n)))) return NULL;
-    char *out = (char *)malloc(n + 1);
-    if (out) { if (n) memcpy(out, value, n); out[n] = 0; }
+    char *out = (char *)calloc(n + 1, 1);
+    if (out) { for (size_t i = 0; i < n; ++i) out[i] = ((const char *)value)[i]; out[n] = 0; }
     return out;
 }
 
@@ -37,7 +37,7 @@ static int vulpi_credential_set(const char *app, const char *key, const char *va
     cred.Type = CRED_TYPE_GENERIC;
     cred.TargetName = target;
     cred.CredentialBlob = (LPBYTE)value;
-    cred.CredentialBlobSize = (DWORD)strlen(value);
+    cred.CredentialBlobSize = (DWORD)strnlen(value, 2049);
     cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
     cred.UserName = L"Vulpi";
     return CredWriteW(&cred, 0) != 0;
@@ -89,7 +89,7 @@ static int vulpi_credential_set(const char *app, const char *key, const char *va
     CFRelease(utf8);
     CFMutableDictionaryRef query = vulpi_credential_query(app, key);
     if (!query) return 0;
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)strlen(value));
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)strnlen(value, 2049));
     if (!data) { CFRelease(query); return 0; }
     const void *keys[] = {kSecValueData};
     const void *values[] = {data};
@@ -193,7 +193,7 @@ static char *vulpi_credential_get(const char *app, const char *key, int *status)
     if (!err) {
         if (!secret) *status = 0;
         else if (g_utf8_validate(secret, -1, NULL)) {
-            out = vulpi_credential_copy(secret, strlen(secret));
+            out = vulpi_credential_copy(secret, strnlen(secret, 2049));
             if (out) *status = 1;
         }
     }
