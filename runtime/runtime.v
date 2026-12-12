@@ -226,8 +226,14 @@ pub fn (mut a App) on_event(name string, handler EventHandler) ! {
 
 // emit delivers an event to every handler registered for `name` and
 // returns how many handlers ran. Unregistered names run zero handlers
-// without an error. A handler error aborts emission and propagates.
+// without an error. When backed by `WebviewBackend` with an active
+// window, it also pushes the event to JS via `window.__vulpi__.emit`.
 pub fn (mut a App) emit(name string, payload string) !int {
+	if a.window_id > 0 {
+		if mut a.backend is WebviewBackend {
+			a.backend.emit_event(a.window_id, name, payload) or {}
+		}
+	}
 	handlers := a.handlers[name] or { return 0 }
 	ev := Event{
 		name:    name

@@ -45,10 +45,7 @@ fn main() {
 	$if windows {
 		page_url = 'file:///' + page_path.replace('\\', '/')
 	}
-	mut view := webview.create(webview.Config{
-		title: 'Vulpi Bridge Probe'
-		url:   page_url
-	}) or { panic(err) }
+	mut view := webview.create(title: 'Vulpi Bridge Probe', url: page_url) or { panic(err) }
 	$if darwin {
 		if mut view is webview.DarwinWebView {
 			view.attach_bridge(mut router, perms, 'main', 'file://')

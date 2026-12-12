@@ -22,3 +22,11 @@ examples/minimal/minimal
 
 # WebView2 SDK fetched in CI (pinned 1.0.4370.26, Microsoft license; never vendored)
 /vulpi/webview/thirdparty/
+webview/thirdparty/
+
+# Tooling & linter artifacts
+megalinter-reports/
+mega-linter.log
+*.tmp.c
+__pycache__/
+.github/danger/node_modules/

@@ -1,6 +1,7 @@
 # ADR 0008: Signed updater with Ed25519 manifest signing
 
-Status: Signed verification implemented (level 4, unit tested); signing custody/release step still external
+Status: Signed verification implemented (level 4, unit tested); signing
+custody/release step still external.
 
 ## Context
 
