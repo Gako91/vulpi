@@ -77,6 +77,9 @@ void vulpi_wv2_run(void *handle);
 // vulpi_wv2_dispatch_main posts `fn(data)` to the main-thread message loop.
 void vulpi_wv2_dispatch_main(VulpiWv2DispatchFn fn, void *data);
 
+int vulpi_wv2_bounds_get(void *handle, int *x, int *y, int *w, int *h, int *position);
+int vulpi_wv2_bounds_set(void *handle, int x, int y, int w, int h, int position);
+
 #ifdef __cplusplus
 }
 #endif

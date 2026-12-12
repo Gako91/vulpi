@@ -787,3 +787,34 @@ extern "C" void vulpi_wv2_dispatch_main(VulpiWv2DispatchFn fn, void *data) {
             reinterpret_cast<LPARAM>(data));
     }
 }
+
+extern "C" int vulpi_wv2_bounds_get(void *ptr, int *x, int *y, int *w, int *h, int *position) {
+    auto *handle = static_cast<VulpiWv2Handle *>(ptr);
+    if (!handle || handle->closed || !IsWindow(handle->hwnd) ||
+        IsIconic(handle->hwnd) || IsZoomed(handle->hwnd)) return 0;
+    RECT frame{};
+    if (!GetWindowRect(handle->hwnd, &frame)) return 0;
+    *x = frame.left; *y = frame.top;
+    *w = frame.right - frame.left; *h = frame.bottom - frame.top; *position = 1;
+    return 1;
+}
+extern "C" int vulpi_wv2_bounds_set(void *ptr, int x, int y, int w, int h, int position) {
+    auto *handle = static_cast<VulpiWv2Handle *>(ptr);
+    if (!handle || handle->closed || !IsWindow(handle->hwnd) ||
+        IsIconic(handle->hwnd) || IsZoomed(handle->hwnd)) return 0;
+    RECT desired{x, y, x + w, y + h};
+    if (!position && !GetWindowRect(handle->hwnd, &desired)) return 0;
+    HMONITOR monitor = MonitorFromRect(&desired, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{}; info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return 0;
+    const RECT &area = info.rcWork;
+    if (w > area.right - area.left) w = area.right - area.left;
+    if (h > area.bottom - area.top) h = area.bottom - area.top;
+    x = desired.left; y = desired.top;
+    if (x < area.left) x = area.left;
+    if (y < area.top) y = area.top;
+    if (x + w > area.right) x = area.right - w;
+    if (y + h > area.bottom) y = area.bottom - h;
+    return SetWindowPos(handle->hwnd, nullptr, x, y, w, h,
+        SWP_NOZORDER | SWP_NOACTIVATE) ? 1 : 0;
+}
