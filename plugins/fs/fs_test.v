@@ -28,11 +28,12 @@ fn test_denies_traversal() {
 	root := make_test_root('deny')
 	defer { os.rmdir_all(root) or {} }
 	scoped := new_scoped_fs(root)!
-	for path in ['../escape.txt', 'sub/../../escape.txt', '..', '/etc/passwd', 'C:/escape.txt'] {
+	for path in ['../escape.txt', 'sub/../../escape.txt', '..', '/etc/passwd', 'C:/escape.txt',
+		'a\x00b.txt'] {
 		scoped.write(path, 'x') or { continue }
 		assert false, 'expected traversal to be denied: ${path}'
 	}
-	for path in ['../secret', '/etc/passwd'] {
+	for path in ['../secret', '/etc/passwd', 'a\x00b'] {
 		scoped.read(path) or { continue }
 		assert false, 'expected traversal read to be denied: ${path}'
 	}
@@ -55,10 +56,10 @@ fn test_clean_relative_and_resolve() {
 	assert false, 'expected traversal to be denied'
 }
 
-// test_symlink_escape_denied covers resolved-path containment: a
+// test_symlink_escape_denied covers descriptor-relative containment: a
 // symlink inside the root pointing outside must be rejected for read,
-// write, and list, the outside file must stay unchanged, and normal
-// in-root operations (including a symlink that stays inside) must work.
+// write, list, stat, copy, and remove, the outside file must stay
+// unchanged, and normal in-root symlinks must work.
 fn test_symlink_escape_denied() {
 	$if !windows {
 		root := make_test_root('symlink')
@@ -81,18 +82,64 @@ fn test_symlink_escape_denied() {
 			scoped.write(escaped, 'pwned') or { continue }
 			assert false, 'expected symlink write to be denied: ${escaped}'
 		}
-		scoped.list('link') or {
-			assert os.read_file(os.join_path(outside, 'secret.txt'))! == 'outside'
-			assert !os.exists(os.join_path(outside, 'new.txt'))
-			assert !scoped.exists('link/secret.txt')
-			scoped.write('after.txt', 'still works')!
-			assert scoped.read('after.txt')! == 'still works'
-			os.symlink(os.join_path(root, 'real.txt'), os.join_path(root, 'inner.txt'))!
-			assert scoped.read('inner.txt')! == 'inside'
-			return
+		for escaped in ['link/secret.txt', 'filelink.txt', 'link'] {
+			scoped.stat(escaped) or { continue }
+			assert false, 'expected symlink stat to be denied: ${escaped}'
 		}
-		assert false, 'expected symlink list to be denied'
+		scoped.remove('filelink.txt') or {
+			scoped.list('link') or {
+				assert os.read_file(os.join_path(outside, 'secret.txt'))! == 'outside'
+				assert !os.exists(os.join_path(outside, 'new.txt'))
+				assert !scoped.exists('link/secret.txt')
+				scoped.write('after.txt', 'still works')!
+				assert scoped.read('after.txt')! == 'still works'
+				os.symlink(os.join_path(root, 'real.txt'), os.join_path(root, 'inner.txt'))!
+				assert scoped.read('inner.txt')! == 'inside'
+				// Relative symlink inside a subdir pointing to ../real.txt works too.
+				scoped.mkdir('sub')!
+				os.symlink('../real.txt', os.join_path(root, 'sub/rel.txt'))!
+				assert scoped.read('sub/rel.txt')! == 'inside'
+				// Relative symlink escaping root via ../.. is denied.
+				os.symlink('../../outside.txt', os.join_path(root, 'sub/badrel.txt'))!
+				mut bad_rel_denied := false
+				scoped.read('sub/badrel.txt') or { bad_rel_denied = true }
+				assert bad_rel_denied
+				return
+			}
+			assert false, 'expected symlink list to be denied'
+		}
+		assert false, 'expected symlink remove to be denied'
 	}
+}
+
+// test_stat_mkdir_copy_remove_and_binary covers extended fs operations.
+fn test_stat_mkdir_copy_remove_and_binary() {
+	root := make_test_root('extended')
+	defer { os.rmdir_all(root) or {} }
+	scoped := new_scoped_fs(root)!
+	scoped.mkdir('assets/bin')!
+	dir_st := scoped.stat('assets/bin')!
+	assert dir_st.is_dir
+	assert !dir_st.is_file
+
+	raw := [u8(0), 1, 2, 127, 128, 255]
+	scoped.write_bytes('assets/bin/blob.dat', raw)!
+	got := scoped.read_bytes('assets/bin/blob.dat')!
+	assert got == raw
+
+	file_st := scoped.stat('assets/bin/blob.dat')!
+	assert file_st.is_file
+	assert !file_st.is_dir
+	assert file_st.size == 6
+
+	scoped.copy('assets/bin/blob.dat', 'assets/copy.dat')!
+	assert scoped.read_bytes('assets/copy.dat')! == raw
+
+	scoped.remove('assets/copy.dat')!
+	assert !scoped.exists('assets/copy.dat')
+	scoped.remove('assets/bin/blob.dat')!
+	scoped.remove('assets/bin')!
+	assert !scoped.exists('assets/bin')
 }
 
 // test_new_scoped_fs_denies_empty_root covers empty-root denial.

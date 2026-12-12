@@ -4,7 +4,7 @@ module webview
 // Main thread only.
 pub fn (wv LinuxWebView) set_menu(items []MenuItem) ! {
 	entries := prepare_menu(items, true)!
-	if wv.closed || wv.window == nil || wv.bridge_ctx.native_closed {
+	if wv.closed || wv.window == nil || (wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed) {
 		return BackendError{
 			message: 'webview: set_menu called on a closed webview'
 		}
@@ -22,7 +22,7 @@ pub fn (wv LinuxWebView) set_menu(items []MenuItem) ! {
 // Main thread only; selections are delivered through menu_action_event.
 pub fn (wv LinuxWebView) show_context_menu(items []MenuItem) ! {
 	entries := prepare_menu(items, false)!
-	if wv.closed || wv.window == nil || wv.bridge_ctx.native_closed {
+	if wv.closed || wv.window == nil || (wv.bridge_ctx != unsafe { nil } && wv.bridge_ctx.native_closed) {
 		return BackendError{
 			message: 'webview: show_context_menu called on a closed webview'
 		}

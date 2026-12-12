@@ -24,8 +24,13 @@ $if linux {
 	}
 	#include <gtk/gtk.h>
 	#include <webkit2/webkit2.h>
+	#include <string.h>
+	#include "@VMODROOT/tray_linux.h"
 	#include "@VMODROOT/menu_linux.h"
 }
+
+// memcpy copies `n` bytes from `src` to `dest`.
+fn C.memcpy(dest voidptr, src voidptr, n u64) voidptr
 
 // C.GtkWidget is an opaque GTK widget handle borrowed from GTK.
 @[typedef]
@@ -171,8 +176,121 @@ fn C.g_free(mem voidptr)
 // gtk_main_level reports the nesting level of the GTK main loop.
 fn C.gtk_main_level() u32
 
+// vulpi_gtk_menu_layout prepares the window container for a menu bar and view.
 fn C.vulpi_gtk_menu_layout(window voidptr, view voidptr)
 
+// vulpi_gtk_menu_set installs or clears the GTK application menu bar.
 fn C.vulpi_gtk_menu_set(window voidptr, view voidptr, entries voidptr, count int) int
 
+// vulpi_gtk_menu_popup shows a GTK context menu at the pointer.
 fn C.vulpi_gtk_menu_popup(window voidptr, view voidptr, entries voidptr, count int) int
+
+// vulpi_linux_run_tray runs the GTK tray loop for a borrowed window.
+// 0 = setup failed, 1 = quit requested, 2 = window destroyed externally.
+fn C.vulpi_linux_run_tray(window voidptr, icon_name &char, tooltip &char) int
+
+// g_malloc allocates `n_bytes` from GLib's allocator.
+fn C.g_malloc(n_bytes u64) voidptr
+
+// g_object_unref drops one GObject reference.
+fn C.g_object_unref(object voidptr)
+
+// g_signal_handler_disconnect disconnects a GLib signal handler by id.
+fn C.g_signal_handler_disconnect(instance voidptr, handler_id u64)
+
+// g_idle_add schedules `function(data)` on the default GLib main loop.
+fn C.g_idle_add(function voidptr, data voidptr) u32
+
+// g_error_new_literal creates a GLib GError with a static domain and code.
+fn C.g_error_new_literal(domain u32, code int, message &char) voidptr
+
+// g_error_free frees a GLib GError.
+fn C.g_error_free(err voidptr)
+
+// g_quark_from_static_string interns a static GLib quark string.
+fn C.g_quark_from_static_string(str &char) u32
+
+// g_memory_input_stream_new_from_data wraps a heap buffer in a GInputStream.
+fn C.g_memory_input_stream_new_from_data(data voidptr, len i64, destroy voidptr) voidptr
+
+// webkit_user_content_manager_unregister_script_message_handler removes
+// the registered script message handler `name`.
+fn C.webkit_user_content_manager_unregister_script_message_handler(manager voidptr, name &char)
+
+// webkit_web_view_get_settings returns the borrowed WebKitSettings for `web_view`.
+fn C.webkit_web_view_get_settings(web_view voidptr) voidptr
+
+// webkit_settings_set_enable_developer_extras toggles WebKitGTK DevTools.
+fn C.webkit_settings_set_enable_developer_extras(settings voidptr, enabled bool)
+
+// webkit_web_view_get_uri returns the current committed/active URI of `web_view`.
+fn C.webkit_web_view_get_uri(web_view voidptr) &char
+
+// webkit_web_view_load_html loads UTF-8 HTML content with `base_uri`.
+fn C.webkit_web_view_load_html(web_view voidptr, content &char, base_uri &char)
+
+// webkit_web_view_evaluate_javascript_finish completes an async JS eval.
+fn C.webkit_web_view_evaluate_javascript_finish(web_view voidptr, result voidptr, error &voidptr) voidptr
+
+// webkit_web_context_get_default returns the default WebKitWebContext.
+fn C.webkit_web_context_get_default() voidptr
+
+// webkit_web_context_register_uri_scheme registers a custom URI scheme handler.
+fn C.webkit_web_context_register_uri_scheme(context voidptr, scheme &char, callback voidptr, user_data voidptr, destroy_notify voidptr)
+
+// webkit_web_context_get_security_manager returns the WebKitSecurityManager.
+fn C.webkit_web_context_get_security_manager(context voidptr) voidptr
+
+// webkit_security_manager_register_uri_scheme_as_secure marks `scheme` secure.
+fn C.webkit_security_manager_register_uri_scheme_as_secure(security_manager voidptr, scheme &char)
+
+// webkit_security_manager_register_uri_scheme_as_cors_enabled marks `scheme` CORS-enabled.
+fn C.webkit_security_manager_register_uri_scheme_as_cors_enabled(security_manager voidptr, scheme &char)
+
+// webkit_uri_scheme_request_get_uri returns the requested custom URI.
+fn C.webkit_uri_scheme_request_get_uri(request voidptr) &char
+
+// webkit_uri_scheme_request_finish_with_response completes a custom URI request.
+fn C.webkit_uri_scheme_request_finish_with_response(request voidptr, response voidptr)
+
+// webkit_uri_scheme_request_finish_error fails a custom URI request with GError.
+fn C.webkit_uri_scheme_request_finish_error(request voidptr, error voidptr)
+
+// webkit_uri_scheme_response_new allocates a WebKitURISchemeResponse.
+fn C.webkit_uri_scheme_response_new(input_stream voidptr, stream_length i64) voidptr
+
+// webkit_uri_scheme_response_set_status sets status code and reason phrase.
+fn C.webkit_uri_scheme_response_set_status(response voidptr, status_code u32, reason_phrase &char)
+
+// webkit_uri_scheme_response_set_content_type sets the response MIME type.
+fn C.webkit_uri_scheme_response_set_content_type(response voidptr, content_type &char)
+
+// webkit_uri_scheme_response_set_http_headers assigns SoupMessageHeaders (full transfer).
+fn C.webkit_uri_scheme_response_set_http_headers(response voidptr, headers voidptr)
+
+// soup_message_headers_new allocates SoupMessageHeaders (1 = SOUP_MESSAGE_HEADERS_RESPONSE).
+fn C.soup_message_headers_new(header_type int) voidptr
+
+// soup_message_headers_append appends one header name/value pair.
+fn C.soup_message_headers_append(hdrs voidptr, name &char, value &char)
+
+// webkit_policy_decision_use permits a navigation policy decision.
+fn C.webkit_policy_decision_use(decision voidptr)
+
+// webkit_policy_decision_ignore rejects a navigation policy decision.
+fn C.webkit_policy_decision_ignore(decision voidptr)
+
+// webkit_navigation_policy_decision_get_navigation_action returns the action.
+fn C.webkit_navigation_policy_decision_get_navigation_action(decision voidptr) voidptr
+
+// webkit_navigation_action_get_request returns the WebKitURIRequest.
+fn C.webkit_navigation_action_get_request(navigation voidptr) voidptr
+
+// webkit_uri_request_get_uri returns the target URI string of `request`.
+fn C.webkit_uri_request_get_uri(request voidptr) &char
+
+// gtk_widget_hide hides `widget`.
+fn C.gtk_widget_hide(widget voidptr)
+
+// gtk_window_present raises/focuses `window`.
+fn C.gtk_window_present(window voidptr)

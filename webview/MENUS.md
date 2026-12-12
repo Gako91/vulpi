@@ -6,7 +6,7 @@ No additional dependency is needed.
 
 ## Application menu
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {

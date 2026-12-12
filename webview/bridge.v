@@ -16,17 +16,13 @@ import vulpi.ipc
 // BridgeContext is the heap state shared with the native script
 // message callback of a platform backend.
 //
-// It lives on the heap because the native registration keeps the
-// pointer after `attach_bridge` returns; the backend value owns it for
-// the life of the view. `enabled` is false until `attach_bridge`
-// supplies a router, so messages posted before that are dropped
-// without dispatch. `origin` is caller-supplied at attach time and is
-// passed to the capability check as-is.
-//
-// TODO(bridge-origin): derive the origin from the sending frame
-// instead of trusting the attach-time value. Neither backend exposes a
-// verified per-message frame origin on its message signal, so no
-// stronger origin is claimed here.
+// It is pinned in `WindowManager` (`retain_bridge_context`) for the life
+// of the view so V's GC never collects it while native callbacks hold
+// its pointer. `enabled` is false until `attach_bridge` supplies a
+// router, so messages posted before that are dropped without dispatch.
+// Per-message sender origin is extracted from the native webview/frame
+// and verified against `origin` and `allow_subframe_origins`.
+@[heap]
 struct BridgeContext {
 mut:
 	// view is the native view (or backend handle) that responses are evaluated on.
@@ -43,15 +39,34 @@ mut:
 	enabled bool
 	// native_closed records destruction of the borrowed GTK window.
 	native_closed bool
+	// view_id identifies the window in `WindowManager` and `ProtocolRegistry`.
+	view_id u64
+	// max_payload_bytes caps incoming bridge message JSON byte length.
+	max_payload_bytes int = ipc.default_max_message_bytes
+	// allow_subframe_origins lists explicit iframe origins permitted to call IPC.
+	allow_subframe_origins []string
+	// dispatch_queue runs slow IPC commands on background workers when non-nil.
+	dispatch_queue &ipc.DispatchQueue = unsafe { nil }
+	// eval_script_fn marshals response scripts back to the native view on the main thread.
+	eval_script_fn fn (voidptr, string) = unsafe { nil }
 }
 
-// parse_bridge_message parses one raw bridge message.
-//
-// The wire format is the JSON object posted by the injected bridge
-// script: `{"id": "...", "command": "...", "payload": "..."}`. It
-// returns an error for empty input, malformed JSON, an empty `id`, or
-// an empty `command`, so a bad message can never reach dispatch.
+// parse_bridge_message parses one raw bridge message, enforcing the
+// default 1 MiB envelope limit (`ipc.default_max_message_bytes`) before
+// decoding JSON.
 pub fn parse_bridge_message(raw string) !ipc.Message {
+	return parse_bridge_message_with_limit(raw, ipc.default_max_message_bytes)
+}
+
+// parse_bridge_message_with_limit parses one raw bridge message after
+// verifying `raw.len <= max_bytes` (`<= 0` uses `ipc.default_max_message_bytes`).
+// It returns an error for oversized input, empty input, malformed JSON,
+// an empty `id`, or an empty `command`.
+pub fn parse_bridge_message_with_limit(raw string, max_bytes int) !ipc.Message {
+	limit := if max_bytes > 0 { max_bytes } else { ipc.default_max_message_bytes }
+	if raw.len > limit {
+		return error('webview: bridge message of ${raw.len} bytes exceeds max_payload_bytes ${limit}')
+	}
 	if raw.trim_space() == '' {
 		return error('webview: bridge message is empty')
 	}
@@ -70,10 +85,10 @@ pub fn parse_bridge_message(raw string) !ipc.Message {
 // BridgeOutcome is the result of handling one bridge message.
 //
 // When `ok` is true, `result` holds the handler result. Otherwise
-// `error_msg` says why the message was rejected: malformed JSON, a
-// failed capability check, an unknown command, or a handler error.
-// `id` is empty only when the message could not be parsed at all, in
-// which case no JavaScript response can be correlated with it.
+// `error_msg` says why the message was rejected: oversized payload,
+// malformed JSON, origin mismatch, failed capability check, unknown
+// command, or handler error. `id` is empty only when the message could
+// not be parsed at all.
 pub struct BridgeOutcome {
 pub:
 	// id correlates the outcome with its request.
@@ -92,12 +107,28 @@ pub:
 // The capability check runs before dispatch: when
 // `perms.check(msg.command, window, origin)` is false the message is
 // rejected and `router` is never called, so the bridge grants no
-// capability by itself. Parse failures, capability denials, unknown
-// commands, and handler errors all fail closed as a non-ok outcome.
+// capability by itself.
 pub fn handle_bridge_message(raw string, router ipc.Router, perms capabilities.PermissionSet, window string, origin string) BridgeOutcome {
-	msg := parse_bridge_message(raw) or {
+	return handle_bridge_message_with_limits(raw, router, perms, window, origin,
+		ipc.default_max_message_bytes)
+}
+
+// handle_bridge_message_with_limits enforces `max_payload_bytes` before
+// JSON decoding, verifies capability grants, handles `ipc.cancel`, and
+// dispatches through `router`.
+pub fn handle_bridge_message_with_limits(raw string, router ipc.Router, perms capabilities.PermissionSet, window string, origin string, max_payload_bytes int) BridgeOutcome {
+	msg := parse_bridge_message_with_limit(raw, max_payload_bytes) or {
 		return BridgeOutcome{
 			error_msg: err.msg()
+		}
+	}
+	if msg.command == ipc.command_ipc_cancel {
+		mut rt := router
+		cancelled := rt.cancel(msg.payload)
+		return BridgeOutcome{
+			id:     msg.id
+			ok:     true
+			result: if cancelled { 'true' } else { 'false' }
 		}
 	}
 	if !perms.check(msg.command, window, origin) {
@@ -117,6 +148,97 @@ pub fn handle_bridge_message(raw string, router ipc.Router, perms capabilities.P
 		ok:     true
 		result: result
 	}
+}
+
+// handle_bridge_context_message verifies payload size and per-message
+// `sender_origin` against `ctx` before parsing, capability checking,
+// and dispatching synchronously or via `ctx.dispatch_queue` (marshaling
+// async results back to the main thread via `dispatch_main`).
+pub fn handle_bridge_context_message(ctx &BridgeContext, raw string, sender_origin string) string {
+	if ctx == unsafe { nil } || !ctx.enabled || ctx.view == unsafe { nil }
+		|| ctx.router == unsafe { nil } {
+		return ''
+	}
+	limit := if ctx.max_payload_bytes > 0 {
+		ctx.max_payload_bytes
+	} else {
+		ipc.default_max_message_bytes
+	}
+	if raw.len > limit {
+		return ''
+	}
+	msg := parse_bridge_message_with_limit(raw, limit) or { return '' }
+	if !is_bridge_origin_allowed(sender_origin, ctx.origin, ctx.allow_subframe_origins) {
+		return bridge_response_script(BridgeOutcome{
+			id:        msg.id
+			error_msg: 'webview: origin "${sender_origin}" denied for bridge message'
+		})
+	}
+	if msg.command == ipc.command_ipc_cancel {
+		mut rt := unsafe { ctx.router }
+		cancelled := rt.cancel(msg.payload)
+		return bridge_response_script(BridgeOutcome{
+			id:     msg.id
+			ok:     true
+			result: if cancelled { 'true' } else { 'false' }
+		})
+	}
+	effective_origin := if sender_origin != '' { sender_origin } else { ctx.origin }
+	if !ctx.perms.check(msg.command, ctx.window, effective_origin) {
+		return bridge_response_script(BridgeOutcome{
+			id:        msg.id
+			error_msg: 'webview: capability denied for command "${msg.command}"'
+		})
+	}
+	if ctx.dispatch_queue != unsafe { nil } && ctx.eval_script_fn != unsafe { nil } {
+		mut q := unsafe { ctx.dispatch_queue }
+		view_ptr := ctx.view
+		view_id := ctx.view_id
+		eval_fn := ctx.eval_script_fn
+		q.submit(msg, 0, fn [view_ptr, view_id, eval_fn] (id string, result string, err_msg string) {
+			script := if err_msg == '' {
+				bridge_resolve_script(id, result)
+			} else {
+				bridge_reject_script(id, err_msg)
+			}
+			dispatch_main(fn [view_ptr, view_id, eval_fn, script] () {
+				if view_id != 0 {
+					mut mgr := unsafe { g_window_manager }
+					mgr.mu.lock()
+					still_open := view_id in mgr.open_windows
+					mgr.mu.unlock()
+					if !still_open {
+						return
+					}
+				}
+				eval_fn(view_ptr, script)
+			}) or {}
+		}) or {
+			return bridge_response_script(BridgeOutcome{
+				id:        msg.id
+				error_msg: err.msg()
+			})
+		}
+		return ''
+	}
+	result := ctx.router.dispatch(msg) or {
+		return bridge_response_script(BridgeOutcome{
+			id:        msg.id
+			error_msg: err.msg()
+		})
+	}
+	return bridge_response_script(BridgeOutcome{
+		id:     msg.id
+		ok:     true
+		result: result
+	})
+}
+
+// bridge_emit_script builds the JavaScript that delivers a native-to-JS
+// event through `window.__vulpi__.emit(JSON.stringify(event), JSON.stringify(payload))`,
+// matching the convention used by PR #8 (`menu:action`) and `ipc.Channel`.
+pub fn bridge_emit_script(event string, payload string) string {
+	return 'window.__vulpi__ && window.__vulpi__.emit(${json2.encode(event)}, ${json2.encode(payload)});'
 }
 
 // bridge_resolve_script builds the JavaScript that resolves the

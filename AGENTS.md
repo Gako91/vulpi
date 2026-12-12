@@ -1,73 +1,84 @@
 # AGENTS.md — Vulpi
 
-Agent and contributor instructions for the Vulpi core repository.
-Vulpi adopts the Vlang Science adopted standards summarized below.
+Agent and contributor instructions for `vulpi-apps/vulpi` (core desktop
+framework and canonical `vulpi` CLI). Vulpi follows the organization standards
+defined in [`vulpi-apps/.github/ENGINEERING_STANDARDS.md`](https://github.com/vulpi-apps/.github/blob/main/ENGINEERING_STANDARDS.md)
+and [`vulpi-apps/.github/OWNERSHIP_MATRIX.md`](https://github.com/vulpi-apps/.github/blob/main/OWNERSHIP_MATRIX.md).
 
 ## Project facts
 
-- Language: V (core only — no Rust or Go core).
-- License: MIT.
-- System webview by default: Linux WebKitGTK 4.1, macOS WKWebView,
-  Windows WebView2.
-- Security model: deny-by-default capabilities.
-- IPC: typed IPC between the web interface and native V code.
-- Maturity: Designed / Implemented (skeleton). Not released.
+- **Language & License:** V (no Electron, Tauri, Rust, Go, or Bun core
+  runtime) — MIT License.
+- **Current Release:** `v0.13.0` (`v.mod`: `name: 'vulpi'`, `version: '0.13.0'`).
+- **System WebView Backends:** Linux WebKitGTK 4.1 (`webview_linux.c.v`),
+  macOS WKWebView (`webview_darwin_shim.m`), Windows WebView2
+  (`webview_windows_shim.cpp`).
+- **Security Model:** Deny-by-default capabilities (`capabilities`) and
+  fail-closed typed IPC (`ipc`, `webview/bridge.v`).
+- **Ecosystem Repositories (`vulpi-apps`):** `vulpi`, `js`, `examples`,
+  `benchmarks`, `conformance`, `website`, `vulpi-apps.github.io`, `.github`.
+- **Honest Maturity Ledger:** Always verify implementation claims against
+  [`STATUS.md`](STATUS.md) and [`BLOCKERS.md`](BLOCKERS.md).
 
-## Adopted standards (Vlang Science)
+## Ownership Boundaries (`@medvednikov` Reserved Capabilities)
 
-### Exact pins
+`@medvednikov` exclusively owns extending the native API for **14 reserved
+native capabilities** and active draft PRs **`vulpi-apps/vulpi#6`**
+(`feat/linux-system-tray`) and **`vulpi-apps/vulpi#8`**
+(`feat/native-menus-desktop`):
 
-- Pin every dependency exactly: V toolchain version, module versions,
-  and system libraries. No floating versions, ranges, or `latest`.
-- Record the pin where it is consumed (module `v.mod`, CI workflow, or
-  build script) and update pins in their own dedicated change.
-- Reference local observation (not yet a pin): V 0.5.3,
-  gtk+-3.0 3.24.52, webkit2gtk-4.1 2.54.4.
+- System tray (`#6`), native menus (`#8`), dialogs, clipboard, notifications,
+  global shortcuts, shell/sidecars, SQL/SQLite plugin, secure storage, deep
+  links, autostart, single instance, persistent window state, and OS
+  drag-and-drop integration.
 
-### CI gate
+**Hard Rules:**
+- **Never** push commits, edit, rebase, merge without request, or interfere
+  with PR `#6` or PR `#8`.
+- **Never** implement competing production V modules or npm packages for any
+  of the 14 reserved capabilities.
+- Keep `runtime.MockBackend` and `*_test.v` interface test doubles strictly
+  test-only.
+- See [`docs/OWNERSHIP_MATRIX.md`](docs/OWNERSHIP_MATRIX.md) for coordination
+  rules on `webview.Config`, `webview.WebView`, and `window.__vulpi__.emit`.
 
-- CI is the gate: a change lands only when CI is green.
-- The gate includes, at minimum: build, tests, `v fmt` cleanliness,
-  and the documentation check below.
-- Do not bypass, skip, or weaken the gate to make a change pass; fix
-  the source instead.
+## Repository Layout & Module Standards
 
-### Public documentation completeness
+- **Root `v.mod`:** `vulpi` uses a root `v.mod` (`name: 'vulpi'`) so external
+  consumers install via `v install --git https://github.com/vulpi-apps/vulpi`
+  and import `vulpi.<module>`.
+- **Canonical Top-Level Directories (`knownTopLevelDirs`):**
+  `.github`, `assets`, `bin`, `bundler`, `capabilities`, `cmd`, `docs`,
+  `examples`, `ipc`, `platform`, `plugins`, `runtime`, `tools`, `updater`,
+  `webview`, `window`.
+  Do not add unapproved top-level directories or new nested `*/v.mod` files
+  (only `webview/v.mod` for `@VMODROOT` C shims and `plugins/v.mod` +
+  `plugins/adapters/v.mod` for V `0.5.3` submodule isolation are allowlisted).
+- **Exact Pins:** Pin CI toolchains and actions to exact 40-char commit SHAs
+  and exact V commit SHAs (V `0.5.3`: `60dc7622e6bc12996707172281b0e2dc8ee8445a`).
+- **Public Documentation (`missing_public_docs = 0`):** Every public module
+  symbol (`pub fn`, `pub struct`, `pub interface`, `pub enum`, `pub type`,
+  `pub const`) outside tests/examples/C shims carries a leading `//` doc
+  comment.
+- **Tests:** Focused `fn test_*` per failure mode; never chain `or { return }`
+  blocks that skip assertions; `v fmt -verify` and `v check-md` must stay clean.
 
-- `missing_public_docs = 0`: every public module, type, function, and
-  constant carries a documentation comment. Undocumented public API
-  fails the gate.
-- Documentation comments start with the identifier they document.
+## Local V Resource Rule (Workstation Safety)
 
-### Identifier-safe names
+On the local Linux workstation:
+1. Check for active V processes first: `pgrep -a -x v` (wait if any V process
+   is running).
+2. Execute local V commands from `/home/ulisesjcf/.vmodules` (where `vulpi`
+   symlink resolves), serialized with `flock /tmp/vlang_science_v.lock` and
+   bounded with `systemd-run`:
 
-- Use identifier-safe names only: ASCII letters, digits, and
-  underscores; no spaces, hyphens, or punctuation in module, file,
-  type, function, or variable identifiers.
-- Names must be valid V identifiers and safe to use unquoted in shell
-  commands, import paths, and code generation.
+   ```bash
+   cd /home/ulisesjcf/.vmodules && \
+     flock /tmp/vlang_science_v.lock \
+     systemd-run --user --scope --quiet \
+       -p MemoryMax=2G -p MemorySwapMax=0 -p CPUQuota=150% \
+       /usr/bin/env VJOBS=1 ./vulpi/bin/test
+   ```
 
-## Repository rules
-
-- No `v.mod` at the repository root. Each submodule under `vulpi/`
-  owns its `v.mod`, and the manifest `name` matches its import path
-  (for example `vulpi.platform` for `vulpi/platform/`).
-- Keep the skeleton honest: do not claim implemented behavior in
-  README or docs until the code and tests exist.
-- Write documentation, commits, and issues in English.
-- Never commit secrets; use an `.env.example` template if a secret
-  is ever needed.
-
-## Local V resource rule
-
-- Check for other V processes before building: `pgrep -a -x v`.
-  Wait if another V process is running; run one V command at a time.
-- Run local V builds and tests under a memory cap with a single job:
-
-  ```bash
-  systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 \
-    env VJOBS=1 v test ./...
-  ```
-
-  On GitHub-hosted CI, run V directly with low `VJOBS`; never use
-  `systemd-run` there.
+On GitHub-hosted CI, run `./bin/test` or `v` directly with `VJOBS=1` /
+`-no-parallel` — never use `systemd-run` inside `.github/workflows/`.
