@@ -41,7 +41,7 @@ static char *vulpi_deep_link_take(void *handle) {
         NSString *value = [inbox.urls objectAtIndex:0];
         const char *utf8 = value.UTF8String;
         char *copy = NULL;
-        if (utf8 && strlen(utf8) == [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        if (utf8 && strnlen(utf8, 8193) == [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
             copy = strdup(utf8);
         [inbox.urls removeObjectAtIndex:0];
         return copy;
