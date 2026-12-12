@@ -184,7 +184,9 @@ fn test_materialize_bundle_writes_files() {
 	assert written == cfg.bundle_plan()!
 	bin_out := os.join_path(out, 'bin', 'my-app')
 	assert os.read_file(bin_out)! == 'binary-bytes'
-	assert os.is_executable(bin_out)
+	$if !windows {
+		assert os.is_executable(bin_out)
+	}
 	desktop := os.read_file(os.join_path(out, 'share', 'applications', 'my-app.desktop'))!
 	assert desktop == cfg.desktop_entry()!
 	assert os.read_file(os.join_path(out, 'share', 'icons', 'hicolor', '256x256', 'apps',
@@ -211,7 +213,9 @@ fn test_materialize_bundle_without_icon() {
 	written := cfg.materialize_bundle(src, out)!
 	assert written == ['bin/tool', 'share/applications/tool.desktop']
 	assert os.read_file(os.join_path(out, 'bin', 'tool'))! == 'tool-bytes'
-	assert os.is_executable(os.join_path(out, 'bin', 'tool'))
+	$if !windows {
+		assert os.is_executable(os.join_path(out, 'bin', 'tool'))
+	}
 	assert os.read_file(os.join_path(out, 'share', 'applications', 'tool.desktop'))! == cfg.desktop_entry()!
 }
 
