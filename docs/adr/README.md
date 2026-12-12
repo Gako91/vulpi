@@ -2,7 +2,18 @@
 
 This directory holds Architecture Decision Records (ADRs) for Vulpi.
 
-No ADRs have been accepted yet. Add the first record as
-`0001-<slug>.md` when the first architectural decision is made,
-following the numbering and slug convention implied by that name
-(identifier-safe, lowercase, hyphens only in the file name slug).
+Accepted records, in order:
+
+- `0001-vulpi-definition.md`
+- `0002-renderer-strategy.md`
+- `0003-linux-webview-ffi.md`
+- `0004-capabilities-ipc.md`
+- `0005-branding-gate.md`
+- `0006-wkwebview-darwin-plan.md`
+- `0007-webview2-windows-plan.md`
+- `0008-signed-updater.md`
+- `0009-mobile-android-ios.md`
+
+Add the next record as `0010-<slug>.md`, following the numbering and
+slug convention used above (identifier-safe, lowercase, hyphens only
+in the file name slug).

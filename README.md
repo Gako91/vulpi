@@ -12,9 +12,9 @@ for native logic, without a Rust or Go core.
 |------|--------|
 | Design | 2 Designed |
 | Implementation | 3 Implemented, 4 Unit tested (Linux) |
-| Release | v0.1.0–v0.10.0 (Linux CLI tarballs, per STATUS.md) |
+| Release | v0.1.0–v0.11.0 (Linux CLI tarballs, per STATUS.md) |
 
-Vulpi has tagged releases (v0.1.0–v0.10.0, Linux CLI tarballs) but no
+Vulpi has tagged releases (v0.1.0–v0.11.0, Linux CLI tarballs) but no
 production-ready guarantee yet. Core modules (capabilities, ipc,
 platform, window, runtime, Linux WebKitGTK webview) and the `vulpi`
 CLI are implemented with unit tests on Linux. The macOS WKWebView and
