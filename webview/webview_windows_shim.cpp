@@ -289,7 +289,7 @@ class VulpiCustomSchemeReg final : public ICoreWebView2CustomSchemeRegistration 
     std::wstring scheme_;
     BOOL treat_as_secure_ = TRUE;
     BOOL has_authority_ = TRUE;
-    std::vector<std::wstring> origins_{L"*"};
+    std::vector<std::wstring> origins_{};
 
 public:
     explicit VulpiCustomSchemeReg(std::wstring name) : scheme_(std::move(name)) {}
@@ -1218,6 +1218,9 @@ struct EnvironmentHandler final : ICoreWebView2CreateCoreWebView2EnvironmentComp
 using CreateEnvFn = HRESULT(STDAPICALLTYPE *)(
     PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
+using GetAvailVerFn = HRESULT(STDAPICALLTYPE *)(PCWSTR, LPWSTR *);
+
+GetAvailVerFn g_get_avail_ver = nullptr;
 
 CreateEnvFn load_create_env(HRESULT *out_hr) {
     static CreateEnvFn fn = nullptr;
@@ -1247,6 +1250,8 @@ CreateEnvFn load_create_env(HRESULT *out_hr) {
     }
     fn = reinterpret_cast<CreateEnvFn>(
         GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions"));
+    g_get_avail_ver = reinterpret_cast<GetAvailVerFn>(
+        GetProcAddress(mod, "GetAvailableCoreWebView2BrowserVersionString"));
     if (fn == nullptr) {
         cached_hr = HRESULT_FROM_WIN32(GetLastError());
         if (out_hr != nullptr) *out_hr = cached_hr;
@@ -1428,6 +1433,13 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     }
 
     auto *env_opts = new VulpiEnvOptions();
+    if (g_get_avail_ver != nullptr) {
+        LPWSTR avail_ver = nullptr;
+        if (SUCCEEDED(g_get_avail_ver(nullptr, &avail_ver)) && avail_ver != nullptr) {
+            env_opts->put_TargetCompatibleBrowserVersion(avail_ver);
+            CoTaskMemFree(avail_ver);
+        }
+    }
     std::wstring browser_args;
     if (disable_preconnect) {
         browser_args += L"--disable-background-networking ";
@@ -1456,6 +1468,9 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     env_handler->Release();
     env_opts->Release();
     if (FAILED(hr)) {
+        std::fprintf(stderr, "vulpi_wv2_create: create_env failed hr=0x%08lx\n",
+            static_cast<unsigned long>(hr));
+        std::fflush(stderr);
         if (out_hresult != nullptr) *out_hresult = static_cast<long>(hr);
         vulpi_wv2_destroy(handle);
         return nullptr;
@@ -1464,6 +1479,8 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout_ms > 0 ? timeout_ms : 10000);
     while (!handle->create_done) {
         if (GetTickCount64() >= deadline) {
+            std::fprintf(stderr, "vulpi_wv2_create: timed out waiting for controller\n");
+            std::fflush(stderr);
             if (out_hresult != nullptr) *out_hresult = static_cast<long>(E_ABORT);
             vulpi_wv2_destroy(handle);
             return nullptr;
@@ -1471,6 +1488,8 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                std::fprintf(stderr, "vulpi_wv2_create: received WM_QUIT during init\n");
+                std::fflush(stderr);
                 if (out_hresult != nullptr) *out_hresult = static_cast<long>(E_ABORT);
                 vulpi_wv2_destroy(handle);
                 return nullptr;
@@ -1481,6 +1500,9 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
     }
     if (FAILED(handle->create_hr) || handle->webview == nullptr) {
+        std::fprintf(stderr, "vulpi_wv2_create: async create failed hr=0x%08lx\n",
+            static_cast<unsigned long>(handle->create_hr));
+        std::fflush(stderr);
         if (out_hresult != nullptr) *out_hresult = static_cast<long>(handle->create_hr);
         vulpi_wv2_destroy(handle);
         return nullptr;
