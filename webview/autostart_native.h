@@ -14,7 +14,7 @@ static int vulpi_autostart(const char *app, int operation) {
     if (!n || n >= 32768 || wcschr(exe, L'"')) return -1;
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, app, -1, name, 128)) return -1;
     expected[0] = L'"';
-    memcpy(expected + 1, exe, n * sizeof(wchar_t));
+    for (DWORD i = 0; i < n; ++i) expected[i + 1] = exe[i];
     expected[n + 1] = L'"'; expected[n + 2] = 0;
     HKEY key = NULL;
     const wchar_t *subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -95,6 +95,7 @@ static int vulpi_autostart(const char *app, int operation) {
     }
     char *entry = g_strdup_printf("[Desktop Entry]\nType=Application\nName=%s\nExec=\"%s\"\n", app, exe);
     g_free(exe);
+    if (strnlen(entry, 65536) == 65536) { g_free(entry); return -1; }
     char *dir = g_build_filename(g_get_user_config_dir(), "autostart", NULL);
     char *name = g_strconcat(app, ".desktop", NULL);
     char *path = g_build_filename(dir, name, NULL);
@@ -111,7 +112,7 @@ static int vulpi_autostart(const char *app, int operation) {
         char content[65537];
         ssize_t n = read(fd, content, sizeof(content));
         int same = fstat(fd, &actual) == 0 && actual.st_dev == st.st_dev &&
-            actual.st_ino == st.st_ino && n == (ssize_t)strlen(entry) &&
+            actual.st_ino == st.st_ino && n == (ssize_t)strnlen(entry, 65536) &&
             memcmp(content, entry, (size_t)n) == 0;
         close(fd);
         if (!same) goto done;
@@ -123,7 +124,7 @@ static int vulpi_autostart(const char *app, int operation) {
         if (g_mkdir_with_parents(dir, 0700) != 0) goto done;
         int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 0) goto done;
-        size_t len = strlen(entry);
+        size_t len = strnlen(entry, 65536);
         size_t off = 0;
         while (off < len) {
             ssize_t n = write(fd, entry + off, len - off);
