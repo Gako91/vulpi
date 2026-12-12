@@ -116,3 +116,40 @@ fn test_webview_backend_deny_unknown_window_operations() {
 	})
 	assert wb.perms.check('x', 'main', 'vulpi://app')
 }
+
+fn test_webview_backend_track_a_config_and_emit_channel_validation() {
+	rules := webview.default_child_frame_block_rules_json()
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		url:                     'dezapp://localhost/index.html'
+		min_width:               600
+		min_height:              400
+		resizable:               true
+		drag_drop_enabled:       false
+		automation:              true
+		custom_schemes:          ['dezapp', 'asset']
+		content_rules_json:      rules
+		disable_link_preconnect: true
+		disable_webrtc:          true
+	})!
+	cfg := wb.build_webview_config('Dez', 1024, 768)
+	assert cfg.min_width == 600
+	assert cfg.min_height == 400
+	assert cfg.resizable
+	assert !cfg.drag_drop_enabled
+	assert cfg.automation
+	assert cfg.custom_schemes == ['dezapp', 'asset']
+	assert cfg.content_rules_json == rules
+	assert cfg.disable_link_preconnect
+	assert cfg.disable_webrtc
+	cfg.validate()!
+
+	mut empty_ch_failed := false
+	wb.emit_channel(0, '', .data, '{}') or { empty_ch_failed = true }
+	assert empty_ch_failed
+
+	mut no_win_failed := false
+	wb.emit_channel_data(0, 'stream-1', '{"chunk":"hi"}') or { no_win_failed = true }
+	assert no_win_failed
+
+	assert wb.gdk_backend(0) != ''
+}

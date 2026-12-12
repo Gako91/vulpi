@@ -31,7 +31,14 @@ fn grant_all() capabilities.PermissionSet {
 		command_i18n_locale, command_i18n_native, command_http_get, command_http_request,
 		command_localhost_status, command_localhost_start, command_localhost_stop, command_oauth_start,
 		command_oauth_callback, command_power_info, command_connectivity_info, command_printing_print,
-		command_printing_export_pdf, command_process_info] {
+		command_printing_export_pdf, command_process_info, command_window_show, command_window_hide,
+		command_window_focus, command_window_is_focused, command_window_set_size,
+		command_window_set_position, command_window_maximize, command_window_unmaximize,
+		command_window_minimize, command_window_is_maximized, command_window_is_minimized,
+		command_window_is_fullscreen, command_window_set_fullscreen, command_window_inner_size,
+		command_window_outer_size, command_window_outer_position, command_window_scale_factor,
+		command_window_available_monitors, command_window_primary_monitor,
+		command_window_open_devtools, command_window_gdk_backend, command_window_close] {
 		perms.grant(capabilities.Capability{
 			window:  'main'
 			command: command
@@ -194,12 +201,13 @@ fn test_json_escaping_in_os_info_and_i18n_locale() {
 // test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
 fn test_command_specs_covers_all_non_reserved_plugins() {
 	specs := command_specs()
-	assert specs.len == 30
+	assert specs.len == 52
 	ts := ipc.generate_typescript_bindings(specs)
 	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
 		'logWrite', 'osInfo', 'i18nLocale', 'i18nNative', 'localhostStatus', 'localhostStart',
 		'localhostStop', 'oauthStart', 'oauthCallback', 'powerInfo', 'connectivityInfo', 'printingPrint',
-		'printingExportPdf', 'processInfo'] {
+		'printingExportPdf', 'processInfo', 'windowShow', 'windowSetSize', 'windowAvailableMonitors',
+		'windowGdkBackend', 'windowOpenDevtools'] {
 		assert ts.contains(expected), 'missing TS binding for ${expected}'
 	}
 }
@@ -216,11 +224,20 @@ fn test_denied_by_default_fails() {
 		command_i18n_native, command_http_get, command_http_request, command_localhost_status,
 		command_localhost_start, command_localhost_stop, command_oauth_start, command_oauth_callback,
 		command_power_info, command_connectivity_info, command_printing_print,
-		command_printing_export_pdf, command_process_info]
+		command_printing_export_pdf, command_process_info, command_window_show, command_window_hide,
+		command_window_focus, command_window_is_focused, command_window_set_size,
+		command_window_set_position, command_window_maximize, command_window_unmaximize,
+		command_window_minimize, command_window_is_maximized, command_window_is_minimized,
+		command_window_is_fullscreen, command_window_set_fullscreen, command_window_inner_size,
+		command_window_outer_size, command_window_outer_position, command_window_scale_factor,
+		command_window_available_monitors, command_window_primary_monitor,
+		command_window_open_devtools, command_window_gdk_backend, command_window_close]
 	payloads := ['a.txt', 'a.txt\nx', '', 'a.txt', 'd', 'a.txt', 'a.txt\nb.txt', 'a.txt',
 		'{"path":"a.txt","data_b64":""}', 'hello', '', 'theme', 'theme\ndark', 'theme', 'theme',
 		'', '', '', 'https://example.com/', '{"method":"POST","url":"https://example.com/"}', '',
-		'{}', '', '{}', '{"state":"s"}', '', '', '{}', '{"output_path":"a.pdf"}', '']
+		'{}', '', '{}', '{"state":"s"}', '', '', '{}', '{"output_path":"a.pdf"}', '', '', '', '',
+		'', '{"width":800,"height":600}', '{"x":0,"y":0}', '', '', '', '', '', '', '{"fullscreen":true}',
+		'', '', '', '', '', '', '', '', '']
 	for i, command in commands {
 		payload := payloads[i]
 		router.dispatch(ipc.new_message('1', command, payload)) or {
@@ -419,4 +436,194 @@ fn test_i18n_locale_uses_environment() {
 	mut router, _ := make_router(root, grant_all())!
 	got := router.dispatch(ipc.new_message('1', command_i18n_locale, ''))!
 	assert got == '{"locale":"en-US","language":"en","region":"US","encoding":"","timezone":"Europe/Madrid"}'
+}
+
+// MockWindowHost records and simulates WindowHost calls for unit tests.
+@[heap]
+struct MockWindowHost {
+mut:
+	shown         bool
+	focused       bool
+	maximized     bool
+	minimized     bool
+	fullscreen    bool
+	devtools_open bool
+	closed        bool
+	width         int = 1280
+	height        int = 720
+	x             int = 100
+	y             int = 80
+	scale         f64 = 2.0
+}
+
+fn (mut m MockWindowHost) show_window(_id int) ! {
+	m.shown = true
+}
+
+fn (mut m MockWindowHost) hide_window(_id int) ! {
+	m.shown = false
+}
+
+fn (mut m MockWindowHost) focus_window(_id int) ! {
+	m.focused = true
+}
+
+fn (mut m MockWindowHost) is_window_focused(_id int) !bool {
+	return m.focused
+}
+
+fn (mut m MockWindowHost) set_window_size(_id int, w int, h int, _l bool) ! {
+	m.width = w
+	m.height = h
+}
+
+fn (mut m MockWindowHost) set_window_position(_id int, x int, y int, _l bool) ! {
+	m.x = x
+	m.y = y
+}
+
+fn (mut m MockWindowHost) maximize_window(_id int) ! {
+	m.maximized = true
+	m.minimized = false
+}
+
+fn (mut m MockWindowHost) unmaximize_window(_id int) ! {
+	m.maximized = false
+}
+
+fn (mut m MockWindowHost) minimize_window(_id int) ! {
+	m.minimized = true
+	m.maximized = false
+}
+
+fn (mut m MockWindowHost) is_window_maximized(_id int) !bool {
+	return m.maximized
+}
+
+fn (mut m MockWindowHost) is_window_minimized(_id int) !bool {
+	return m.minimized
+}
+
+fn (mut m MockWindowHost) is_window_fullscreen(_id int) !bool {
+	return m.fullscreen
+}
+
+fn (mut m MockWindowHost) set_window_fullscreen(_id int, enabled bool) ! {
+	m.fullscreen = enabled
+}
+
+fn (mut m MockWindowHost) window_inner_size(_id int) !WindowSizePayload {
+	return WindowSizePayload{ width: m.width, height: m.height }
+}
+
+fn (mut m MockWindowHost) window_outer_size(_id int) !WindowSizePayload {
+	return WindowSizePayload{ width: m.width, height: m.height + 32 }
+}
+
+fn (mut m MockWindowHost) window_outer_position(_id int) !WindowPositionPayload {
+	return WindowPositionPayload{ x: m.x, y: m.y }
+}
+
+fn (mut m MockWindowHost) window_scale_factor(_id int) !f64 {
+	return m.scale
+}
+
+fn (mut m MockWindowHost) available_monitors(_id int) ![]WindowMonitorPayload {
+	return [
+		WindowMonitorPayload{
+			name:         'eDP-1'
+			x:            0
+			y:            0
+			width:        2560
+			height:       1600
+			scale_factor: 2.0
+			is_primary:   true
+		},
+	]
+}
+
+fn (mut m MockWindowHost) primary_monitor(_id int) !WindowMonitorPayload {
+	return WindowMonitorPayload{
+		name:         'eDP-1'
+		x:            0
+		y:            0
+		width:        2560
+		height:       1600
+		scale_factor: 2.0
+		is_primary:   true
+	}
+}
+
+fn (mut m MockWindowHost) open_devtools(_id int) ! {
+	m.devtools_open = true
+}
+
+fn (mut m MockWindowHost) gdk_backend(_id int) string {
+	return 'wayland'
+}
+
+fn (mut m MockWindowHost) close_window(_id int) ! {
+	m.closed = true
+}
+
+// test_window_adapters_granted_and_denied covers all 22 window.* IPC commands.
+fn test_window_adapters_granted_and_denied() {
+	root := make_test_root('window_cmds')
+	defer { os.rmdir_all(root) or {} }
+	os.mkdir_all(root)!
+	scoped := fs.new_scoped_fs(root)!
+	mut logger := log.new_logger(.debug)
+	mut host := &MockWindowHost{}
+
+	// Denied by default without capability grants.
+	denied_ads := new_adapters(scoped, mut logger, capabilities.new_permission_set(),
+		'main', '')
+	denied_ads.set_window_host(host)
+	mut denied_rt := ipc.new_router()
+	denied_ads.register_with_specs(mut denied_rt)!
+	mut was_denied := false
+	denied_rt.dispatch(ipc.new_message('w0', command_window_show, '')) or {
+		assert err.msg().contains('capability denied')
+		was_denied = true
+	}
+	assert was_denied
+	assert !host.shown
+
+	// Granted path exercises all 22 window.* commands and specs.
+	ads := new_adapters(scoped, mut logger, grant_all(), 'main', '')
+	ads.set_window_host(host)
+	mut router := ipc.new_router()
+	ads.register_with_specs(mut router)!
+	assert router.dispatch(ipc.new_message('w1', command_window_show, ''))! == 'ok'
+	assert host.shown
+	assert router.dispatch(ipc.new_message('w2', command_window_focus, ''))! == 'ok'
+	assert router.dispatch(ipc.new_message('w3', command_window_is_focused, ''))! == 'true'
+	assert router.dispatch(ipc.new_message('w4', command_window_set_size, '{"width":900,"height":650,"logical":true}'))! == 'ok'
+	assert router.dispatch(ipc.new_message('w5', command_window_set_position, '{"x":40,"y":60,"logical":true}'))! == 'ok'
+	in_sz := json2.decode[WindowSizePayload](router.dispatch(ipc.new_message('w6', command_window_inner_size, ''))!)!
+	assert in_sz.width == 900 && in_sz.height == 650
+	out_sz := json2.decode[WindowSizePayload](router.dispatch(ipc.new_message('w7', command_window_outer_size, ''))!)!
+	assert out_sz.height == 682
+	pos := json2.decode[WindowPositionPayload](router.dispatch(ipc.new_message('w8', command_window_outer_position, ''))!)!
+	assert pos.x == 40 && pos.y == 60
+	assert router.dispatch(ipc.new_message('w9', command_window_scale_factor, ''))! == '2.0'
+	assert router.dispatch(ipc.new_message('w10', command_window_maximize, ''))! == 'ok'
+	assert router.dispatch(ipc.new_message('w11', command_window_is_maximized, ''))! == 'true'
+	assert router.dispatch(ipc.new_message('w12', command_window_unmaximize, ''))! == 'ok'
+	assert router.dispatch(ipc.new_message('w13', command_window_is_maximized, ''))! == 'false'
+	assert router.dispatch(ipc.new_message('w14', command_window_minimize, ''))! == 'ok'
+	assert router.dispatch(ipc.new_message('w15', command_window_is_minimized, ''))! == 'true'
+	assert router.dispatch(ipc.new_message('w16', command_window_set_fullscreen, '{"fullscreen":true}'))! == 'ok'
+	assert router.dispatch(ipc.new_message('w17', command_window_is_fullscreen, ''))! == 'true'
+	mons := json2.decode[[]WindowMonitorPayload](router.dispatch(ipc.new_message('w18', command_window_available_monitors, ''))!)!
+	assert mons.len == 1 && mons[0].name == 'eDP-1'
+	pm := json2.decode[WindowMonitorPayload](router.dispatch(ipc.new_message('w19', command_window_primary_monitor, ''))!)!
+	assert pm.is_primary
+	assert router.dispatch(ipc.new_message('w20', command_window_open_devtools, ''))! == 'ok'
+	assert host.devtools_open
+	assert router.dispatch(ipc.new_message('w21', command_window_gdk_backend, ''))! == 'wayland'
+	assert router.dispatch(ipc.new_message('w22', command_window_hide, ''))! == 'ok'
+	assert !host.shown
+	assert router.dispatch(ipc.new_message('w23', command_window_close, ''))! == 'ok'
+	assert host.closed
 }

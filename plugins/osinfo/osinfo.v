@@ -376,3 +376,47 @@ pub fn is_windows() bool {
 pub fn env(name string) string {
 	return os.getenv(name)
 }
+
+// gdk_backend reports the active desktop display backend: `'wayland'` or `'x11'`
+// on Linux, `'macos'` on macOS, and `'windows'` on Windows.
+pub fn gdk_backend() string {
+	return gdk_backend_for(os_name(), env)
+}
+
+// gdk_backend_for resolves the display backend (`'wayland'`, `'x11'`,
+// `'macos'`, `'windows'`, or `'unknown'`) for `os_kind` using `env_fn`.
+pub fn gdk_backend_for(os_kind string, env_fn EnvLookupFn) string {
+	match os_kind {
+		'linux' {
+			gdk := env_fn('GDK_BACKEND').trim_space().to_lower()
+			st := env_fn('XDG_SESSION_TYPE').trim_space().to_lower()
+			wayland := env_fn('WAYLAND_DISPLAY').trim_space()
+			display := env_fn('DISPLAY').trim_space()
+			if gdk == 'x11' && display != '' {
+				return 'x11'
+			}
+			if gdk == 'wayland' && wayland != '' {
+				return 'wayland'
+			}
+			if wayland != '' {
+				return 'wayland'
+			}
+			if display != '' {
+				return 'x11'
+			}
+			if st == 'wayland' {
+				return 'wayland'
+			}
+			return 'x11'
+		}
+		'macos' {
+			return 'macos'
+		}
+		'windows' {
+			return 'windows'
+		}
+		else {
+			return 'unknown'
+		}
+	}
+}

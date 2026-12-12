@@ -7,6 +7,7 @@ import os
 import sync
 import vulpi.capabilities
 import vulpi.ipc
+import vulpi.plugins.adapters
 import vulpi.webview
 import vulpi.window
 
@@ -54,6 +55,22 @@ pub:
 	app_id string = 'vulpi'
 	// assets registers static/embedded `vulpi://app/` web assets.
 	assets map[string][]u8
+	// min_width sets an optional minimum window width in logical pixels.
+	min_width int
+	// min_height sets an optional minimum window height in logical pixels.
+	min_height int
+	// drag_drop_enabled controls whether drag-and-drop on the webview is enabled.
+	drag_drop_enabled bool = true
+	// automation enables WebDriver automation (`VULPI_WEBVIEW_AUTOMATION=1`).
+	automation bool
+	// custom_schemes lists additional custom URI schemes to register alongside `vulpi://`.
+	custom_schemes []string
+	// content_rules_json optionally installs WebKit Content Blocker rules at startup.
+	content_rules_json string
+	// disable_link_preconnect disables speculative `<link rel="preconnect">` hints.
+	disable_link_preconnect bool
+	// disable_webrtc disables WebRTC peer connections where supported.
+	disable_webrtc bool
 }
 
 // WebviewBackend implements `runtime.Backend` on top of real native
@@ -209,6 +226,15 @@ pub fn (b &WebviewBackend) build_webview_config(title string, width int, height 
 		csp:                        csp
 		user_data_folder:           b.cfg.user_data_folder
 		app_id:                     app_id
+		min_width:                  b.cfg.min_width
+		min_height:                 b.cfg.min_height
+		resizable:                  b.cfg.resizable
+		drag_drop_enabled:          b.cfg.drag_drop_enabled
+		automation:                 b.cfg.automation
+		custom_schemes:             b.cfg.custom_schemes.clone()
+		content_rules_json:         b.cfg.content_rules_json
+		disable_link_preconnect:    b.cfg.disable_link_preconnect
+		disable_webrtc:             b.cfg.disable_webrtc
 	}
 }
 
@@ -309,6 +335,389 @@ pub fn (mut b WebviewBackend) emit_all(event string, payload_json string) ! {
 	for id in ids {
 		b.emit_event(id, event, payload_json)!
 	}
+}
+
+// emit_channel pushes a streaming `ipc.Channel` event (`channel:<id>:<kind>`)
+// to `window_id` (`0` = primary window) safely onto the UI main thread via
+// `webview.dispatch_main`.
+pub fn (mut b WebviewBackend) emit_channel(window_id int, channel_id string, kind ipc.ChannelEventKind, payload_json string) ! {
+	if channel_id.trim_space() == '' {
+		return error('vulpi.runtime: emit_channel requires a non-empty channel_id')
+	}
+	target_id := b.resolve_window_id(window_id)!
+	event_name := ipc.channel_event_name(channel_id, kind)
+	b.emit_event(target_id, event_name, payload_json)!
+}
+
+// emit_channel_data pushes a `channel:<id>:data` payload to `window_id` on the UI thread.
+pub fn (mut b WebviewBackend) emit_channel_data(window_id int, channel_id string, payload_json string) ! {
+	b.emit_channel(window_id, channel_id, .data, payload_json)!
+}
+
+// emit_channel_end pushes a `channel:<id>:end` completion event to `window_id` on the UI thread.
+pub fn (mut b WebviewBackend) emit_channel_end(window_id int, channel_id string, payload_json string) ! {
+	b.emit_channel(window_id, channel_id, .end, payload_json)!
+}
+
+// emit_channel_error pushes a `channel:<id>:error` failure event to `window_id` on the UI thread.
+pub fn (mut b WebviewBackend) emit_channel_error(window_id int, channel_id string, payload_json string) ! {
+	b.emit_channel(window_id, channel_id, .error, payload_json)!
+}
+
+// resolve_window_id returns `window_id` if positive or the primary open window ID.
+fn (mut b WebviewBackend) resolve_window_id(window_id int) !int {
+	b.mu.lock()
+	defer { b.mu.unlock() }
+	if window_id > 0 {
+		if window_id in b.views {
+			return window_id
+		}
+		return error('vulpi.runtime: unknown window id ${window_id}')
+	}
+	ids := b.views.keys()
+	if ids.len == 0 {
+		return error('vulpi.runtime: no open window available')
+	}
+	return ids[0]
+}
+
+// get_view looks up a `webview.WebView` by `window_id` (`0` = primary window).
+fn (mut b WebviewBackend) get_view(window_id int) !(int, webview.WebView) {
+	id := b.resolve_window_id(window_id)!
+	b.mu.lock()
+	defer { b.mu.unlock() }
+	view := b.views[id] or {
+		return error('vulpi.runtime: unknown window id ${id}')
+	}
+	return id, view
+}
+
+// show_window shows `window_id` (`0` = primary) and updates window state.
+pub fn (mut b WebviewBackend) show_window(window_id int) ! {
+	id, view := b.get_view(window_id)!
+	webview.show_view(view)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		if !win.is_visible() && !win.is_closed() {
+			win.show() or {}
+			b.windows[id] = win
+		}
+	}
+	b.mu.unlock()
+}
+
+// hide_window hides `window_id` (`0` = primary) and updates window state.
+pub fn (mut b WebviewBackend) hide_window(window_id int) ! {
+	id, view := b.get_view(window_id)!
+	webview.hide_view(view)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		if win.is_visible() {
+			win.hide() or {}
+			b.windows[id] = win
+		}
+	}
+	b.mu.unlock()
+}
+
+// focus_window focuses `window_id` (`0` = primary) and updates window state.
+pub fn (mut b WebviewBackend) focus_window(window_id int) ! {
+	id, view := b.get_view(window_id)!
+	webview.focus_view(view)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		win.focus() or {}
+		b.windows[id] = win
+	}
+	b.mu.unlock()
+}
+
+// is_window_focused reports whether `window_id` currently has focus.
+pub fn (mut b WebviewBackend) is_window_focused(window_id int) !bool {
+	_, view := b.get_view(window_id)!
+	return webview.is_view_focused(view)
+}
+
+// set_window_size resizes `window_id` in logical or physical coordinates.
+pub fn (mut b WebviewBackend) set_window_size(window_id int, w int, h int, logical bool) ! {
+	id, view := b.get_view(window_id)!
+	webview.set_view_size(view, w, h, logical)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		win.resize(w, h) or {}
+		b.windows[id] = win
+	}
+	b.mu.unlock()
+}
+
+// set_window_position moves `window_id` in logical or physical coordinates.
+pub fn (mut b WebviewBackend) set_window_position(window_id int, x int, y int, logical bool) ! {
+	_, view := b.get_view(window_id)!
+	webview.set_view_position(view, x, y, logical)!
+}
+
+// maximize_window maximizes `window_id` and updates window state.
+pub fn (mut b WebviewBackend) maximize_window(window_id int) ! {
+	id, view := b.get_view(window_id)!
+	webview.maximize_view(view)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		win.maximize() or {}
+		b.windows[id] = win
+	}
+	b.mu.unlock()
+}
+
+// unmaximize_window restores `window_id` from maximized state.
+pub fn (mut b WebviewBackend) unmaximize_window(window_id int) ! {
+	id, view := b.get_view(window_id)!
+	webview.unmaximize_view(view)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		win.restore() or {}
+		b.windows[id] = win
+	}
+	b.mu.unlock()
+}
+
+// minimize_window minimizes `window_id` and updates window state.
+pub fn (mut b WebviewBackend) minimize_window(window_id int) ! {
+	id, view := b.get_view(window_id)!
+	webview.minimize_view(view)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		win.minimize() or {}
+		b.windows[id] = win
+	}
+	b.mu.unlock()
+}
+
+// is_window_maximized reports whether `window_id` is maximized.
+pub fn (mut b WebviewBackend) is_window_maximized(window_id int) !bool {
+	_, view := b.get_view(window_id)!
+	return webview.is_view_maximized(view)
+}
+
+// is_window_minimized reports whether `window_id` is minimized.
+pub fn (mut b WebviewBackend) is_window_minimized(window_id int) !bool {
+	_, view := b.get_view(window_id)!
+	return webview.is_view_minimized(view)
+}
+
+// is_window_fullscreen reports whether `window_id` is fullscreen.
+pub fn (mut b WebviewBackend) is_window_fullscreen(window_id int) !bool {
+	_, view := b.get_view(window_id)!
+	return webview.is_view_fullscreen(view)
+}
+
+// set_window_fullscreen toggles fullscreen on `window_id`.
+pub fn (mut b WebviewBackend) set_window_fullscreen(window_id int, enabled bool) ! {
+	id, view := b.get_view(window_id)!
+	webview.set_view_fullscreen(view, enabled)!
+	b.mu.lock()
+	if mut win := b.windows[id] {
+		win.set_fullscreen(enabled) or {}
+		b.windows[id] = win
+	}
+	b.mu.unlock()
+}
+
+// window_inner_size returns `window_id`'s viewport size in physical pixels.
+pub fn (mut b WebviewBackend) window_inner_size(window_id int) !webview.WindowSize {
+	_, view := b.get_view(window_id)!
+	return webview.view_inner_size(view)
+}
+
+// window_outer_size returns `window_id`'s outer frame size in physical pixels.
+pub fn (mut b WebviewBackend) window_outer_size(window_id int) !webview.WindowSize {
+	_, view := b.get_view(window_id)!
+	return webview.view_outer_size(view)
+}
+
+// window_outer_position returns `window_id`'s outer position in physical pixels.
+pub fn (mut b WebviewBackend) window_outer_position(window_id int) !webview.WindowPosition {
+	_, view := b.get_view(window_id)!
+	return webview.view_outer_position(view)
+}
+
+// window_scale_factor returns `window_id`'s DPI scale factor.
+pub fn (mut b WebviewBackend) window_scale_factor(window_id int) !f64 {
+	_, view := b.get_view(window_id)!
+	return webview.view_scale_factor(view)
+}
+
+// available_monitors returns connected OS displays via `window_id`.
+pub fn (mut b WebviewBackend) available_monitors(window_id int) ![]webview.MonitorInfo {
+	_, view := b.get_view(window_id)!
+	return webview.available_monitors(view)
+}
+
+// primary_monitor returns the primary OS display via `window_id`.
+pub fn (mut b WebviewBackend) primary_monitor(window_id int) !webview.MonitorInfo {
+	_, view := b.get_view(window_id)!
+	return webview.primary_monitor(view)
+}
+
+// open_devtools opens developer tools for `window_id`.
+pub fn (mut b WebviewBackend) open_devtools(window_id int) ! {
+	_, view := b.get_view(window_id)!
+	webview.open_devtools(view)!
+}
+
+// gdk_backend reports the active display server backend (`'x11'`, `'wayland'`,
+// `'macos'`, `'windows'`).
+pub fn (mut b WebviewBackend) gdk_backend(window_id int) string {
+	_, view := b.get_view(window_id) or { return webview.platform_gdk_backend() }
+	return webview.gdk_backend(view)
+}
+
+// install_content_rules compiles and installs WebKit Content Blocker rules on `window_id`.
+pub fn (mut b WebviewBackend) install_content_rules(window_id int, rules_json string) ! {
+	_, view := b.get_view(window_id)!
+	webview.install_content_rules(view, rules_json)!
+}
+
+// WebviewWindowHost adapts a `WebviewBackend` to `adapters.WindowHost` so
+// core `window.*` IPC commands dispatch cleanly to native windows.
+struct WebviewWindowHost {
+mut:
+	backend &WebviewBackend
+}
+
+fn (mut h WebviewWindowHost) show_window(id int) ! {
+	h.backend.show_window(id)!
+}
+
+fn (mut h WebviewWindowHost) hide_window(id int) ! {
+	h.backend.hide_window(id)!
+}
+
+fn (mut h WebviewWindowHost) focus_window(id int) ! {
+	h.backend.focus_window(id)!
+}
+
+fn (mut h WebviewWindowHost) is_window_focused(id int) !bool {
+	return h.backend.is_window_focused(id)
+}
+
+fn (mut h WebviewWindowHost) set_window_size(id int, w int, ht int, logical bool) ! {
+	h.backend.set_window_size(id, w, ht, logical)!
+}
+
+fn (mut h WebviewWindowHost) set_window_position(id int, x int, y int, logical bool) ! {
+	h.backend.set_window_position(id, x, y, logical)!
+}
+
+fn (mut h WebviewWindowHost) maximize_window(id int) ! {
+	h.backend.maximize_window(id)!
+}
+
+fn (mut h WebviewWindowHost) unmaximize_window(id int) ! {
+	h.backend.unmaximize_window(id)!
+}
+
+fn (mut h WebviewWindowHost) minimize_window(id int) ! {
+	h.backend.minimize_window(id)!
+}
+
+fn (mut h WebviewWindowHost) is_window_maximized(id int) !bool {
+	return h.backend.is_window_maximized(id)
+}
+
+fn (mut h WebviewWindowHost) is_window_minimized(id int) !bool {
+	return h.backend.is_window_minimized(id)
+}
+
+fn (mut h WebviewWindowHost) is_window_fullscreen(id int) !bool {
+	return h.backend.is_window_fullscreen(id)
+}
+
+fn (mut h WebviewWindowHost) set_window_fullscreen(id int, enabled bool) ! {
+	h.backend.set_window_fullscreen(id, enabled)!
+}
+
+fn (mut h WebviewWindowHost) window_inner_size(id int) !adapters.WindowSizePayload {
+	sz := h.backend.window_inner_size(id)!
+	return adapters.WindowSizePayload{
+		width:  sz.width
+		height: sz.height
+	}
+}
+
+fn (mut h WebviewWindowHost) window_outer_size(id int) !adapters.WindowSizePayload {
+	sz := h.backend.window_outer_size(id)!
+	return adapters.WindowSizePayload{
+		width:  sz.width
+		height: sz.height
+	}
+}
+
+fn (mut h WebviewWindowHost) window_outer_position(id int) !adapters.WindowPositionPayload {
+	pos := h.backend.window_outer_position(id)!
+	return adapters.WindowPositionPayload{
+		x: pos.x
+		y: pos.y
+	}
+}
+
+fn (mut h WebviewWindowHost) window_scale_factor(id int) !f64 {
+	return h.backend.window_scale_factor(id)
+}
+
+fn (mut h WebviewWindowHost) available_monitors(id int) ![]adapters.WindowMonitorPayload {
+	mons := h.backend.available_monitors(id)!
+	mut out := []adapters.WindowMonitorPayload{cap: mons.len}
+	for m in mons {
+		out << adapters.WindowMonitorPayload{
+			name:         m.name
+			x:            m.x
+			y:            m.y
+			width:        m.width
+			height:       m.height
+			scale_factor: m.scale_factor
+			is_primary:   m.is_primary
+		}
+	}
+	return out
+}
+
+fn (mut h WebviewWindowHost) primary_monitor(id int) !adapters.WindowMonitorPayload {
+	m := h.backend.primary_monitor(id)!
+	return adapters.WindowMonitorPayload{
+		name:         m.name
+		x:            m.x
+		y:            m.y
+		width:        m.width
+		height:       m.height
+		scale_factor: m.scale_factor
+		is_primary:   m.is_primary
+	}
+}
+
+fn (mut h WebviewWindowHost) open_devtools(id int) ! {
+	h.backend.open_devtools(id)!
+}
+
+fn (mut h WebviewWindowHost) gdk_backend(id int) string {
+	return h.backend.gdk_backend(id)
+}
+
+fn (mut h WebviewWindowHost) close_window(id int) ! {
+	target_id := h.backend.resolve_window_id(id)!
+	h.backend.destroy_window(target_id)!
+}
+
+// as_window_host returns an `adapters.WindowHost` backed by this `WebviewBackend`.
+pub fn (mut b WebviewBackend) as_window_host() adapters.WindowHost {
+	return WebviewWindowHost{
+		backend: b
+	}
+}
+
+// bind_window_adapters wires `b` into `ads` so `window.*` IPC commands route
+// to live windows managed by this `WebviewBackend`.
+pub fn (mut b WebviewBackend) bind_window_adapters(ads adapters.Adapters) {
+	ads.set_window_host(b.as_window_host())
 }
 
 // set_title updates both `window.Window` state and the native window title.

@@ -1,17 +1,266 @@
 // Per-frame origin extraction, bridge origin verification, navigation
-// policy enforcement, and Content-Security-Policy helpers for vulpi.webview.
+// policy enforcement, WebKit content rule list helpers, Linux per-frame
+// token sealing, and Content-Security-Policy helpers for vulpi.webview.
 module webview
 
 import net.urllib
+import x.json2
 
 // default_csp_header is the default Content-Security-Policy applied to
 // `vulpi://app/` documents when no explicit `Config.csp` is set.
 pub const default_csp_header = "default-src 'self' vulpi:; script-src 'self' 'unsafe-inline' vulpi:; style-src 'self' 'unsafe-inline' vulpi:; img-src 'self' data: blob: vulpi:; font-src 'self' data: vulpi:; connect-src 'self' vulpi:; object-src 'none'; base-uri 'self' vulpi:; frame-ancestors 'none'"
 
+// default_child_frame_block_rules_json returns a WebKit Content Blocker JSON
+// rule list blocking third-party `http(s)://` and `ws(s)://` subresource
+// requests from untrusted child frames (`WKContentRuleListStore` /
+// `WebKitUserContentFilterStore` / WebView2 resource filter).
+pub fn default_child_frame_block_rules_json() string {
+	return '[{"trigger":{"url-filter":"^https?://.*","load-type":["third-party"]},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://.*","load-type":["third-party"]},"action":{"type":"block"}}]'
+}
+
+// ContentRuleTrigger represents the parsed trigger fields of a WebKit Content
+// Blocker JSON entry used for cross-platform validation and WebView2 enforcement.
+pub struct ContentRuleTrigger {
+pub:
+	// url_filter is the regex/prefix filter string (`url-filter`).
+	url_filter string @[json: 'url-filter']
+	// load_type restricts matching to `first-party` or `third-party` (`load-type`).
+	load_type []string @[json: 'load-type']
+	// resource_type restricts matching by WebKit resource type (`resource-type`).
+	resource_type []string @[json: 'resource-type']
+	// if_domain restricts matching to specific target hostnames (`if-domain`).
+	if_domain []string @[json: 'if-domain']
+	// unless_domain excludes specific target hostnames (`unless-domain`).
+	unless_domain []string @[json: 'unless-domain']
+	// if_top_url restricts matching to specific top-frame URL prefixes (`if-top-url`).
+	if_top_url []string @[json: 'if-top-url']
+	// unless_top_url excludes specific top-frame URL prefixes (`unless-top-url`).
+	unless_top_url []string @[json: 'unless-top-url']
+}
+
+// ContentRuleAction represents the action object of a WebKit Content Blocker rule.
+pub struct ContentRuleAction {
+pub:
+	// kind is the action type (`block`, `block-cookies`, `ignore-previous-rules`).
+	kind string @[json: 'type']
+}
+
+// ContentRule represents one parsed WebKit Content Blocker rule entry.
+pub struct ContentRule {
+pub:
+	// trigger specifies when the rule fires.
+	trigger ContentRuleTrigger
+	// action specifies the action to take when `trigger` matches.
+	action ContentRuleAction
+}
+
+// parse_content_rules parses and validates a WebKit Content Blocker JSON array.
+pub fn parse_content_rules(rules_json string) ![]ContentRule {
+	trimmed := rules_json.trim_space()
+	if trimmed == '' {
+		return []ContentRule{}
+	}
+	rules := json2.decode[[]ContentRule](trimmed) or {
+		return error('webview.origin: invalid content_rules_json: ${err.msg()}')
+	}
+	for rule in rules {
+		if rule.trigger.url_filter.trim_space() == '' {
+			return error('webview.origin: content rule missing trigger.url-filter')
+		}
+		if rule.action.kind.trim_space() == '' {
+			return error('webview.origin: content rule missing action.type')
+		}
+	}
+	return rules
+}
+
+// is_request_blocked_by_rules evaluates parsed WebKit Content Blocker rules for
+// a target URL, resource type (`document`, `script`, `raw`, etc.), and top-frame URL.
+pub fn is_request_blocked_by_rules(rules_json string, target_url string, resource_type string, top_url string) bool {
+	rules := parse_content_rules(rules_json) or { return false }
+	if rules.len == 0 {
+		return false
+	}
+	mut blocked := false
+	target_lower := target_url.trim_space().to_lower()
+	res_lower := resource_type.trim_space().to_lower()
+	top_lower := top_url.trim_space().to_lower()
+	target_host := extract_host_only(target_lower)
+	top_origin := extract_origin(top_lower)
+	target_origin := extract_origin(target_lower)
+	is_third_party := top_origin != '' && target_origin != '' && top_origin != target_origin
+
+	for rule in rules {
+		if !content_url_filter_matches(rule.trigger.url_filter, target_lower) {
+			continue
+		}
+		if rule.trigger.load_type.len > 0 {
+			lt := if is_third_party { 'third-party' } else { 'first-party' }
+			if lt !in rule.trigger.load_type {
+				continue
+			}
+		}
+		if rule.trigger.resource_type.len > 0 && res_lower != '' {
+			if res_lower !in rule.trigger.resource_type {
+				continue
+			}
+		}
+		if rule.trigger.if_domain.len > 0 && !domain_list_matches(rule.trigger.if_domain, target_host) {
+			continue
+		}
+		if rule.trigger.unless_domain.len > 0
+			&& domain_list_matches(rule.trigger.unless_domain, target_host) {
+			continue
+		}
+		if rule.trigger.if_top_url.len > 0 && !prefix_list_matches(rule.trigger.if_top_url, top_lower) {
+			continue
+		}
+		if rule.trigger.unless_top_url.len > 0
+			&& prefix_list_matches(rule.trigger.unless_top_url, top_lower) {
+			continue
+		}
+		if rule.action.kind == 'block' {
+			blocked = true
+		} else if rule.action.kind == 'ignore-previous-rules' {
+			blocked = false
+		}
+	}
+	return blocked
+}
+
+fn content_url_filter_matches(filter string, target_lower string) bool {
+	f := filter.trim_space().to_lower()
+	if f == '.*' || f == '*' {
+		return true
+	}
+	if f == '^https?://' || f == '^https?://.*' {
+		return target_lower.starts_with('http://') || target_lower.starts_with('https://')
+	}
+	if f == '^wss?://' || f == '^wss?://.*' {
+		return target_lower.starts_with('ws://') || target_lower.starts_with('wss://')
+	}
+	clean := f.trim_left('^').trim_right('.*$')
+	if clean == '' {
+		return true
+	}
+	if f.starts_with('^') {
+		return target_lower.starts_with(clean)
+	}
+	return target_lower.contains(clean)
+}
+
+fn extract_host_only(raw_url string) string {
+	parsed := urllib.parse(raw_url) or { return '' }
+	return strip_origin_port(parsed.host).to_lower()
+}
+
+fn domain_list_matches(patterns []string, host string) bool {
+	if host == '' {
+		return false
+	}
+	for pat in patterns {
+		p := pat.trim_space().to_lower()
+		if p == '' {
+			continue
+		}
+		if p.starts_with('*') {
+			suffix := p[1..]
+			if host == suffix.trim_left('.') || host.ends_with(suffix) {
+				return true
+			}
+		} else if host == p {
+			return true
+		}
+	}
+	return false
+}
+
+fn prefix_list_matches(prefixes []string, url string) bool {
+	for pref in prefixes {
+		p := pref.trim_space().to_lower()
+		if p != '' && url.starts_with(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// LinuxBridgeEnvelope wraps a Linux WebKitGTK script message with a per-view
+// non-exportable frame token, frame-origin string, and top-frame flag.
+struct LinuxBridgeEnvelope {
+	token  string @[json: '__vulpi_t']
+	is_top bool   @[json: '__vulpi_top']
+	url    string @[json: '__vulpi_u']
+	msg    string @[json: '__vulpi_m']
+}
+
+// wrap_linux_bridge_script seals outgoing `window.webkit.messageHandlers.vulpi`
+// messages on Linux WebKitGTK 4.1 with an IIFE-private per-view token and the
+// executing frame's `window === window.top` / `location.href` metadata so
+// untrusted child frames cannot spoof the parent frame origin.
+pub fn wrap_linux_bridge_script(source string, token string) string {
+	if token.trim_space() == '' {
+		return source
+	}
+	tok_json := json2.encode(token)
+	prelude := '(function () {
+  "use strict";
+  var __tok = ' + tok_json + ';
+  var __isTop = (window === window.top);
+  var __frameUrl = String((window.location && window.location.href) || "");
+  var __json = JSON.stringify;
+  var __handlers = window.webkit && window.webkit.messageHandlers;
+  var __orig = __handlers && __handlers.vulpi;
+  if (__orig && typeof __orig.postMessage === "function") {
+    var __boundPost = __orig.postMessage.bind(__orig);
+    try {
+      Object.defineProperty(__orig, "postMessage", {
+        value: function (payload) {
+          var wrapped = __json({ __vulpi_t: __tok, __vulpi_top: __isTop, __vulpi_u: __frameUrl, __vulpi_m: String(payload) });
+          return __boundPost(wrapped);
+        },
+        writable: false,
+        configurable: false
+      });
+    } catch (_e) {}
+  }
+})();
+'
+	return prelude + source
+}
+
+// unwrap_linux_bridge_message validates the per-view `expected_token` on Linux
+// and resolves the real sender origin: top-frame messages use `top_frame_uri`
+// (read directly from WebKitWebView in C), while opted-in subframe messages use
+// the subframe's origin and reject unless listed in `allow_subframe_origins`.
+pub fn unwrap_linux_bridge_message(raw string, expected_token string, top_frame_uri string, allow_subframe_origins []string) !(string, string) {
+	if expected_token.trim_space() == '' {
+		return raw, extract_origin(top_frame_uri)
+	}
+	env := json2.decode[LinuxBridgeEnvelope](raw) or {
+		return error('webview.origin: missing Linux bridge frame envelope')
+	}
+	if env.token == '' || env.token != expected_token {
+		return error('webview.origin: invalid or forged frame token')
+	}
+	if env.is_top {
+		return env.msg, extract_origin(top_frame_uri)
+	}
+	if allow_subframe_origins.len == 0 {
+		return error('webview.origin: subframe bridge call denied')
+	}
+	sub_origin := extract_origin(env.url)
+	if sub_origin == '' {
+		return error('webview.origin: subframe has empty/unsafe origin')
+	}
+	return env.msg, sub_origin
+}
+
 // extract_origin normalizes a full URL into its security origin string:
 //   - `https://example.com:8443/app` -> `https://example.com:8443`
 //   - `http://localhost:5173/` -> `http://localhost:5173`
 //   - `vulpi://app/index.html` -> `vulpi://app`
+//   - `dezapp://localhost/index.html` -> `dezapp://localhost`
 //   - `file:///tmp/page.html` -> `file://`
 //   - `about:blank` -> `about:blank`
 // Dangerous or unparseable URLs (`javascript:`, `data:`, `vbscript:`,
@@ -69,14 +318,34 @@ pub fn is_bridge_origin_allowed(sender_origin string, attach_origin string, allo
 	return false
 }
 
+// is_custom_scheme_allowed reports whether `scheme` is enabled via `cfg.custom_schemes`
+// or currently registered on the global `ProtocolRegistry`.
+fn is_custom_scheme_allowed(scheme string, cfg Config) bool {
+	norm := scheme.trim_space().to_lower()
+	if norm == '' {
+		return false
+	}
+	for s in cfg.custom_schemes {
+		if s.trim_space().to_lower() == norm {
+			return true
+		}
+	}
+	for s in default_protocol_registry().registered_schemes() {
+		if s == norm {
+			return true
+		}
+	}
+	return false
+}
+
 // check_navigation reports whether top-level navigation to `target_url`
 // is allowed under `cfg`. Dangerous schemes (`javascript:`, `data:`,
 // `vbscript:`), null bytes, and embedded credentials are always denied.
-// `vulpi://` and `about:blank` are allowed; `file://` is allowed when
-// `cfg.url` uses `file://` (same origin) or `navigation_allowlist` grants
-// it; `http://`/`https://` is allowed only for `cfg.url`'s own origin
-// or when `cfg.allow_remote_navigation` is true and the URL matches
-// `cfg.navigation_allowlist`.
+// `vulpi://`, registered `cfg.custom_schemes`, and `about:blank` are allowed;
+// `file://` is allowed when `cfg.url` uses `file://` (same origin) or
+// `navigation_allowlist` grants it; `http://`/`https://` is allowed only
+// for `cfg.url`'s own origin or when `cfg.allow_remote_navigation` is true
+// and the URL matches `cfg.navigation_allowlist`.
 pub fn check_navigation(target_url string, cfg Config) bool {
 	trimmed := target_url.trim_space()
 	if trimmed == '' || trimmed.contains('\0') {
@@ -98,6 +367,9 @@ pub fn check_navigation(target_url string, cfg Config) bool {
 	if scheme == 'vulpi' {
 		host := parsed.host.to_lower()
 		return host == 'app' || host == 'localhost' || host == 'ipc-bin'
+	}
+	if is_custom_scheme_allowed(scheme, cfg) {
+		return parsed.host.trim_space() != '' || trimmed.starts_with('${scheme}://')
 	}
 	if scheme == 'file' {
 		if cfg.url.to_lower().starts_with('file://') {

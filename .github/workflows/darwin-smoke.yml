@@ -24,7 +24,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          v -o "${RUNNER_TEMP}/vulpi-bridge-probe" examples/bridge-probe/
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD" ~/.vmodules/vulpi
+          v -no-parallel -cc clang -o "${RUNNER_TEMP}/vulpi-bridge-probe" examples/bridge-probe/
       - name: Run bridge-probe (60s budget)
         shell: bash
         run: |

@@ -1,0 +1,473 @@
+// GTK3 and WebKitGTK 4.1 native helpers for vulpi.webview (Linux).
+#ifndef VULPI_WEBVIEW_LINUX_NATIVE_H
+#define VULPI_WEBVIEW_LINUX_NATIVE_H
+
+#include <dlfcn.h>
+#include <gio/gio.h>
+#include <gtk/gtk.h>
+#include <string.h>
+#include <webkit2/webkit2.h>
+
+typedef void (*VulpiLinuxFilterReadyFn)(void *user_data, int ok);
+typedef void (*VulpiLinuxGeometryFn)(void *user_data, int is_resize, int a, int b);
+
+// --- Bounded GInputStream wrapper for O(1)-memory ranged file streaming ---
+
+typedef struct _VulpiBoundedStream {
+    GInputStream parent_instance;
+    GInputStream *inner;
+    guint64 remaining;
+} VulpiBoundedStream;
+
+typedef struct _VulpiBoundedStreamClass {
+    GInputStreamClass parent_class;
+} VulpiBoundedStreamClass;
+
+G_DEFINE_TYPE(VulpiBoundedStream, vulpi_bounded_stream, G_TYPE_INPUT_STREAM)
+
+static gssize vulpi_bounded_stream_read(GInputStream *stream, void *buffer, gsize count,
+    GCancellable *cancellable, GError **error) {
+    VulpiBoundedStream *self = (VulpiBoundedStream *)stream;
+    if (self->inner == NULL || self->remaining == 0 || count == 0) {
+        return 0;
+    }
+    gsize to_read = (guint64)count > self->remaining ? (gsize)self->remaining : count;
+    gssize n = g_input_stream_read(self->inner, buffer, to_read, cancellable, error);
+    if (n > 0) {
+        self->remaining -= (guint64)n;
+    }
+    return n;
+}
+
+static gboolean vulpi_bounded_stream_close(GInputStream *stream, GCancellable *cancellable,
+    GError **error) {
+    VulpiBoundedStream *self = (VulpiBoundedStream *)stream;
+    if (self->inner == NULL) {
+        return TRUE;
+    }
+    return g_input_stream_close(self->inner, cancellable, error);
+}
+
+static void vulpi_bounded_stream_finalize(GObject *object) {
+    VulpiBoundedStream *self = (VulpiBoundedStream *)object;
+    if (self->inner != NULL) {
+        g_object_unref(self->inner);
+        self->inner = NULL;
+    }
+    G_OBJECT_CLASS(vulpi_bounded_stream_parent_class)->finalize(object);
+}
+
+static void vulpi_bounded_stream_init(VulpiBoundedStream *self) {
+    self->inner = NULL;
+    self->remaining = 0;
+}
+
+static void vulpi_bounded_stream_class_init(VulpiBoundedStreamClass *klass) {
+    GInputStreamClass *istream_class = G_INPUT_STREAM_CLASS(klass);
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    istream_class->read_fn = vulpi_bounded_stream_read;
+    istream_class->close_fn = vulpi_bounded_stream_close;
+    object_class->finalize = vulpi_bounded_stream_finalize;
+}
+
+static void *vulpi_gtk_open_bounded_file_stream(const char *file_path, guint64 start, guint64 length) {
+    if (file_path == NULL || file_path[0] == '\0') {
+        return g_memory_input_stream_new_from_data(NULL, 0, NULL);
+    }
+    if (length == 0) {
+        return g_memory_input_stream_new_from_data(NULL, 0, NULL);
+    }
+    GFile *gfile = g_file_new_for_path(file_path);
+    if (gfile == NULL) {
+        return NULL;
+    }
+    GFileInputStream *raw = g_file_read(gfile, NULL, NULL);
+    g_object_unref(gfile);
+    if (raw == NULL) {
+        return NULL;
+    }
+    if (start > 0 && !g_seekable_seek(G_SEEKABLE(raw), (goffset)start, G_SEEK_SET, NULL, NULL)) {
+        g_object_unref(raw);
+        return NULL;
+    }
+    VulpiBoundedStream *wrapped = (VulpiBoundedStream *)g_object_new(vulpi_bounded_stream_get_type(), NULL);
+    wrapped->inner = G_INPUT_STREAM(raw);
+    wrapped->remaining = length;
+    return (void *)wrapped;
+}
+
+// --- WebKitURIRequest inspection & settings hardening ---
+
+static const char *vulpi_gtk_scheme_request_method(void *request) {
+    if (request == NULL) return "GET";
+#if WEBKIT_CHECK_VERSION(2, 36, 0)
+    const char *m = webkit_uri_scheme_request_get_http_method(WEBKIT_URI_SCHEME_REQUEST(request));
+    return (m != NULL && m[0] != '\0') ? m : "GET";
+#else
+    return "GET";
+#endif
+}
+
+static const char *vulpi_gtk_scheme_request_header(void *request, const char *name) {
+    if (request == NULL || name == NULL) return "";
+#if WEBKIT_CHECK_VERSION(2, 36, 0)
+    SoupMessageHeaders *hdrs = webkit_uri_scheme_request_get_http_headers(WEBKIT_URI_SCHEME_REQUEST(request));
+    if (hdrs == NULL) return "";
+    const char *val = soup_message_headers_get_one(hdrs, name);
+    return val != NULL ? val : "";
+#else
+    (void)name;
+    return "";
+#endif
+}
+
+static void vulpi_gtk_set_automation_allowed(void *ctx, int allowed) {
+    if (ctx == NULL) return;
+    webkit_web_context_set_automation_allowed(WEBKIT_WEB_CONTEXT(ctx), allowed != 0 ? TRUE : FALSE);
+}
+
+static void vulpi_gtk_settings_harden(void *settings_ptr, int disable_preconnect, int disable_webrtc) {
+    if (settings_ptr == NULL) return;
+    typedef void (*SetEnableWebrtcFn)(void *, gboolean);
+    typedef void *(*GetAllFeaturesFn)(void);
+    typedef void *(*FeatureListFindFn)(void *, const gchar *);
+    typedef void (*FeatureListUnrefFn)(void *);
+    typedef void (*SetFeatureEnabledFn)(void *, void *, gboolean);
+    void *wk = dlopen(NULL, RTLD_LAZY);
+    if (wk == NULL) {
+        wk = dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (wk == NULL) return;
+    if (disable_webrtc) {
+        SetEnableWebrtcFn set_webrtc = NULL;
+        *(void **)(&set_webrtc) = dlsym(wk, "webkit_settings_set_enable_webrtc");
+        if (set_webrtc != NULL) {
+            set_webrtc(settings_ptr, FALSE);
+        }
+    }
+    GetAllFeaturesFn get_all = NULL;
+    FeatureListFindFn list_find = NULL;
+    FeatureListUnrefFn list_unref = NULL;
+    SetFeatureEnabledFn set_feat = NULL;
+    *(void **)(&get_all) = dlsym(wk, "webkit_settings_get_all_features");
+    *(void **)(&list_find) = dlsym(wk, "webkit_feature_list_find");
+    *(void **)(&list_unref) = dlsym(wk, "webkit_feature_list_unref");
+    *(void **)(&set_feat) = dlsym(wk, "webkit_settings_set_feature_enabled");
+    if (get_all != NULL && list_find != NULL && list_unref != NULL && set_feat != NULL) {
+        void *all = get_all();
+        if (all != NULL) {
+            if (disable_preconnect) {
+                void *f1 = list_find(all, "LinkPreconnect");
+                if (f1 != NULL) set_feat(settings_ptr, f1, FALSE);
+                void *f2 = list_find(all, "LinkPreconnectEarlyHintsEnabled");
+                if (f2 != NULL) set_feat(settings_ptr, f2, FALSE);
+            }
+            if (disable_webrtc) {
+                void *fw = list_find(all, "PeerConnectionEnabled");
+                if (fw != NULL) set_feat(settings_ptr, fw, FALSE);
+            }
+            list_unref(all);
+        }
+    }
+}
+
+static void vulpi_gtk_open_devtools(void *view_ptr) {
+    if (view_ptr == NULL) return;
+    WebKitWebView *view = WEBKIT_WEB_VIEW(view_ptr);
+    WebKitSettings *settings = webkit_web_view_get_settings(view);
+    if (settings != NULL) {
+        webkit_settings_set_enable_developer_extras(settings, TRUE);
+    }
+    WebKitWebInspector *inspector = webkit_web_view_get_inspector(view);
+    if (inspector != NULL) {
+        webkit_web_inspector_show(inspector);
+    }
+}
+
+static void vulpi_gtk_drag_drop_set(void *view_ptr, int enabled) {
+    if (view_ptr == NULL) return;
+    if (!enabled) {
+        gtk_drag_dest_unset(GTK_WIDGET(view_ptr));
+    }
+}
+
+static void vulpi_gtk_add_user_script_allowlist(void *manager_ptr, const char *source,
+    int all_frames, const char *allow_lines) {
+    if (manager_ptr == NULL || source == NULL) return;
+    WebKitUserContentManager *manager = WEBKIT_USER_CONTENT_MANAGER(manager_ptr);
+    WebKitUserContentInjectedFrames frames = all_frames
+        ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES
+        : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME;
+    gchar **allow_list = NULL;
+    if (allow_lines != NULL && allow_lines[0] != '\0') {
+        allow_list = g_strsplit(allow_lines, "\n", -1);
+    }
+    WebKitUserScript *script = webkit_user_script_new(
+        source,
+        frames,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+        (const gchar * const *)allow_list,
+        NULL);
+    if (allow_list != NULL) {
+        g_strfreev(allow_list);
+    }
+    if (script != NULL) {
+        webkit_user_content_manager_add_script(manager, script);
+        webkit_user_script_unref(script);
+    }
+}
+
+typedef struct VulpiFilterSaveCtx {
+    WebKitUserContentManager *manager;
+    WebKitUserContentFilterStore *store;
+    VulpiLinuxFilterReadyFn ready_cb;
+    void *user_data;
+} VulpiFilterSaveCtx;
+
+static void on_vulpi_filter_saved(GObject *source, GAsyncResult *res, gpointer data) {
+    (void)source;
+    VulpiFilterSaveCtx *fctx = (VulpiFilterSaveCtx *)data;
+    if (fctx == NULL) return;
+    GError *err = NULL;
+    WebKitUserContentFilter *filter = webkit_user_content_filter_store_save_finish(
+        fctx->store, res, &err);
+    int ok = 0;
+    if (filter != NULL && fctx->manager != NULL) {
+        webkit_user_content_manager_add_filter(fctx->manager, filter);
+        webkit_user_content_filter_unref(filter);
+        ok = 1;
+    }
+    if (err != NULL) {
+        g_error_free(err);
+    }
+    if (fctx->ready_cb != NULL) {
+        fctx->ready_cb(fctx->user_data, ok);
+    }
+    if (fctx->manager != NULL) g_object_unref(fctx->manager);
+    if (fctx->store != NULL) g_object_unref(fctx->store);
+    g_free(fctx);
+}
+
+static void vulpi_gtk_install_content_rules(void *manager_ptr, const char *store_dir,
+    const char *identifier, const char *rules_json, VulpiLinuxFilterReadyFn ready_cb,
+    void *user_data) {
+    if (manager_ptr == NULL || store_dir == NULL || identifier == NULL || rules_json == NULL) {
+        if (ready_cb != NULL) ready_cb(user_data, 0);
+        return;
+    }
+    WebKitUserContentManager *manager = WEBKIT_USER_CONTENT_MANAGER(manager_ptr);
+    WebKitUserContentFilterStore *store = webkit_user_content_filter_store_new(store_dir);
+    if (store == NULL) {
+        if (ready_cb != NULL) ready_cb(user_data, 0);
+        return;
+    }
+    GBytes *bytes = g_bytes_new(rules_json, strnlen(rules_json, 4194304));
+    VulpiFilterSaveCtx *fctx = g_new0(VulpiFilterSaveCtx, 1);
+    fctx->manager = (WebKitUserContentManager *)g_object_ref(manager);
+    fctx->store = store;
+    fctx->ready_cb = ready_cb;
+    fctx->user_data = user_data;
+    webkit_user_content_filter_store_save(store, identifier, bytes, NULL,
+        on_vulpi_filter_saved, fctx);
+    g_bytes_unref(bytes);
+}
+
+// --- Window control, multi-monitor, DPI scale, and GDK backend helpers ---
+
+static void vulpi_gtk_set_window_constraints(void *win_ptr, int min_w, int min_h, int resizable) {
+    if (win_ptr == NULL) return;
+    GtkWindow *window = GTK_WINDOW(win_ptr);
+    gtk_window_set_resizable(window, resizable != 0 ? TRUE : FALSE);
+    if (min_w > 0 || min_h > 0) {
+        GdkGeometry geom;
+        memset(&geom, 0, sizeof(geom));
+        geom.min_width = min_w > 0 ? min_w : 1;
+        geom.min_height = min_h > 0 ? min_h : 1;
+        gtk_window_set_geometry_hints(window, NULL, &geom, GDK_HINT_MIN_SIZE);
+    }
+}
+
+static int vulpi_gtk_is_focused(void *win_ptr) {
+    if (win_ptr == NULL) return 0;
+    return gtk_window_is_active(GTK_WINDOW(win_ptr)) ? 1 : 0;
+}
+
+static void vulpi_gtk_window_states(void *win_ptr, int *is_max, int *is_min, int *is_fs) {
+    *is_max = 0;
+    *is_min = 0;
+    *is_fs = 0;
+    if (win_ptr == NULL) return;
+    GdkWindow *surface = gtk_widget_get_window(GTK_WIDGET(win_ptr));
+    if (surface == NULL) {
+        *is_max = gtk_window_is_maximized(GTK_WINDOW(win_ptr)) ? 1 : 0;
+        return;
+    }
+    GdkWindowState st = gdk_window_get_state(surface);
+    *is_max = (st & GDK_WINDOW_STATE_MAXIMIZED) ? 1 : 0;
+    *is_min = (st & GDK_WINDOW_STATE_ICONIFIED) ? 1 : 0;
+    *is_fs = (st & GDK_WINDOW_STATE_FULLSCREEN) ? 1 : 0;
+}
+
+static void vulpi_gtk_maximize(void *win_ptr) {
+    if (win_ptr != NULL) gtk_window_maximize(GTK_WINDOW(win_ptr));
+}
+
+static void vulpi_gtk_unmaximize(void *win_ptr) {
+    if (win_ptr != NULL) gtk_window_unmaximize(GTK_WINDOW(win_ptr));
+}
+
+static void vulpi_gtk_minimize(void *win_ptr) {
+    if (win_ptr != NULL) gtk_window_iconify(GTK_WINDOW(win_ptr));
+}
+
+static void vulpi_gtk_set_fullscreen(void *win_ptr, int enabled) {
+    if (win_ptr == NULL) return;
+    if (enabled) gtk_window_fullscreen(GTK_WINDOW(win_ptr));
+    else gtk_window_unfullscreen(GTK_WINDOW(win_ptr));
+}
+
+static double vulpi_gtk_scale_factor(void *win_ptr) {
+    if (win_ptr == NULL) return 1.0;
+    gint s = gtk_widget_get_scale_factor(GTK_WIDGET(win_ptr));
+    return s > 0 ? (double)s : 1.0;
+}
+
+static void vulpi_gtk_set_size(void *win_ptr, int w, int h, int logical) {
+    if (win_ptr == NULL || w <= 0 || h <= 0) return;
+    double scale = logical ? 1.0 : vulpi_gtk_scale_factor(win_ptr);
+    int lw = (int)((double)w / scale);
+    int lh = (int)((double)h / scale);
+    if (lw < 1) lw = 1;
+    if (lh < 1) lh = 1;
+    gtk_window_resize(GTK_WINDOW(win_ptr), lw, lh);
+}
+
+static void vulpi_gtk_set_position(void *win_ptr, int x, int y, int logical) {
+    if (win_ptr == NULL) return;
+    double scale = logical ? 1.0 : vulpi_gtk_scale_factor(win_ptr);
+    int lx = (int)((double)x / scale);
+    int ly = (int)((double)y / scale);
+    gtk_window_move(GTK_WINDOW(win_ptr), lx, ly);
+}
+
+static void vulpi_gtk_get_geometry(void *win_ptr, void *view_ptr, int *inner_w, int *inner_h,
+    int *outer_w, int *outer_h, int *outer_x, int *outer_y, double *out_scale) {
+    *inner_w = 0;
+    *inner_h = 0;
+    *outer_w = 0;
+    *outer_h = 0;
+    *outer_x = 0;
+    *outer_y = 0;
+    *out_scale = 1.0;
+    if (win_ptr == NULL) return;
+    GtkWindow *win = GTK_WINDOW(win_ptr);
+    double scale = vulpi_gtk_scale_factor(win_ptr);
+    *out_scale = scale;
+    int ow = 0, oh = 0, ox = 0, oy = 0;
+    gtk_window_get_size(win, &ow, &oh);
+    gtk_window_get_position(win, &ox, &oy);
+    int iw = ow, ih = oh;
+    if (view_ptr != NULL) {
+        int aw = gtk_widget_get_allocated_width(GTK_WIDGET(view_ptr));
+        int ah = gtk_widget_get_allocated_height(GTK_WIDGET(view_ptr));
+        if (aw > 0 && ah > 0) {
+            iw = aw;
+            ih = ah;
+        }
+    }
+    *inner_w = (int)((double)iw * scale);
+    *inner_h = (int)((double)ih * scale);
+    *outer_w = (int)((double)ow * scale);
+    *outer_h = (int)((double)oh * scale);
+    *outer_x = (int)((double)ox * scale);
+    *outer_y = (int)((double)oy * scale);
+}
+
+static int vulpi_gtk_monitor_count(void *win_ptr) {
+    GdkDisplay *display = win_ptr != NULL
+        ? gtk_widget_get_display(GTK_WIDGET(win_ptr))
+        : gdk_display_get_default();
+    if (display == NULL) return 0;
+    return gdk_display_get_n_monitors(display);
+}
+
+static int vulpi_gtk_monitor_at(void *win_ptr, int idx, int *x, int *y, int *w, int *h,
+    double *scale, int *is_primary, char *name_buf, int name_cap) {
+    GdkDisplay *display = win_ptr != NULL
+        ? gtk_widget_get_display(GTK_WIDGET(win_ptr))
+        : gdk_display_get_default();
+    if (display == NULL) return 0;
+    int count = gdk_display_get_n_monitors(display);
+    if (idx < 0 || idx >= count) return 0;
+    GdkMonitor *mon = gdk_display_get_monitor(display, idx);
+    if (mon == NULL) return 0;
+    GdkRectangle geo;
+    gdk_monitor_get_geometry(mon, &geo);
+    gint sf = gdk_monitor_get_scale_factor(mon);
+    double dsf = sf > 0 ? (double)sf : 1.0;
+    *x = (int)((double)geo.x * dsf);
+    *y = (int)((double)geo.y * dsf);
+    *w = (int)((double)geo.width * dsf);
+    *h = (int)((double)geo.height * dsf);
+    *scale = dsf;
+    *is_primary = gdk_monitor_is_primary(mon) ? 1 : 0;
+    if (name_buf != NULL && name_cap > 0) {
+        const char *model = gdk_monitor_get_model(mon);
+        if (model == NULL || model[0] == '\0') model = "Monitor";
+        snprintf(name_buf, (size_t)name_cap, "%s", model);
+    }
+    return 1;
+}
+
+static const char *vulpi_gtk_gdk_backend_name(void *win_ptr) {
+    GdkDisplay *display = win_ptr != NULL
+        ? gtk_widget_get_display(GTK_WIDGET(win_ptr))
+        : gdk_display_get_default();
+    if (display == NULL) return "";
+    const char *type_name = G_OBJECT_TYPE_NAME(display);
+    if (type_name == NULL) return "";
+    if (strstr(type_name, "Wayland") != NULL) return "wayland";
+    if (strstr(type_name, "X11") != NULL) return "x11";
+    return "";
+}
+
+static gboolean vulpi_gtk_configure_callback(GtkWidget *widget, GdkEventConfigure *ev,
+    gpointer user_data) {
+    (void)widget;
+    (void)ev;
+    // Actual throttling and deduplication is performed by the caller in V.
+    VulpiLinuxGeometryFn fn = (VulpiLinuxGeometryFn)g_object_get_data(G_OBJECT(widget), "vulpi-geo-fn");
+    if (fn != NULL && ev != NULL) {
+        int last_x = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-last-x"));
+        int last_y = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-last-y"));
+        int last_w = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-last-w"));
+        int last_h = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-last-h"));
+        int has_prev = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-has-geo"));
+        double s = vulpi_gtk_scale_factor(widget);
+        int px = (int)((double)ev->x * s);
+        int py = (int)((double)ev->y * s);
+        int pw = (int)((double)ev->width * s);
+        int ph = (int)((double)ev->height * s);
+        if (!has_prev || px != last_x || py != last_y) {
+            g_object_set_data(G_OBJECT(widget), "vulpi-last-x", GINT_TO_POINTER(px));
+            g_object_set_data(G_OBJECT(widget), "vulpi-last-y", GINT_TO_POINTER(py));
+            if (has_prev) fn(user_data, 0, px, py);
+        }
+        if (!has_prev || pw != last_w || ph != last_h) {
+            g_object_set_data(G_OBJECT(widget), "vulpi-last-w", GINT_TO_POINTER(pw));
+            g_object_set_data(G_OBJECT(widget), "vulpi-last-h", GINT_TO_POINTER(ph));
+            if (has_prev) fn(user_data, 1, pw, ph);
+        }
+        g_object_set_data(G_OBJECT(widget), "vulpi-has-geo", GINT_TO_POINTER(1));
+    }
+    return FALSE;
+}
+
+static gulong vulpi_gtk_connect_configure(void *win_ptr, VulpiLinuxGeometryFn fn, void *user_data) {
+    if (win_ptr == NULL || fn == NULL) return 0;
+    g_object_set_data(G_OBJECT(win_ptr), "vulpi-geo-fn", (gpointer)fn);
+    return g_signal_connect_data(win_ptr, "configure-event",
+        G_CALLBACK(vulpi_gtk_configure_callback), user_data, NULL, (GConnectFlags)0);
+}
+
+#endif
