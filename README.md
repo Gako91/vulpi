@@ -110,14 +110,16 @@ module from the checkout when the checkout directory is named `vulpi`
 (as in CI). A checkout under a different name needs the install or the
 `~/.vmodules/vulpi` link above.
 
-## System tray (Linux)
+## System tray (desktop)
 
 Opt in with `webview.run_with_tray` to keep a window alive when it is
-closed, restore it from a native tray icon, and quit explicitly. This
-uses GTK 3's legacy status icon and requires a compatible tray host;
-without one, closing the window exits normally. See the
-[tray example](examples/tray/README.md). macOS and Windows tray support
-is not implemented. The GUI acceptance checklist has not yet been run.
+closed, restore it from a native tray menu and quit explicitly. Linux
+uses GTK 3 XEmbed on X11 and StatusNotifierItem/dbusmenu on Wayland,
+macOS uses NSStatusItem, and Windows uses Shell_NotifyIconW.
+Linux requires a compatible tray host; without one, closing the window
+exits normally. See the [tray example](examples/tray/README.md) for icon
+names, session requirements and manual acceptance steps. The new backends
+have not yet been live GUI verified.
 
 ## Website
 

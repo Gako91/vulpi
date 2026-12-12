@@ -1,5 +1,7 @@
 module webview
 
+import vulpi.ipc
+
 fn test_tray_defaults_are_valid() {
 	TrayConfig{}.validate()!
 }
@@ -24,9 +26,36 @@ fn test_tray_rejects_bad_tooltips() {
 	}
 }
 
-fn test_tray_closed_view_fails_without_native_calls() {
+fn closed_tray_test_view() WebView {
 	$if linux {
-		mut view := WebView(LinuxWebView{})
+		return WebView(LinuxWebView{
+			bridge_ctx: &BridgeContext{
+				router: &ipc.Router{}
+			}
+			closed: true
+		})
+	} $else $if darwin {
+		return WebView(DarwinWebView{
+			bridge_ctx: &BridgeContext{
+				router: &ipc.Router{}
+			}
+			closed: true
+		})
+	} $else $if windows {
+		return WebView(WindowsWebView{
+			bridge_ctx: &BridgeContext{
+				router: &ipc.Router{}
+			}
+			closed: true
+		})
+	} $else {
+		panic('tray test requires a desktop target')
+	}
+}
+
+fn test_tray_closed_view_fails_without_native_calls() {
+	$if linux || darwin || windows {
+		mut view := closed_tray_test_view()
 		run_with_tray(mut view, TrayConfig{}) or {
 			assert err is BackendError
 			return
@@ -36,8 +65,8 @@ fn test_tray_closed_view_fails_without_native_calls() {
 }
 
 fn test_tray_validates_before_native_calls() {
-	$if linux {
-		mut view := WebView(LinuxWebView{})
+	$if linux || darwin || windows {
+		mut view := closed_tray_test_view()
 		run_with_tray(mut view, TrayConfig{ icon_name: '' }) or {
 			assert err is InvalidConfigError
 			return

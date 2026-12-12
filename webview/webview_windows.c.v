@@ -43,4 +43,7 @@ $if windows {
 
 	// vulpi_wv2_run runs the Win32 message loop until close.
 	fn C.vulpi_wv2_run(handle voidptr)
+
+	// vulpi_wv2_run_tray runs the native tray loop; 0 means setup failed.
+	fn C.vulpi_wv2_run_tray(handle voidptr, icon_name &char, tooltip &char) int
 }

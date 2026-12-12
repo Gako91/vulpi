@@ -1,4 +1,4 @@
-// Opt-in Linux system tray example: close to tray, restore, and quit.
+// Opt-in desktop system tray example: close to tray, restore, and quit.
 module main
 
 import vulpi.platform
@@ -15,6 +15,14 @@ fn main() {
 	}) or {
 		$if linux {
 			if mut view is webview.LinuxWebView {
+				view.close()
+			}
+		} $else $if darwin {
+			if mut view is webview.DarwinWebView {
+				view.close()
+			}
+		} $else $if windows {
+			if mut view is webview.WindowsWebView {
 				view.close()
 			}
 		}

@@ -48,13 +48,9 @@ pub fn supports(cap Capability) bool {
 
 // supports_on reports whether `os` supports `cap`. It is the testable
 // core of `supports`: `.unknown` supports no capability, while every
-// known desktop OS supports the capabilities Vulpi is built on, except
-// tray, which currently has a Linux implementation only. A true tray
-// result does not guarantee that a desktop session has a tray host.
+// known desktop OS supports the capabilities Vulpi is built on.
+// A true tray result does not guarantee an available desktop tray host.
 pub fn supports_on(os OS, cap Capability) bool {
-	if cap == .tray {
-		return os == .linux
-	}
 	return match os {
 		.linux, .macos, .windows { true }
 		.unknown { false }

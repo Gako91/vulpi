@@ -289,7 +289,7 @@ fn (mut wv LinuxWebView) run_tray(cfg TrayConfig) ! {
 	result := unsafe { C.vulpi_linux_run_tray(wv.window, cfg.icon_name.str, cfg.tooltip.str) }
 	if result == 0 {
 		return BackendError{
-			message: 'webview: could not create tray (missing themed icon or active GTK main loop)'
+			message: 'webview: could not create tray (missing themed icon, session bus setup failure, or active GTK main loop)'
 		}
 	}
 	if result == 2 {

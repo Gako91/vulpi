@@ -1,44 +1,52 @@
-# System tray example (Linux)
+# Desktop system tray example
 
-This native V example uses the existing GTK 3/WebKitGTK backend and
-requires no extra libraries. It is an opt-in desktop background app,
-not a service, autostart entry, or web-accessible IPC command.
-
-From the repository root, in a graphical Linux session:
+This native V example is an opt-in desktop background app, not a service,
+autostart entry or web-accessible IPC command. It uses existing system
+libraries only. From the repository root, in a graphical desktop session:
 
 ```sh
 v run examples/tray/
 ```
 
-Use a desktop that provides a legacy XEmbed system tray, for example
-Xfce with its notification area enabled. GTK 3's deprecated GtkStatusIcon
-is used here because it is already available in Vulpi's GTK dependency.
-Some GNOME/Wayland desktops do not expose such a host; StatusNotifierItem
-and AppIndicator support are not implemented in this change.
+On Windows first compile the WebView2 C++ shim and provide WebView2Loader.dll
+as described in the Windows webview CI job; build with `v -cc gcc`.
+
+| Platform | Backend | Requirements |
+|---|---|---|
+| Linux X11 | GTK 3 GtkStatusIcon | XEmbed notification area |
+| Linux Wayland | D-Bus StatusNotifierItem + dbusmenu | Session bus, compatible watcher and host (e.g. KDE Plasma or GNOME with a suitable extension) |
+| macOS | NSStatusItem + NSMenu | macOS 11+ |
+| Windows | Shell_NotifyIconW | Explorer notification area |
+
+The default icon name works across all backends. Linux accepts GTK theme
+icon names, macOS accepts SF Symbol or NSImage names, and Windows accepts
+application-x-executable, dialog-information, dialog-warning, dialog-error.
+Tooltip text on Windows is limited by NOTIFYICONDATAW. A missing or invalid
+icon produces BackendError; the caller retains its webview on setup failure.
+A Linux session without a registered tray host closes normally instead of
+hiding. Wayland tray readiness is confirmed asynchronously by checking the
+watcher's registration and host properties. A missing session bus is a setup
+error. Linux X11 continues using XEmbed; X11-only StatusNotifierItem panels
+without XEmbed are not covered.
 
 ## Manual acceptance checklist (not yet executed)
 
-1. Launch the example; verify the window and the application status icon
-   appear. Hover over the icon to see the tooltip.
-2. Close the window using its title-bar close button. The window should
-   hide without stopping the process, provided the icon is embedded.
-3. Click the icon or right-click and choose **Show**. The same window
-   should return. Repeat several times.
-4. While hidden, stop/remove the tray host. The window should become
-   visible again, rather than leaving an inaccessible background process.
-5. Right-click the tray icon and choose **Quit**. The process and icon
-   should exit cleanly.
-6. Launch without a compatible tray host: the window must remain usable;
-   closing it should exit normally. With DISPLAY and WAYLAND_DISPLAY
-   unset, creation must fail with the existing typed NoDisplayError.
-7. Supply a nonexistent theme icon in TrayConfig: run_with_tray should
-   return BackendError without consuming the view; close it normally.
+1. Launch and verify the window and native tray icon appear; inspect tooltip.
+   On Wayland wait for the StatusNotifierItem host to register the icon.
+2. Close via the title-bar button. With a usable tray, the same process and
+   webview should stay alive and hidden.
+3. Choose Show or activate the tray icon (macOS uses its menu).
+   Repeat hide/restore several times; confirm the same webview state.
+4. On Linux remove the host while hidden; confirm restoration. Test KDE
+   Wayland with a real watcher and a hostless session. On Windows restart
+   Explorer and verify the icon reappears or the hidden window restores.
+5. Choose Quit from the native menu. Verify process and icon exit.
+6. Verify an ordinary app that does not call run_with_tray is unchanged.
+7. Verify invalid icon configuration and closed webview return typed errors.
+8. Verify Wayland menu properties/layout, Show/Quit clicks and watcher
+   replacement with the intended real desktop shell.
 
 The main application explicitly calls `webview.run_with_tray` on the
-main thread instead of the ordinary GTK event loop. The same view and
-bridge survive a hide/restore cycle. The tray is not registered with the
-IPC router, so web content receives no additional native privileges.
-An ordinary application that does not call this API is unchanged.
-
-macOS and Windows return UnsupportedError for this API; they do not yet
-have native tray implementations.
+main thread instead of the ordinary event loop. The tray is not registered
+with the IPC router; web content receives no additional native privileges.
+All new backends require platform compilation and live GUI verification.

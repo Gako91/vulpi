@@ -41,4 +41,7 @@ $if darwin {
 
 	// vulpi_darwin_run runs the NSApplication run loop until close/stop.
 	fn C.vulpi_darwin_run(handle voidptr)
+
+	// vulpi_darwin_run_tray runs the native tray loop; 0 means setup failed.
+	fn C.vulpi_darwin_run_tray(handle voidptr, icon_name &char, tooltip &char) int
 }

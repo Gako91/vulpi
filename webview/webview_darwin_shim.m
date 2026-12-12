@@ -53,6 +53,8 @@ typedef struct VulpiDarwinHandle VulpiDarwinHandle;
 
 @interface VulpiDarwinWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, assign) VulpiDarwinHandle *handle;
+- (void)trayShow:(id)sender;
+- (void)trayQuit:(id)sender;
 @end
 
 struct VulpiDarwinHandle {
@@ -63,9 +65,53 @@ struct VulpiDarwinHandle {
 	void *ctx;
 	int closed;
 	int running;
+	NSStatusItem *trayItem;
 };
 
+static void vulpi_darwin_stop_loop(void) {
+	NSApplication *app = [NSApplication sharedApplication];
+	[app stop:nil];
+	NSEvent *dummy = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+	                                    location:NSZeroPoint modifierFlags:0
+	                                   timestamp:0 windowNumber:0 context:nil
+	                                     subtype:0 data1:0 data2:0];
+	[app postEvent:dummy atStart:YES];
+}
+
+static void vulpi_darwin_remove_tray(VulpiDarwinHandle *handle) {
+	if (handle->trayItem != nil) {
+		[handle->trayItem setMenu:nil];
+		[[NSStatusBar systemStatusBar] removeStatusItem:handle->trayItem];
+		[handle->trayItem release];
+		handle->trayItem = nil;
+	}
+}
+
 @implementation VulpiDarwinWindowDelegate
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+	if (self.handle != NULL && self.handle->trayItem != nil
+	    && [self.handle->trayItem isVisible]) {
+		[sender orderOut:nil];
+		return NO;
+	}
+	return YES;
+}
+
+- (void)trayShow:(id)sender {
+	(void)sender;
+	if (self.handle == NULL || self.handle->closed) return;
+	[self.handle->window deminiaturize:nil];
+	[self.handle->window makeKeyAndOrderFront:nil];
+	[[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+}
+
+- (void)trayQuit:(id)sender {
+	(void)sender;
+	if (self.handle == NULL) return;
+	self.handle->closed = 1;
+	vulpi_darwin_stop_loop();
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
 	(void)notification;
 	if (self.handle != NULL) {
@@ -168,6 +214,8 @@ void *vulpi_darwin_create(const char *title, int width, int height,
 		free(handle);
 		return NULL;
 	}
+	// V owns the allocated window until destroy, including after red-button close.
+	[window setReleasedWhenClosed:NO];
 	handle->window = window;
 
 	VulpiDarwinWindowDelegate *delegate = [[VulpiDarwinWindowDelegate alloc] init];
@@ -196,6 +244,7 @@ void vulpi_darwin_destroy(void *handle_ptr) {
 		return;
 	}
 	handle->closed = 1;
+	vulpi_darwin_remove_tray(handle);
 	// Disable the bridge before releasing anything it can reach.
 	if (handle->handler != nil) {
 		handle->handler.callback = NULL;
@@ -301,4 +350,52 @@ void vulpi_darwin_run(void *handle_ptr) {
 	handle->running = 1;
 	[app run];
 	handle->running = 0;
+}
+
+/* Run a regular Cocoa application with an optional menu-bar status item.
+ * A native menu provides explicit Show and Quit actions. The existing
+ * delegate owns no extra window; the same WKWebView survives orderOut.
+ */
+int vulpi_darwin_run_tray(void *handle_ptr, const char *icon_name,
+                         const char *tooltip) {
+	VulpiDarwinHandle *handle = (VulpiDarwinHandle *)handle_ptr;
+	if (handle == NULL || handle->closed || handle->running
+	    || handle->trayItem != nil || ![NSThread isMainThread]) return 0;
+	NSString *name = [NSString stringWithUTF8String:icon_name];
+	NSString *tip = [NSString stringWithUTF8String:tooltip];
+	if (name == nil || tip == nil) return 0;
+	if ([name isEqualToString:@"application-x-executable"]) name = @"app.fill";
+	NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:tip];
+	if (image == nil) image = [NSImage imageNamed:name];
+	if (image == nil) return 0;
+	NSStatusItem *item = [[NSStatusBar systemStatusBar]
+	    statusItemWithLength:NSSquareStatusItemLength];
+	if (item == nil || item.button == nil) {
+		if (item != nil) [[NSStatusBar systemStatusBar] removeStatusItem:item];
+		return 0;
+	}
+	handle->trayItem = [item retain];
+	// Do not allow the user to accidentally remove the only restore control.
+	item.behavior = 0;
+	NSImage *icon = [image copy];
+	[icon setTemplate:YES];
+	item.button.image = icon;
+	[icon release];
+	item.button.toolTip = tip;
+	NSMenu *menu = [[NSMenu alloc] initWithTitle:tip];
+	NSMenuItem *show = [[NSMenuItem alloc] initWithTitle:@"Show"
+	    action:@selector(trayShow:) keyEquivalent:@""];
+	show.target = handle->delegate;
+	[menu addItem:show];
+	[show release];
+	NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit"
+	    action:@selector(trayQuit:) keyEquivalent:@""];
+	quit.target = handle->delegate;
+	[menu addItem:quit];
+	[quit release];
+	item.menu = menu;
+	[menu release];
+	vulpi_darwin_run(handle);
+	vulpi_darwin_remove_tray(handle);
+	return 1;
 }

@@ -8,6 +8,7 @@
 #define VULPI_TRAY_LINUX_H
 
 #include <gtk/gtk.h>
+#include "tray_sni_linux.h"
 
 typedef struct {
     GtkWidget *window;
@@ -105,6 +106,15 @@ static int vulpi_linux_run_tray(void *window, const char *icon_name,
                                                GTK_ICON_LOOKUP_USE_BUILTIN, NULL);
     if (!pixbuf)
         return 0;
+    // Wayland has no XEmbed notification area. Use the session bus
+    // StatusNotifierItem protocol (also supported by many X11 panels).
+    GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(window));
+    if (display && g_strcmp0(G_OBJECT_TYPE_NAME(display), "GdkWaylandDisplay") == 0) {
+        int result = vulpi_linux_run_sni(GTK_WIDGET(window), icon_name, tooltip, pixbuf);
+        g_object_unref(pixbuf);
+        return result;
+    }
+
     GtkStatusIcon *icon = gtk_status_icon_new_from_pixbuf(pixbuf);
     g_object_unref(pixbuf);
     if (!icon)

@@ -26,6 +26,8 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
+#include <cwchar>
 
 #include <atomic>
 #include <cstdint>
@@ -64,6 +66,11 @@ struct VulpiWv2Handle {
     bool closed = false;
     bool create_done = false;
     HRESULT create_hr = S_OK;
+    NOTIFYICONDATAW tray{};
+    bool tray_active = false;
+    bool tray_mode = false;
+    UINT taskbar_created = 0;
+    UINT_PTR tray_timer = 0;
 };
 
 VulpiWv2Handle *handle_from_hwnd(HWND hwnd) {
@@ -78,23 +85,111 @@ void update_bounds(VulpiWv2Handle *handle) {
     }
 }
 
+constexpr UINT kTrayMessage = WM_APP + 31;
+constexpr UINT_PTR kTrayTimer = 0x5654;
+
+void tray_show(VulpiWv2Handle *handle) {
+    if (!handle || !handle->hwnd || handle->closed) return;
+    ShowWindow(handle->hwnd, SW_RESTORE);
+    SetForegroundWindow(handle->hwnd);
+}
+
+void tray_remove(VulpiWv2Handle *handle) {
+    if (!handle) return;
+    if (handle->tray_active) Shell_NotifyIconW(NIM_DELETE, &handle->tray);
+    handle->tray_active = false;
+    if (handle->tray_timer && handle->hwnd)
+        KillTimer(handle->hwnd, handle->tray_timer);
+    handle->tray_timer = 0;
+    handle->tray_mode = false;
+}
+
+bool tray_add(VulpiWv2Handle *handle) {
+    handle->tray_active = Shell_NotifyIconW(NIM_ADD, &handle->tray) != FALSE;
+    if (handle->tray_active) {
+        handle->tray.uVersion = NOTIFYICON_VERSION_4;
+        // If version negotiation fails, keep legacy mouse notifications.
+        if (!Shell_NotifyIconW(NIM_SETVERSION, &handle->tray))
+            handle->tray.uVersion = 0;
+    }
+    return handle->tray_active;
+}
+
+void tray_menu(VulpiWv2Handle *handle) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Show");
+    AppendMenuW(menu, MF_STRING, 2, L"Quit");
+    POINT pt{};
+    GetCursorPos(&pt);
+    // A notification icon's menu must be foreground-owned and followed by WM_NULL.
+    SetForegroundWindow(handle->hwnd);
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY |
+        TPM_RIGHTBUTTON, pt.x, pt.y, 0, handle->hwnd, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(handle->hwnd, WM_NULL, 0, 0);
+    if (command == 1) tray_show(handle);
+    if (command == 2) {
+        handle->closed = true;
+        PostQuitMessage(0);
+    }
+}
+
 LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     VulpiWv2Handle *handle = handle_from_hwnd(hwnd);
+    if (handle && handle->tray_mode && handle->taskbar_created &&
+        msg == handle->taskbar_created) {
+        // Explorer restarted; the shell has discarded the old icon.
+        handle->tray_active = false;
+        if (!tray_add(handle)) tray_show(handle);
+        return 0;
+    }
     switch (msg) {
+        case kTrayMessage:
+            if (handle && handle->tray_active) {
+                const UINT event = LOWORD(lparam);
+                if (event == WM_LBUTTONUP || event == NIN_SELECT ||
+                    event == NIN_KEYSELECT) tray_show(handle);
+                if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU)
+                    tray_menu(handle);
+            }
+            return 0;
+        case WM_TIMER:
+            if (handle && handle->tray_mode && wparam == handle->tray_timer) {
+                // Recover if Explorer disappears before TaskbarCreated arrives.
+                if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                    handle->tray_active = false;
+                    if (!IsWindowVisible(hwnd)) tray_show(handle);
+                } else if (!handle->tray_active) {
+                    if (!tray_add(handle) && !IsWindowVisible(hwnd)) tray_show(handle);
+                }
+                return 0;
+            }
+            break;
         case WM_SIZE:
             update_bounds(handle);
             return 0;
         case WM_CLOSE:
+            if (handle && handle->tray_active &&
+                FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
             if (handle != nullptr) handle->closed = true;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            if (handle != nullptr) handle->closed = true;
+            if (handle != nullptr) {
+                tray_remove(handle);
+                handle->closed = true;
+                handle->hwnd = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 // --- COM event handlers (manual IUnknown refcounting, no WRL) ---
@@ -389,6 +484,7 @@ extern "C" void vulpi_wv2_destroy(void *handle_ptr) {
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr) return;
     handle->closed = true;
+    tray_remove(handle);
     // Disable the bridge before releasing anything it can reach.
     handle->callback = nullptr;
     handle->ctx = nullptr;
@@ -443,4 +539,46 @@ extern "C" void vulpi_wv2_run(void *handle_ptr) {
         DispatchMessageW(&msg);
         if (handle->closed) break;
     }
+}
+
+extern "C" int vulpi_wv2_run_tray(void *handle_ptr, const char *icon_name,
+                                  const char *tooltip) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (!handle || handle->closed || !handle->hwnd || handle->tray_mode)
+        return 0;
+    const std::wstring name = utf8_to_utf16(icon_name);
+    LPCWSTR resource = nullptr;
+    if (name == L"application-x-executable") resource = IDI_APPLICATION;
+    else if (name == L"dialog-information") resource = IDI_INFORMATION;
+    else if (name == L"dialog-warning") resource = IDI_WARNING;
+    else if (name == L"dialog-error") resource = IDI_ERROR;
+    if (!resource) return 0;
+    HICON icon = LoadIconW(nullptr, resource); // shared system icon; do not destroy
+    if (!icon) return 0;
+    handle->tray = {};
+    handle->tray.cbSize = sizeof(handle->tray);
+    handle->tray.hWnd = handle->hwnd;
+    handle->tray.uID = 1;
+    handle->tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    handle->tray.uCallbackMessage = kTrayMessage;
+    handle->tray.hIcon = icon;
+    const std::wstring tip = utf8_to_utf16(tooltip);
+    if (tip.empty()) return 0;
+    const size_t capacity = sizeof(handle->tray.szTip) / sizeof(wchar_t);
+    size_t length = tip.size() < capacity - 1 ? tip.size() : capacity - 1;
+    // Avoid leaving an unmatched UTF-16 high surrogate on truncation.
+    if (length && tip[length - 1] >= 0xd800 && tip[length - 1] <= 0xdbff) --length;
+    std::wmemcpy(handle->tray.szTip, tip.data(), length);
+    handle->tray.szTip[length] = L'\0';
+    handle->taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (!tray_add(handle)) return 0;
+    handle->tray_mode = true;
+    handle->tray_timer = SetTimer(handle->hwnd, kTrayTimer, 1000, nullptr);
+    if (!handle->tray_timer) {
+        tray_remove(handle);
+        return 0;
+    }
+    vulpi_wv2_run(handle);
+    tray_remove(handle);
+    return 1;
 }
