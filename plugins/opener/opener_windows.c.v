@@ -3,7 +3,9 @@ module opener
 import os
 
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
+#include <objbase.h>
 #flag windows -lshell32
 #flag windows -lole32
 
