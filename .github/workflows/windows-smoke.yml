@@ -58,15 +58,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # probe writes /tmp/vulpi-bridge-probe.json (C:\tmp on Windows)
-          New-Item -ItemType Directory -Force 'C:\tmp' | Out-Null
-          $result = 'C:\tmp\vulpi-bridge-probe.json'
+          # probe writes <temp>/vulpi-bridge-probe.json via os.temp_dir()
+          $result = Join-Path $env:TEMP 'vulpi-bridge-probe.json'
           if (Test-Path $result) { Remove-Item $result }
-          $p = Start-Process -FilePath $env:PROBE_EXE -PassThru -WorkingDirectory (Get-Location)
+          $log = Join-Path $env:RUNNER_TEMP 'probe.log'
+          $p = Start-Process -FilePath $env:PROBE_EXE -PassThru -WorkingDirectory (Get-Location) -RedirectStandardOutput $log -RedirectStandardError "$log.err"
           $deadline = (Get-Date).AddSeconds(60)
-          while ((Get-Date) -lt $deadline -and -not (Test-Path $result)) { Start-Sleep -Seconds 2 }
+          while ((Get-Date) -lt $deadline -and -not (Test-Path $result) -and -not $p.HasExited) { Start-Sleep -Seconds 2 }
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
-          if (-not (Test-Path $result)) { throw 'bridge-probe produced no result file in 60s' }
+          if (Test-Path $log) { Write-Host '--- probe stdout ---'; Get-Content $log | Write-Host }
+          if (Test-Path "$log.err") { Write-Host '--- probe stderr ---'; Get-Content "$log.err" | Write-Host }
+          if (-not (Test-Path $result)) { throw "bridge-probe produced no result file in 60s (exited=$($p.HasExited) code=$($p.ExitCode))" }
           $json = Get-Content $result -Raw
           Write-Host "probe result: $json"
           $data = $json | ConvertFrom-Json

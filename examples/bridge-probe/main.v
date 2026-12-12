@@ -17,7 +17,8 @@ import vulpi.webview
 
 // probe_done writes the page report to the result file.
 fn probe_done(msg ipc.Message) !string {
-	os.write_file('/tmp/vulpi-bridge-probe.json', msg.payload) or {
+	result_path := os.join_path(os.temp_dir(), 'vulpi-bridge-probe.json')
+	os.write_file(result_path, msg.payload) or {
 		return error('probe: cannot write result: ${err.msg()}')
 	}
 	return 'ok'
@@ -39,9 +40,14 @@ fn main() {
 	mut router := ipc.new_router()
 	ads.register(mut router)
 	router.register('probe.done', probe_done)
+	page_path := os.abs_path('examples/bridge-probe/page.html')
+	mut page_url := 'file://' + page_path
+	$if windows {
+		page_url = 'file:///' + page_path.replace('\\', '/')
+	}
 	mut view := webview.create(webview.Config{
 		title: 'Vulpi Bridge Probe'
-		url:   'file://' + os.abs_path('examples/bridge-probe/page.html')
+		url:   page_url
 	}) or { panic(err) }
 	$if darwin {
 		if mut view is webview.DarwinWebView {
