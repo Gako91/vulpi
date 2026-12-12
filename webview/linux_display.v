@@ -32,14 +32,14 @@ pub:
 // `XDG_SESSION_TYPE`, and `GDK_BACKEND` without touching GTK.
 pub fn detect_linux_session() LinuxSessionInfo {
 	session_type := os.getenv('XDG_SESSION_TYPE').trim_space().to_lower()
-	gdk_backend := os.getenv('GDK_BACKEND').trim_space().to_lower()
+	gdk_env := os.getenv('GDK_BACKEND').trim_space().to_lower()
 	wayland_display := os.getenv('WAYLAND_DISPLAY').trim_space()
 	display := os.getenv('DISPLAY').trim_space()
-	backend := resolve_linux_display_backend(session_type, gdk_backend, wayland_display,
+	backend := resolve_linux_display_backend(session_type, gdk_env, wayland_display,
 		display)
 	return LinuxSessionInfo{
 		session_type:    session_type
-		gdk_backend:     gdk_backend
+		gdk_backend:     gdk_env
 		wayland_display: wayland_display
 		display:         display
 		backend:         backend

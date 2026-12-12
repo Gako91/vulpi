@@ -245,6 +245,7 @@ mut:
 	oauth_flows      map[string]oauth.OAuthFlow
 	print_manager    printing.PrintManager
 	process_tracker  process_info.Tracker = process_info.new_tracker()
+	window_host      WindowHost           = UnboundWindowHost{}
 }
 
 // Adapters holds the plugin handles and the capability gate shared by
@@ -385,6 +386,7 @@ pub fn (a Adapters) register(mut router ipc.Router) {
 	register_connectivity(mut router, a)
 	register_printing(mut router, a)
 	register_process_info(mut router, a)
+	register_window(mut router, a)
 }
 
 // register_with_specs registers every non-reserved plugin command and its
@@ -947,7 +949,7 @@ pub fn (a Adapters) handle_process_info(_msg ipc.Message) !string {
 // every non-reserved core adapter command for JSON Schema export and
 // TypeScript codegen.
 pub fn command_specs() []ipc.CommandSpec {
-	return [
+	mut specs := [
 		ipc.CommandSpec{
 			command:        command_fs_read
 			description:    'Read a UTF-8 text file inside the scoped filesystem root.'
@@ -1343,6 +1345,8 @@ pub fn command_specs() []ipc.CommandSpec {
 			]
 		},
 	]
+	specs << window_command_specs()
+	return specs
 }
 
 // split_storage_payload splits a `storage.set` payload at its first newline.

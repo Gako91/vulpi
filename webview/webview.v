@@ -96,6 +96,27 @@ pub:
 	user_data_folder string
 	// app_id identifies the application for WebView2 user data storage.
 	app_id string = 'vulpi'
+	// min_width sets an optional minimum window width in logical pixels (0 = unset).
+	min_width int
+	// min_height sets an optional minimum window height in logical pixels (0 = unset).
+	min_height int
+	// resizable controls whether the user may resize the window (default true).
+	resizable bool = true
+	// drag_drop_enabled controls whether webview drag-and-drop is enabled (default true).
+	drag_drop_enabled bool = true
+	// automation enables WebDriver automation (`VULPI_WEBVIEW_AUTOMATION=1`).
+	automation bool
+	// custom_schemes lists additional custom URI schemes (e.g. `dezapp`, `asset`)
+	// to register alongside `vulpi://`.
+	custom_schemes []string
+	// content_rules_json optionally installs a WebKit Content Blocker JSON
+	// rule list at webview creation time.
+	content_rules_json string
+	// disable_link_preconnect disables speculative `<link rel="preconnect">`
+	// network hints where supported by the webview engine.
+	disable_link_preconnect bool
+	// disable_webrtc disables WebRTC peer-connection support where supported.
+	disable_webrtc bool
 }
 
 // bridge_script_source is the JavaScript injected at document start by the
@@ -378,11 +399,116 @@ pub interface EvalResultHost {
 	eval_result(js string, cb EvalCallback) !
 }
 
+// WindowSize holds physical pixel dimensions of a window or viewport.
+pub struct WindowSize {
+pub:
+	// width is the width in pixels.
+	width int
+	// height is the height in pixels.
+	height int
+}
+
+// WindowPosition holds screen-space coordinates of a window outer origin.
+pub struct WindowPosition {
+pub:
+	// x is the horizontal screen coordinate in pixels.
+	x int
+	// y is the vertical screen coordinate in pixels.
+	y int
+}
+
+// MonitorInfo describes an OS display monitor and its DPI scale factor.
+pub struct MonitorInfo {
+pub:
+	// name is the OS display or connector name.
+	name string
+	// x is the horizontal monitor origin in pixels.
+	x int
+	// y is the vertical monitor origin in pixels.
+	y int
+	// width is the monitor width in pixels.
+	width int
+	// height is the monitor height in pixels.
+	height int
+	// scale_factor is the monitor DPI scale factor (`>= 1.0`).
+	scale_factor f64 = 1.0
+	// is_primary reports whether this monitor is the primary desktop display.
+	is_primary bool
+}
+
 // EventEmitterHost is an optional sub-interface implemented by backends
 // that support pushing native events to `window.__vulpi__.emit`.
 pub interface EventEmitterHost {
 	// emit dispatches an event to JS listeners via `window.__vulpi__.emit`.
 	emit(event string, payload_json string) !
+}
+
+// WindowControlHost is an optional sub-interface implemented by backends that
+// support runtime window visibility, focus, bounds, maximize/minimize,
+// fullscreen, and DPI scale control.
+pub interface WindowControlHost {
+	// show displays the window.
+	show() !
+	// hide hides the window.
+	hide() !
+	// focus raises and focuses the window.
+	focus() !
+	// is_focused reports whether the window currently has OS focus.
+	is_focused() !bool
+	// set_size resizes the window using logical or physical coordinates.
+	set_size(w int, h int, logical bool) !
+	// set_position moves the window using logical or physical coordinates.
+	set_position(x int, y int, logical bool) !
+	// maximize maximizes the window.
+	maximize() !
+	// unmaximize restores a maximized window.
+	unmaximize() !
+	// minimize minimizes (iconifies) the window.
+	minimize() !
+	// is_maximized reports whether the window is maximized.
+	is_maximized() !bool
+	// is_minimized reports whether the window is minimized.
+	is_minimized() !bool
+	// is_fullscreen reports whether the window is fullscreen.
+	is_fullscreen() !bool
+	// set_fullscreen toggles fullscreen state.
+	set_fullscreen(enabled bool) !
+	// inner_size returns the viewport size in physical pixels.
+	inner_size() !WindowSize
+	// outer_size returns the outer window frame size in physical pixels.
+	outer_size() !WindowSize
+	// outer_position returns the outer window position in physical pixels.
+	outer_position() !WindowPosition
+	// scale_factor returns the window DPI scale factor.
+	scale_factor() !f64
+}
+
+// MonitorHost is an optional sub-interface for querying OS displays.
+pub interface MonitorHost {
+	// available_monitors enumerates connected OS displays.
+	available_monitors() ![]MonitorInfo
+	// primary_monitor returns the primary OS display.
+	primary_monitor() !MonitorInfo
+}
+
+// DevToolsHost is an optional sub-interface for opening WebView DevTools.
+pub interface DevToolsHost {
+	// open_devtools opens the browser developer inspector window.
+	open_devtools() !
+}
+
+// DisplayBackendHost is an optional sub-interface reporting the active
+// display server / platform backend (`x11`, `wayland`, `macos`, `windows`).
+pub interface DisplayBackendHost {
+	// gdk_backend returns `'x11'` or `'wayland'` on Linux (`'macos'`/`'windows'` elsewhere).
+	gdk_backend() string
+}
+
+// ContentRuleHost is an optional sub-interface for installing WebKit Content
+// Blocker rules (`WebKitUserContentFilterStore` / `WKContentRuleListStore` / WebView2).
+pub interface ContentRuleHost {
+	// install_content_rules compiles and activates `rules_json` on the webview.
+	install_content_rules(rules_json string) !
 }
 
 // UnsupportedError is returned on platforms without a webview backend,
@@ -467,19 +593,49 @@ pub fn (cfg Config) validate() ! {
 			message: 'webview: height must be between 1 and 16384, got ${cfg.height}'
 		}
 	}
+	if cfg.min_width < 0 || cfg.min_width > 16384 {
+		return InvalidConfigError{
+			message: 'webview: min_width must be between 0 and 16384, got ${cfg.min_width}'
+		}
+	}
+	if cfg.min_height < 0 || cfg.min_height > 16384 {
+		return InvalidConfigError{
+			message: 'webview: min_height must be between 0 and 16384, got ${cfg.min_height}'
+		}
+	}
 	if cfg.max_payload_bytes < 0 {
 		return InvalidConfigError{
 			message: 'webview: max_payload_bytes must be non-negative, got ${cfg.max_payload_bytes}'
 		}
 	}
+	for s in cfg.custom_schemes {
+		if !is_valid_custom_scheme(s) && s.trim_space().to_lower() != 'vulpi' {
+			return InvalidConfigError{
+				message: 'webview: invalid custom_scheme "${s}"'
+			}
+		}
+	}
+	if cfg.content_rules_json.trim_space() != '' {
+		parse_content_rules(cfg.content_rules_json) or {
+			return InvalidConfigError{
+				message: err.msg()
+			}
+		}
+	}
 	if cfg.url != '' {
-		validate_url(cfg.url)!
+		validate_url_with_schemes(cfg.url, cfg.custom_schemes)!
 	}
 }
 
 // validate_url checks that `url` uses an allowed scheme (`http://`,
-// `https://`, `file://`, `about:`, or `vulpi://`).
+// `https://`, `file://`, `about:`, `vulpi://`, or a registered custom scheme).
 pub fn validate_url(url string) ! {
+	return validate_url_with_schemes(url, [])
+}
+
+// validate_url_with_schemes validates `url` against built-in safe schemes,
+// `default_protocol_registry().registered_schemes()`, and `extra_schemes`.
+pub fn validate_url_with_schemes(url string, extra_schemes []string) ! {
 	if url.contains('\0') {
 		return InvalidConfigError{
 			message: 'webview: url must not contain null bytes'
@@ -490,8 +646,19 @@ pub fn validate_url(url string) ! {
 		|| url.starts_with('vulpi://') {
 		return
 	}
+	for s in extra_schemes {
+		norm := s.trim_space().to_lower()
+		if norm != '' && url.to_lower().starts_with('${norm}://') {
+			return
+		}
+	}
+	for s in default_protocol_registry().registered_schemes() {
+		if s != '' && url.to_lower().starts_with('${s}://') {
+			return
+		}
+	}
 	return InvalidConfigError{
-		message: 'webview: url must use http://, https://, file://, about: or vulpi:// scheme, got "${url}"'
+		message: 'webview: url must use http://, https://, file://, about: or registered custom scheme, got "${url}"'
 	}
 }
 
@@ -664,4 +831,308 @@ pub fn emit_event(view WebView, event string, payload_json string) ! {
 		}
 	}
 	view.eval(bridge_emit_script(event, payload_json))!
+}
+
+// show_view displays the native window behind `view`.
+pub fn show_view(view WebView) ! {
+	if view is WindowControlHost {
+		view.show()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// hide_view hides the native window behind `view`.
+pub fn hide_view(view WebView) ! {
+	if view is WindowControlHost {
+		view.hide()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// focus_view focuses and raises the native window behind `view`.
+pub fn focus_view(view WebView) ! {
+	if view is WindowControlHost {
+		view.focus()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// is_view_focused reports whether `view`'s window currently has focus.
+pub fn is_view_focused(view WebView) !bool {
+	if view is WindowControlHost {
+		return view.is_focused()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// set_view_size resizes `view`'s window using logical or physical dimensions.
+pub fn set_view_size(view WebView, w int, h int, logical bool) ! {
+	if view is WindowControlHost {
+		view.set_size(w, h, logical)!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// set_view_position moves `view`'s window using logical or physical coordinates.
+pub fn set_view_position(view WebView, x int, y int, logical bool) ! {
+	if view is WindowControlHost {
+		view.set_position(x, y, logical)!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// maximize_view maximizes `view`'s window.
+pub fn maximize_view(view WebView) ! {
+	if view is WindowControlHost {
+		view.maximize()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// unmaximize_view restores `view`'s window from maximized state.
+pub fn unmaximize_view(view WebView) ! {
+	if view is WindowControlHost {
+		view.unmaximize()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// minimize_view minimizes (iconifies) `view`'s window.
+pub fn minimize_view(view WebView) ! {
+	if view is WindowControlHost {
+		view.minimize()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// is_view_maximized reports whether `view`'s window is maximized.
+pub fn is_view_maximized(view WebView) !bool {
+	if view is WindowControlHost {
+		return view.is_maximized()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// is_view_minimized reports whether `view`'s window is minimized.
+pub fn is_view_minimized(view WebView) !bool {
+	if view is WindowControlHost {
+		return view.is_minimized()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// is_view_fullscreen reports whether `view`'s window is fullscreen.
+pub fn is_view_fullscreen(view WebView) !bool {
+	if view is WindowControlHost {
+		return view.is_fullscreen()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// set_view_fullscreen toggles fullscreen state on `view`'s window.
+pub fn set_view_fullscreen(view WebView, enabled bool) ! {
+	if view is WindowControlHost {
+		view.set_fullscreen(enabled)!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// view_inner_size returns `view`'s client/viewport size in physical pixels.
+pub fn view_inner_size(view WebView) !WindowSize {
+	if view is WindowControlHost {
+		return view.inner_size()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// view_outer_size returns `view`'s outer frame size in physical pixels.
+pub fn view_outer_size(view WebView) !WindowSize {
+	if view is WindowControlHost {
+		return view.outer_size()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// view_outer_position returns `view`'s outer position in physical pixels.
+pub fn view_outer_position(view WebView) !WindowPosition {
+	if view is WindowControlHost {
+		return view.outer_position()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// view_scale_factor returns `view`'s DPI scale factor.
+pub fn view_scale_factor(view WebView) !f64 {
+	if view is WindowControlHost {
+		return view.scale_factor()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement WindowControlHost'
+	}
+}
+
+// available_monitors enumerates connected OS displays through `view`.
+pub fn available_monitors(view WebView) ![]MonitorInfo {
+	if view is MonitorHost {
+		return view.available_monitors()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement MonitorHost'
+	}
+}
+
+// primary_monitor returns the primary OS display through `view`.
+pub fn primary_monitor(view WebView) !MonitorInfo {
+	if view is MonitorHost {
+		return view.primary_monitor()
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement MonitorHost'
+	}
+}
+
+// open_devtools opens the developer inspector on `view`.
+pub fn open_devtools(view WebView) ! {
+	if view is DevToolsHost {
+		view.open_devtools()!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement DevToolsHost'
+	}
+}
+
+// gdk_backend reports the active display backend for `view` (`'x11'`,
+// `'wayland'`, `'macos'`, or `'windows'`).
+pub fn gdk_backend(view WebView) string {
+	if view is DisplayBackendHost {
+		return view.gdk_backend()
+	}
+	return platform_gdk_backend()
+}
+
+// install_content_rules compiles and installs a WebKit Content Blocker JSON
+// rule list on `view`.
+pub fn install_content_rules(view WebView, rules_json string) ! {
+	if view is ContentRuleHost {
+		view.install_content_rules(rules_json)!
+		return
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement ContentRuleHost'
+	}
+}
+
+// platform_gdk_backend detects the active display server backend without a
+// live view handle (`'wayland'` or `'x11'` on Linux, `'macos'` on Darwin,
+// `'windows'` on Windows).
+pub fn platform_gdk_backend() string {
+	$if linux {
+		info := detect_linux_session()
+		return match info.backend {
+			.wayland { 'wayland' }
+			.x11, .xwayland { 'x11' }
+			.unknown { 'x11' }
+		}
+	} $else $if darwin {
+		return 'macos'
+	} $else $if windows {
+		return 'windows'
+	} $else {
+		return 'unknown'
+	}
+}
+
+// merge_custom_schemes returns the deduplicated list of custom schemes starting
+// with `'vulpi'`, followed by `cfg.custom_schemes` and registered registry schemes.
+fn merge_custom_schemes(cfg Config) []string {
+	mut seen := {
+		'vulpi': true
+	}
+	mut out := ['vulpi']
+	for s in cfg.custom_schemes {
+		norm := s.trim_space().to_lower()
+		if norm != '' && norm !in seen {
+			seen[norm] = true
+			out << norm
+		}
+	}
+	for s in default_protocol_registry().registered_schemes() {
+		if s != '' && s !in seen {
+			seen[s] = true
+			out << s
+		}
+	}
+	return out
+}
+
+// automation_enabled reports whether WebDriver automation is enabled via
+// `cfg.automation` or `VULPI_WEBVIEW_AUTOMATION=1`.
+fn automation_enabled(cfg Config) bool {
+	if cfg.automation {
+		return true
+	}
+	val := os.getenv('VULPI_WEBVIEW_AUTOMATION').trim_space().to_lower()
+	return val == '1' || val == 'true'
+}
+
+// emit_window_moved_event formats and emits `window:moved` via `eval_fn`.
+fn emit_window_moved_event(ctx &BridgeContext, x int, y int) {
+	if ctx == unsafe { nil } || !ctx.enabled || ctx.native_closed || ctx.view == unsafe { nil }
+		|| ctx.eval_script_fn == unsafe { nil } {
+		return
+	}
+	script := bridge_emit_script('window:moved', '{"x":${x},"y":${y}}')
+	ctx.eval_script_fn(ctx.view, script)
+}
+
+// emit_window_resized_event formats and emits `window:resized` via `eval_fn`.
+fn emit_window_resized_event(ctx &BridgeContext, width int, height int) {
+	if ctx == unsafe { nil } || !ctx.enabled || ctx.native_closed || ctx.view == unsafe { nil }
+		|| ctx.eval_script_fn == unsafe { nil } {
+		return
+	}
+	script := bridge_emit_script('window:resized', '{"width":${width},"height":${height}}')
+	ctx.eval_script_fn(ctx.view, script)
 }

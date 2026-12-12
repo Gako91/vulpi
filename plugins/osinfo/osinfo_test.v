@@ -84,3 +84,27 @@ fn test_env() {
 	assert env('VULPI_OSINFO_TEST') == 'present'
 	assert env('VULPI_OSINFO_TEST_UNSET_9F3A') == ''
 }
+
+// test_gdk_backend_detection covers X11/Wayland/macOS/Windows display backend reporting.
+fn test_gdk_backend_detection() {
+	wl_env := fn (name string) string {
+		return match name {
+			'WAYLAND_DISPLAY' { 'wayland-0' }
+			'XDG_SESSION_TYPE' { 'wayland' }
+			else { '' }
+		}
+	}
+	x11_env := fn (name string) string {
+		return match name {
+			'DISPLAY' { ':0' }
+			'GDK_BACKEND' { 'x11' }
+			'WAYLAND_DISPLAY' { 'wayland-0' }
+			else { '' }
+		}
+	}
+	assert gdk_backend_for('linux', wl_env) == 'wayland'
+	assert gdk_backend_for('linux', x11_env) == 'x11'
+	assert gdk_backend_for('macos', wl_env) == 'macos'
+	assert gdk_backend_for('windows', wl_env) == 'windows'
+	assert gdk_backend() != ''
+}

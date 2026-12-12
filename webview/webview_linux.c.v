@@ -27,6 +27,7 @@ $if linux {
 	#include <string.h>
 	#include "@VMODROOT/tray_linux.h"
 	#include "@VMODROOT/menu_linux.h"
+	#include "@VMODROOT/webview_linux_native.h"
 }
 
 // memcpy copies `n` bytes from `src` to `dest`.
@@ -294,3 +295,78 @@ fn C.gtk_widget_hide(widget voidptr)
 
 // gtk_window_present raises/focuses `window`.
 fn C.gtk_window_present(window voidptr)
+
+// g_main_context_iteration dispatches pending GLib main context events once.
+fn C.g_main_context_iteration(context voidptr, may_block bool) bool
+
+// vulpi_gtk_open_bounded_file_stream opens a 64-bit seekable bounded GInputStream.
+fn C.vulpi_gtk_open_bounded_file_stream(file_path &char, start u64, length u64) voidptr
+
+// vulpi_gtk_scheme_request_method returns the HTTP method string for `request`.
+fn C.vulpi_gtk_scheme_request_method(request voidptr) &char
+
+// vulpi_gtk_scheme_request_header returns one request header value for `request`.
+fn C.vulpi_gtk_scheme_request_header(request voidptr, name &char) &char
+
+// vulpi_gtk_set_automation_allowed enables WebDriver automation on `ctx`.
+fn C.vulpi_gtk_set_automation_allowed(ctx voidptr, allowed int)
+
+// vulpi_gtk_settings_harden applies LinkPreconnect and WebRTC hardening toggles.
+fn C.vulpi_gtk_settings_harden(settings voidptr, disable_preconnect int, disable_webrtc int)
+
+// vulpi_gtk_open_devtools enables developer extras and shows the WebKit inspector.
+fn C.vulpi_gtk_open_devtools(view voidptr)
+
+// vulpi_gtk_drag_drop_set toggles GTK drag destination acceptance on `view`.
+fn C.vulpi_gtk_drag_drop_set(view voidptr, enabled int)
+
+// vulpi_gtk_add_user_script_allowlist adds a user script with optional newline allowlist.
+fn C.vulpi_gtk_add_user_script_allowlist(manager voidptr, source &char, all_frames int, allow_lines &char)
+
+// vulpi_gtk_install_content_rules compiles and installs a Content Rule List asynchronously.
+fn C.vulpi_gtk_install_content_rules(manager voidptr, store_dir &char, identifier &char, rules_json &char, ready_cb voidptr, user_data voidptr)
+
+// vulpi_gtk_set_window_constraints configures min width/height and resizability.
+fn C.vulpi_gtk_set_window_constraints(window voidptr, min_w int, min_h int, resizable int)
+
+// vulpi_gtk_is_focused reports whether `window` is currently active (1/0).
+fn C.vulpi_gtk_is_focused(window voidptr) int
+
+// vulpi_gtk_window_states reads maximized, minimized, and fullscreen flags.
+fn C.vulpi_gtk_window_states(window voidptr, is_max &int, is_min &int, is_fs &int)
+
+// vulpi_gtk_maximize maximizes `window`.
+fn C.vulpi_gtk_maximize(window voidptr)
+
+// vulpi_gtk_unmaximize unmaximizes `window`.
+fn C.vulpi_gtk_unmaximize(window voidptr)
+
+// vulpi_gtk_minimize minimizes (iconifies) `window`.
+fn C.vulpi_gtk_minimize(window voidptr)
+
+// vulpi_gtk_set_fullscreen toggles fullscreen state on `window`.
+fn C.vulpi_gtk_set_fullscreen(window voidptr, enabled int)
+
+// vulpi_gtk_scale_factor returns the window's integer/float scale factor.
+fn C.vulpi_gtk_scale_factor(window voidptr) f64
+
+// vulpi_gtk_set_size resizes `window` in logical or physical pixels.
+fn C.vulpi_gtk_set_size(window voidptr, w int, h int, logical int)
+
+// vulpi_gtk_set_position moves `window` in logical or physical pixels.
+fn C.vulpi_gtk_set_position(window voidptr, x int, y int, logical int)
+
+// vulpi_gtk_get_geometry reads physical viewport size, frame size, position, and scale.
+fn C.vulpi_gtk_get_geometry(window voidptr, view voidptr, inner_w &int, inner_h &int, outer_w &int, outer_h &int, outer_x &int, outer_y &int, scale &f64)
+
+// vulpi_gtk_monitor_count returns the number of monitors on the display.
+fn C.vulpi_gtk_monitor_count(window voidptr) int
+
+// vulpi_gtk_monitor_at reads monitor `idx` metadata into output buffers.
+fn C.vulpi_gtk_monitor_at(window voidptr, idx int, x &int, y &int, w &int, h &int, scale &f64, is_primary &int, name_buf &char, name_cap int) int
+
+// vulpi_gtk_gdk_backend_name returns `'wayland'`, `'x11'`, or `''`.
+fn C.vulpi_gtk_gdk_backend_name(window voidptr) &char
+
+// vulpi_gtk_connect_configure connects geometry change events for `window:moved` / `window:resized`.
+fn C.vulpi_gtk_connect_configure(window voidptr, fn_cb voidptr, user_data voidptr) u64

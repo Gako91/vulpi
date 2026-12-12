@@ -17,10 +17,13 @@ $if windows {
 	fn C.vulpi_wv2_init_dispatcher()
 
 	// vulpi_wv2_scheme_reply completes a WebResourceRequested event synchronously.
-	fn C.vulpi_wv2_scheme_reply(req_ctx voidptr, status int, reason &char, mime_type &char, csp &char, body voidptr, body_len int)
+	fn C.vulpi_wv2_scheme_reply(req_ctx voidptr, status int, reason &char, mime_type &char, headers_block &char, file_path &char, range_start u64, range_end u64, is_partial int, body voidptr, body_len int)
 
 	// vulpi_wv2_create builds the Win32 window and WebView2 controller.
-	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, debug int, visible int, exit_on_last int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &i32) voidptr
+	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, custom_schemes_csv &char, min_width int, min_height int, resizable int, drag_drop_enabled int, debug int, visible int, exit_on_last int, automation int, disable_preconnect int, disable_webrtc int, has_content_rules int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, rule_cb voidptr, geo_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &i32) voidptr
+
+	// vulpi_wv2_set_content_rules_active toggles WebView2 subresource content rule checks.
+	fn C.vulpi_wv2_set_content_rules_active(handle voidptr, active int)
 
 	// vulpi_wv2_destroy closes the controller/window and releases the handle.
 	fn C.vulpi_wv2_destroy(handle voidptr)
@@ -48,6 +51,51 @@ $if windows {
 
 	// vulpi_wv2_focus focuses the window.
 	fn C.vulpi_wv2_focus(handle voidptr)
+
+	// vulpi_wv2_is_focused reports whether the window holds focus (1/0).
+	fn C.vulpi_wv2_is_focused(handle voidptr) int
+
+	// vulpi_wv2_scale_factor returns the window DPI scale factor.
+	fn C.vulpi_wv2_scale_factor(handle voidptr) f64
+
+	// vulpi_wv2_set_size resizes the window in logical or physical pixels.
+	fn C.vulpi_wv2_set_size(handle voidptr, w int, h int, logical int)
+
+	// vulpi_wv2_set_position moves the window in logical or physical coordinates.
+	fn C.vulpi_wv2_set_position(handle voidptr, x int, y int, logical int)
+
+	// vulpi_wv2_maximize maximizes the window.
+	fn C.vulpi_wv2_maximize(handle voidptr)
+
+	// vulpi_wv2_unmaximize restores a maximized window.
+	fn C.vulpi_wv2_unmaximize(handle voidptr)
+
+	// vulpi_wv2_minimize minimizes the window.
+	fn C.vulpi_wv2_minimize(handle voidptr)
+
+	// vulpi_wv2_is_maximized reports whether the window is maximized (1/0).
+	fn C.vulpi_wv2_is_maximized(handle voidptr) int
+
+	// vulpi_wv2_is_minimized reports whether the window is minimized (1/0).
+	fn C.vulpi_wv2_is_minimized(handle voidptr) int
+
+	// vulpi_wv2_is_fullscreen reports whether the window is fullscreen (1/0).
+	fn C.vulpi_wv2_is_fullscreen(handle voidptr) int
+
+	// vulpi_wv2_set_fullscreen toggles borderless monitor fullscreen.
+	fn C.vulpi_wv2_set_fullscreen(handle voidptr, enabled int)
+
+	// vulpi_wv2_get_geometry reads client size, frame size, position, and scale factor.
+	fn C.vulpi_wv2_get_geometry(handle voidptr, inner_w &int, inner_h &int, outer_w &int, outer_h &int, outer_x &int, outer_y &int, out_scale &f64)
+
+	// vulpi_wv2_monitor_count returns the number of Win32 monitors.
+	fn C.vulpi_wv2_monitor_count() int
+
+	// vulpi_wv2_monitor_at reads monitor metadata at index `idx`.
+	fn C.vulpi_wv2_monitor_at(idx int, x &int, y &int, w &int, h &int, scale &f64, is_primary &int, name_buf &char, name_cap int) int
+
+	// vulpi_wv2_open_devtools opens WebView2 DevTools.
+	fn C.vulpi_wv2_open_devtools(handle voidptr)
 
 	// vulpi_wv2_is_closed reports the handle closed flag (1/0).
 	fn C.vulpi_wv2_is_closed(handle voidptr) int

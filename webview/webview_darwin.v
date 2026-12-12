@@ -9,7 +9,9 @@
 // handle; `close` destroys it exactly once.
 module webview
 
+import os
 import sync
+import time
 import vulpi.capabilities
 import vulpi.ipc
 
@@ -29,6 +31,15 @@ $if darwin {
 
 	const g_darwin_registry = &DarwinGuardRegistry{
 		mu: sync.new_mutex()
+	}
+
+	// DarwinFilterCtx tracks one asynchronous WKContentRuleListStore compile.
+	@[heap]
+	struct DarwinFilterCtx {
+	mut:
+		done    bool
+		ok      bool
+		schemes []string
 	}
 
 	// DarwinWebView is the macOS WebView backend (WKWebView + Cocoa).
@@ -64,21 +75,63 @@ $if darwin {
 		run_dispatched_task(task_id)
 	}
 
-	// on_darwin_scheme_request serves `vulpi://` URIs via `ProtocolRegistry`.
-	fn on_darwin_scheme_request(_ctx voidptr, task_ptr voidptr, c_uri &char) {
+	// on_darwin_geometry_event emits `window:moved` and `window:resized`.
+	fn on_darwin_geometry_event(user_data voidptr, is_resize int, a int, b int) {
+		if user_data == unsafe { nil } {
+			return
+		}
+		ctx := &BridgeContext(user_data)
+		if is_resize != 0 {
+			emit_window_resized_event(ctx, a, b)
+		} else {
+			emit_window_moved_event(ctx, a, b)
+		}
+	}
+
+	// on_darwin_filter_ready opens gated custom schemes when WKContentRuleList finishes.
+	fn on_darwin_filter_ready(user_data voidptr, ok int) {
+		if user_data == unsafe { nil } {
+			return
+		}
+		mut fctx := &DarwinFilterCtx(user_data)
+		fctx.ok = ok != 0
+		fctx.done = true
+		if fctx.ok {
+			mut p_reg := default_protocol_registry()
+			for s in fctx.schemes {
+				p_reg.mark_scheme_ready(s)
+			}
+		}
+	}
+
+	// on_darwin_scheme_request serves `vulpi://` and custom schemes via `ProtocolRegistry`.
+	fn on_darwin_scheme_request(_ctx voidptr, task_ptr voidptr, c_uri &char, c_method &char, c_range &char) {
 		unsafe {
 			if task_ptr == nil || c_uri == nil {
 				return
 			}
 			raw_uri := c_uri.vstring().clone()
-			resp := resolve_protocol_uri(raw_uri) or {
+			method := if c_method != nil { c_method.vstring().clone() } else { 'GET' }
+			range_hdr := if c_range != nil { c_range.vstring().clone() } else { '' }
+			mut req_headers := map[string]string{}
+			if range_hdr != '' {
+				req_headers['Range'] = range_hdr
+			}
+			resp := resolve_protocol_request(ProtocolRequest{
+				uri:     raw_uri
+				method:  method
+				headers: req_headers
+				range:   range_hdr
+			}) or {
 				C.vulpi_darwin_scheme_fail(task_ptr, err.msg().str)
 				return
 			}
-			csp := resp.headers['Content-Security-Policy'] or { '' }
+			hdr_block := format_http_headers_block(resp.headers)
 			body_ptr := if resp.body.len > 0 { voidptr(resp.body.data) } else { nil }
 			C.vulpi_darwin_scheme_reply(task_ptr, resp.status, resp.mime_type.str,
-				csp.str, body_ptr, resp.body.len)
+				hdr_block.str, resp.file_path.str, resp.range_start,
+				resp.range_end, if resp.is_partial { 1 } else { 0 }, body_ptr,
+				resp.body.len)
 		}
 	}
 
@@ -101,6 +154,25 @@ $if darwin {
 				return if should_allow_popup(target, guard.cfg) { 1 } else { 0 }
 			}
 			return if check_navigation(target, guard.cfg) { 1 } else { 0 }
+		}
+	}
+
+	// install_darwin_content_rules_wait compiles WKContentRuleList and gates schemes until ready.
+	fn install_darwin_content_rules_wait(handle voidptr, rules_json string, schemes []string) {
+		if handle == unsafe { nil } || rules_json.trim_space() == '' {
+			return
+		}
+		mut p_reg := default_protocol_registry()
+		for s in schemes {
+			p_reg.set_scheme_gate(s, true)
+		}
+		mut fctx := &DarwinFilterCtx{
+			schemes: schemes.clone()
+		}
+		ident := 'vulpi-rules-${os.getpid()}-${time.now().unix_milli()}'
+		unsafe {
+			C.vulpi_darwin_install_content_rules(handle, ident.str, rules_json.str,
+				voidptr(on_darwin_filter_ready), voidptr(fctx))
 		}
 	}
 
@@ -137,18 +209,27 @@ $if darwin {
 				cfg: cfg
 			}
 			reg.mu.unlock()
+			schemes := merge_custom_schemes(cfg)
+			schemes_csv := schemes.join(',')
 			debug_flag := if cfg.debug { 1 } else { 0 }
 			visible_flag := if cfg.visible { 1 } else { 0 }
 			exit_flag := if cfg.exit_on_last_window_closed { 1 } else { 0 }
 			subframes_flag := if cfg.allow_subframe_origins.len > 0 { 1 } else { 0 }
+			resizable_flag := if cfg.resizable { 1 } else { 0 }
+			drag_drop_flag := if cfg.drag_drop_enabled { 1 } else { 0 }
+			auto_flag := if automation_enabled(cfg) { 1 } else { 0 }
+			preconnect_flag := if cfg.disable_link_preconnect { 1 } else { 0 }
+			webrtc_flag := if cfg.disable_webrtc { 1 } else { 0 }
 			mut source := bridge_script()
 			if cfg.allow_subframe_origins.len > 0 {
 				source = 'window.__vulpi_allow_subframe__=true;\n' + source
 			}
 			handle := C.vulpi_darwin_create(cfg.title.str, cfg.width, cfg.height,
-				source.str, bridge_handler_name.str, debug_flag, visible_flag,
-				exit_flag, subframes_flag, limit, voidptr(on_darwin_script_message),
-				voidptr(on_darwin_scheme_request), voidptr(on_darwin_nav_policy),
+				source.str, bridge_handler_name.str, schemes_csv.str, cfg.min_width,
+				cfg.min_height, resizable_flag, drag_drop_flag, debug_flag, visible_flag,
+				exit_flag, subframes_flag, auto_flag, preconnect_flag, webrtc_flag,
+				limit, voidptr(on_darwin_script_message), voidptr(on_darwin_scheme_request),
+				voidptr(on_darwin_nav_policy), voidptr(on_darwin_geometry_event),
 				voidptr(bridge_ctx))
 			if handle == nil {
 				reg.mu.lock()
@@ -161,6 +242,9 @@ $if darwin {
 				}
 			}
 			bridge_ctx.view = handle
+			if cfg.content_rules_json.trim_space() != '' {
+				install_darwin_content_rules_wait(handle, cfg.content_rules_json, schemes)
+			}
 			mut wv := DarwinWebView{
 				handle:     handle
 				cfg:        cfg
@@ -228,7 +312,7 @@ $if darwin {
 
 	// navigate loads `url` in the web view. Main thread only.
 	pub fn (wv DarwinWebView) navigate(url string) ! {
-		validate_url(url)!
+		validate_url_with_schemes(url, wv.cfg.custom_schemes)!
 		assert_main_thread()!
 		if wv.closed || wv.handle == nil {
 			return BackendError{
@@ -360,6 +444,282 @@ $if darwin {
 		unsafe {
 			C.vulpi_darwin_focus(wv.handle)
 		}
+	}
+
+	// is_focused reports whether the NSWindow is the current key window.
+	pub fn (wv DarwinWebView) is_focused() !bool {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: is_focused called on a closed webview'
+			}
+		}
+		return unsafe { C.vulpi_darwin_is_focused(wv.handle) != 0 }
+	}
+
+	// set_size resizes the NSWindow content area in logical or physical pixels.
+	pub fn (wv DarwinWebView) set_size(w int, h int, logical bool) ! {
+		if w <= 0 || h <= 0 {
+			return InvalidConfigError{
+				message: 'webview: set_size requires positive dimensions, got ${w}x${h}'
+			}
+		}
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_size called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_set_size(wv.handle, w, h, if logical { 1 } else { 0 })
+		}
+	}
+
+	// set_position positions the NSWindow in top-left logical or physical coordinates.
+	pub fn (wv DarwinWebView) set_position(x int, y int, logical bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_position called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_set_position(wv.handle, x, y, if logical { 1 } else { 0 })
+		}
+	}
+
+	// maximize zooms the NSWindow.
+	pub fn (wv DarwinWebView) maximize() ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: maximize called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_maximize(wv.handle)
+		}
+	}
+
+	// unmaximize unzooms the NSWindow.
+	pub fn (wv DarwinWebView) unmaximize() ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: unmaximize called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_unmaximize(wv.handle)
+		}
+	}
+
+	// minimize miniaturizes the NSWindow.
+	pub fn (wv DarwinWebView) minimize() ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: minimize called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_minimize(wv.handle)
+		}
+	}
+
+	// is_maximized reports whether the NSWindow is zoomed.
+	pub fn (wv DarwinWebView) is_maximized() !bool {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: is_maximized called on a closed webview'
+			}
+		}
+		return unsafe { C.vulpi_darwin_is_maximized(wv.handle) != 0 }
+	}
+
+	// is_minimized reports whether the NSWindow is miniaturized.
+	pub fn (wv DarwinWebView) is_minimized() !bool {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: is_minimized called on a closed webview'
+			}
+		}
+		return unsafe { C.vulpi_darwin_is_minimized(wv.handle) != 0 }
+	}
+
+	// is_fullscreen reports whether the NSWindow is in macOS fullscreen mode.
+	pub fn (wv DarwinWebView) is_fullscreen() !bool {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: is_fullscreen called on a closed webview'
+			}
+		}
+		return unsafe { C.vulpi_darwin_is_fullscreen(wv.handle) != 0 }
+	}
+
+	// set_fullscreen enters or exits macOS fullscreen mode.
+	pub fn (wv DarwinWebView) set_fullscreen(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_fullscreen called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_set_fullscreen(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// inner_size returns the WKWebView viewport size in physical pixels.
+	pub fn (wv DarwinWebView) inner_size() !WindowSize {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: inner_size called on a closed webview'
+			}
+		}
+		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := 0, 0, 0, 0, 0, 0
+		mut sf := 1.0
+		unsafe {
+			C.vulpi_darwin_get_geometry(wv.handle, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
+		}
+		return WindowSize{
+			width:  iw
+			height: ih
+		}
+	}
+
+	// outer_size returns the NSWindow frame size in physical pixels.
+	pub fn (wv DarwinWebView) outer_size() !WindowSize {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: outer_size called on a closed webview'
+			}
+		}
+		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := 0, 0, 0, 0, 0, 0
+		mut sf := 1.0
+		unsafe {
+			C.vulpi_darwin_get_geometry(wv.handle, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
+		}
+		return WindowSize{
+			width:  ow
+			height: oh
+		}
+	}
+
+	// outer_position returns the NSWindow top-left position in physical pixels.
+	pub fn (wv DarwinWebView) outer_position() !WindowPosition {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: outer_position called on a closed webview'
+			}
+		}
+		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := 0, 0, 0, 0, 0, 0
+		mut sf := 1.0
+		unsafe {
+			C.vulpi_darwin_get_geometry(wv.handle, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
+		}
+		return WindowPosition{
+			x: ox
+			y: oy
+		}
+	}
+
+	// scale_factor returns the NSWindow backingScaleFactor.
+	pub fn (wv DarwinWebView) scale_factor() !f64 {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: scale_factor called on a closed webview'
+			}
+		}
+		return unsafe { C.vulpi_darwin_scale_factor(wv.handle) }
+	}
+
+	// available_monitors enumerates connected NSScreen displays.
+	pub fn (wv DarwinWebView) available_monitors() ![]MonitorInfo {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: available_monitors called on a closed webview'
+			}
+		}
+		count := unsafe { C.vulpi_darwin_monitor_count() }
+		mut out := []MonitorInfo{cap: count}
+		for i in 0 .. count {
+			mut x, mut y, mut w, mut h, mut primary := 0, 0, 0, 0, 0
+			mut sf := 1.0
+			mut buf := [128]u8{}
+			ok := unsafe {
+				C.vulpi_darwin_monitor_at(i, &x, &y, &w, &h, &sf, &primary,
+					&char(&buf[0]), 128)
+			}
+			if ok != 0 {
+				name := unsafe { cstring_to_vstring(&char(&buf[0])) }
+				out << MonitorInfo{
+					name:         name
+					x:            x
+					y:            y
+					width:        w
+					height:       h
+					scale_factor: sf
+					is_primary:   primary != 0
+				}
+			}
+		}
+		return out
+	}
+
+	// primary_monitor returns the primary NSScreen display.
+	pub fn (wv DarwinWebView) primary_monitor() !MonitorInfo {
+		mons := wv.available_monitors()!
+		for m in mons {
+			if m.is_primary {
+				return m
+			}
+		}
+		if mons.len > 0 {
+			return mons[0]
+		}
+		return BackendError{
+			message: 'webview: no monitors available'
+		}
+	}
+
+	// open_devtools enables and displays the WKWebView inspector.
+	pub fn (wv DarwinWebView) open_devtools() ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: open_devtools called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_darwin_open_devtools(wv.handle)
+		}
+	}
+
+	// gdk_backend reports `'macos'` on Darwin.
+	pub fn (wv DarwinWebView) gdk_backend() string {
+		_ = wv
+		return 'macos'
+	}
+
+	// install_content_rules compiles and installs a WKContentRuleList on the webview.
+	pub fn (wv DarwinWebView) install_content_rules(rules_json string) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: install_content_rules called on a closed webview'
+			}
+		}
+		parse_content_rules(rules_json)!
+		install_darwin_content_rules_wait(wv.handle, rules_json, merge_custom_schemes(wv.cfg))
 	}
 
 	// close destroys the shim handle, clears the BridgeContext registry
