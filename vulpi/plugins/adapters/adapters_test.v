@@ -4,6 +4,7 @@ import os
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.fs
+import vulpi.plugins.http
 import vulpi.plugins.log
 
 // make_test_root returns a unique temporary root and ensures it is empty.
@@ -18,7 +19,7 @@ fn grant_all() capabilities.PermissionSet {
 	mut perms := capabilities.new_permission_set()
 	for command in [command_fs_read, command_fs_write, command_fs_list, command_log_write,
 		command_os_info, command_storage_get, command_storage_set, command_storage_delete,
-		command_i18n_locale] {
+		command_i18n_locale, command_http_get] {
 		perms.grant(capabilities.Capability{
 			window:  'main'
 			command: command
@@ -73,8 +74,9 @@ fn test_denied_by_default_fails() {
 	mut router, logger := make_router(root, capabilities.new_permission_set())!
 	commands := [command_fs_read, command_fs_write, command_fs_list, command_log_write,
 		command_os_info, command_storage_get, command_storage_set, command_storage_delete,
-		command_i18n_locale]
-	payloads := ['a.txt', 'a.txt\nx', '', 'hello', '', 'theme', 'theme\ndark', 'theme', '']
+		command_i18n_locale, command_http_get]
+	payloads := ['a.txt', 'a.txt\nx', '', 'hello', '', 'theme', 'theme\ndark', 'theme', '',
+		'https://example.com/']
 	for i, command in commands {
 		payload := payloads[i]
 		router.dispatch(ipc.new_message('1', command, payload)) or {
@@ -176,6 +178,70 @@ fn test_storage_partial_grant_denies_other_commands() {
 		assert false, 'expected capability denied for i18n.locale'
 	}
 	assert false, 'expected capability denied for storage.set'
+}
+
+// fake_http_ok returns a small body without touching the network.
+fn fake_http_ok(url string) !string {
+	return 'fetched:${url}'
+}
+
+// make_http_router returns a router wired to a fake-fetcher HTTP client.
+fn make_http_router(root string, perms capabilities.PermissionSet) !(ipc.Router, &log.Logger) {
+	scoped := fs.new_scoped_fs(root)!
+	mut logger := log.new_logger(.debug)
+	client := http.HttpClient{
+		allowed_hosts: ['example.com']
+		fetch:         fake_http_ok
+	}
+	adapters := new_adapters_with_http(scoped, client, mut logger, perms, 'main', '')
+	mut router := ipc.new_router()
+	adapters.register(mut router)
+	return router, &logger
+}
+
+// test_http_granted_dispatch_works covers granted `http.get` via a fake fetcher.
+fn test_http_granted_dispatch_works() {
+	root := make_test_root('http_granted')
+	defer { os.rmdir_all(root) or {} }
+	mut router, _ := make_http_router(root, grant_all())!
+	assert router.has_handler(command_http_get)
+	assert router.dispatch(ipc.new_message('1', command_http_get, 'https://example.com/x'))! == 'fetched:https://example.com/x'
+	// The client allowlist still applies behind a granted capability.
+	router.dispatch(ipc.new_message('2', command_http_get, 'https://other.com/')) or {
+		assert err.msg().contains('host not allowed')
+		return
+	}
+	assert false, 'expected host not allowed'
+}
+
+// test_http_denied_by_default_fails covers `http.get` with no grants.
+fn test_http_denied_by_default_fails() {
+	root := make_test_root('http_denied')
+	defer { os.rmdir_all(root) or {} }
+	mut router, _ := make_http_router(root, capabilities.new_permission_set())!
+	router.dispatch(ipc.new_message('1', command_http_get, 'https://example.com/')) or {
+		assert err.msg().contains('capability denied')
+		return
+	}
+	assert false, 'expected capability denied for http.get'
+}
+
+// test_http_partial_grant_denies_other_commands covers per-command gating.
+fn test_http_partial_grant_denies_other_commands() {
+	root := make_test_root('http_partial')
+	defer { os.rmdir_all(root) or {} }
+	mut perms := capabilities.new_permission_set()
+	perms.grant(capabilities.Capability{
+		window:  'main'
+		command: command_http_get
+	})
+	mut router, _ := make_http_router(root, perms)!
+	assert router.dispatch(ipc.new_message('1', command_http_get, 'https://example.com/'))! == 'fetched:https://example.com/'
+	router.dispatch(ipc.new_message('2', command_fs_read, 'a.txt')) or {
+		assert err.msg().contains('capability denied')
+		return
+	}
+	assert false, 'expected capability denied for fs.read'
 }
 
 // test_i18n_locale_uses_environment covers locale detection via IPC.

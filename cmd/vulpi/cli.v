@@ -87,7 +87,7 @@ pub fn help_text() string {
 // info_text returns framework information for the info command.
 pub fn info_text() string {
 	return 'name: vulpi\n' +
-		'version: 0.4.0\n' +
+		'version: 0.5.0\n' +
 		'license: MIT\n' +
 		'language: V (no Rust or Go core)\n' +
 		'maturity: pre-1.0; Linux CLI released, desktop backends in progress\n' +

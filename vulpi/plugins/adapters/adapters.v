@@ -8,7 +8,7 @@
 // Commands are registered on a `vulpi.ipc.Router` under the
 // `vulpi.capabilities` command names `fs.read`, `fs.write`, `fs.list`,
 // `log.write`, `os.info`, `storage.get`, `storage.set`, `storage.delete`,
-// and `i18n.locale`. Every handler is deny-by-default: it first
+// `i18n.locale`, and `http.get`. Every handler is deny-by-default: it first
 // checks the adapter `PermissionSet` for its command, the adapter window,
 // and the adapter origin, and it returns an error without touching the
 // plugin when the check fails. Registering a handler grants nothing.
@@ -29,11 +29,13 @@
 //     contain newlines, but the key must fit on the first line.
 //   - `storage.delete`: the payload is the storage key itself.
 //   - `i18n.locale`: the payload is ignored.
+//   - `http.get`: the payload is the URL itself, validated by the
+//     `vulpi.plugins.http` client (allowlist, scheme, size cap).
 // Results are strings too: file contents for `fs.read`, entries joined
 // by `\n` for `fs.list`, the rendered log line for `log.write`, `ok`
 // for `fs.write`, `ok` for `storage.set` and `storage.delete`, the
-// stored value for `storage.get`, and a flat JSON object for `os.info`
-// and `i18n.locale`. The `os.info`
+// stored value for `storage.get`, the fetched body for `http.get`, and
+// a flat JSON object for `os.info` and `i18n.locale`. The `os.info`
 // JSON values are inserted without escaping, so a host name or path
 // containing a quote or a backslash would not be valid JSON; this is a
 // documented limit of the simple string format, not a general JSON
@@ -43,6 +45,7 @@ module adapters
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.fs
+import vulpi.plugins.http
 import vulpi.plugins.i18n
 import vulpi.plugins.log
 import vulpi.plugins.osinfo
@@ -75,6 +78,9 @@ pub const command_storage_delete = 'storage.delete'
 // command_i18n_locale is the capability and IPC command name for locale information.
 pub const command_i18n_locale = 'i18n.locale'
 
+// command_http_get is the capability and IPC command name for an allowlisted HTTP GET.
+pub const command_http_get = 'http.get'
+
 // Adapters holds the plugin handles and the capability gate shared by
 // every IPC handler. The logger is held by reference, so entries written
 // through the adapter are visible in the caller's logger sink.
@@ -84,6 +90,9 @@ pub:
 	scoped fs.ScopedFs
 	// store is the file-backed key-value store storage commands use.
 	store storage.Store
+	// http_client is the allowlisted HTTP client `http.get` uses. The
+	// zero client denies every URL, because its allowlist is empty.
+	http_client http.HttpClient
 	// perms is the deny-by-default permission set checked per command.
 	perms capabilities.PermissionSet
 	// window is the window name requests are checked for.
@@ -107,12 +116,29 @@ pub fn new_adapters(scoped fs.ScopedFs, mut logger log.Logger, perms capabilitie
 // an explicit storage `store` instead of one derived from `scoped`.
 pub fn new_adapters_with_store(scoped fs.ScopedFs, store storage.Store, mut logger log.Logger, perms capabilities.PermissionSet, window string, origin string) Adapters {
 	return Adapters{
-		scoped: scoped
-		store:  store
-		logger: &logger
-		perms:  perms
-		window: window
-		origin: origin
+		scoped:      scoped
+		store:       store
+		http_client: http.HttpClient{}
+		logger:      &logger
+		perms:       perms
+		window:      window
+		origin:      origin
+	}
+}
+
+// new_adapters_with_http returns Adapters like `new_adapters`, but with
+// an explicit HTTP `client` for `http.get` instead of the deny-all zero
+// client. Tests pass a client with a fake fetcher here.
+pub fn new_adapters_with_http(scoped fs.ScopedFs, client http.HttpClient, mut logger log.Logger, perms capabilities.PermissionSet, window string, origin string) Adapters {
+	store := storage.new_store('${scoped.root}/storage') or { storage.Store{} }
+	return Adapters{
+		scoped:      scoped
+		store:       store
+		http_client: client
+		logger:      &logger
+		perms:       perms
+		window:      window
+		origin:      origin
 	}
 }
 
@@ -131,6 +157,7 @@ pub fn (a Adapters) register(mut router ipc.Router) {
 	register_osinfo(mut router, a)
 	register_storage(mut router, a)
 	register_i18n(mut router, a)
+	register_http(mut router, a)
 }
 
 // register_fs registers `fs.read`, `fs.write`, and `fs.list` on `router`.
@@ -263,6 +290,22 @@ pub fn (a Adapters) handle_storage_delete(msg ipc.Message) !string {
 	a.require_capability(command_storage_delete)!
 	a.store.delete(msg.payload.trim_space())!
 	return 'ok'
+}
+
+// register_http registers `http.get` on `router`.
+pub fn register_http(mut router ipc.Router, a Adapters) {
+	router.register(command_http_get, fn [a] (msg ipc.Message) !string {
+		return a.handle_http_get(msg)!
+	})
+}
+
+// handle_http_get handles `http.get`: the payload is the URL and the
+// result is the fetched body. It returns an error when the command is
+// not granted or the client denies or fails the fetch, including a
+// host outside the client allowlist.
+pub fn (a Adapters) handle_http_get(msg ipc.Message) !string {
+	a.require_capability(command_http_get)!
+	return a.http_client.get(msg.payload.trim_space())!
 }
 
 // handle_i18n_locale handles `i18n.locale`: the payload is ignored and
