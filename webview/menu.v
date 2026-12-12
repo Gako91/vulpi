@@ -33,21 +33,33 @@ fn menu_action_script(id string) string {
 	return 'window.__vulpi__ && window.__vulpi__.emit(${json2.encode(menu_action_event)}, ${json2.encode(id)});'
 }
 
-// prepare_menu validates and flattens the tree before touching native UI.
-// Application menu roots must be submenus (required by macOS).
-fn prepare_menu(items []MenuItem, application bool) ![]C.VulpiMenuEntry {
+// PreparedMenu retains generated action script strings alongside the flattened
+// `C.VulpiMenuEntry` array so V's GC cannot reclaim string pointers before
+// the synchronous native C call copies them.
+struct PreparedMenu {
+	entries []C.VulpiMenuEntry
+	scripts []string
+}
+
+// prepare_menu_owned validates and flattens `items` while retaining backing
+// `scripts` for the caller's FFI call lifetime.
+fn prepare_menu_owned(items []MenuItem, application bool) !PreparedMenu {
 	if !application && items.len == 0 {
 		return InvalidConfigError{
 			message: 'webview: context menu must not be empty'
 		}
 	}
 	mut entries := []C.VulpiMenuEntry{}
+	mut scripts := []string{}
 	mut ids := map[string]bool{}
-	flatten_menu(items, -1, 0, application, mut entries, mut ids)!
-	return entries
+	flatten_menu(items, -1, 0, application, mut entries, mut scripts, mut ids)!
+	return PreparedMenu{
+		entries: entries
+		scripts: scripts
+	}
 }
 
-fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut entries []C.VulpiMenuEntry, mut ids map[string]bool) ! {
+fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut entries []C.VulpiMenuEntry, mut scripts []string, mut ids map[string]bool) ! {
 	if depth >= 16 {
 		return InvalidConfigError{
 			message: 'webview: menu nesting exceeds 16 levels'
@@ -98,6 +110,7 @@ fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut e
 			}
 		}
 		index := entries.len
+		scripts << script
 		entries << C.VulpiMenuEntry{
 			parent:  parent
 			kind:    int(item.kind)
@@ -106,7 +119,8 @@ fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut e
 			script:  script.str
 		}
 		if item.kind == .submenu {
-			flatten_menu(item.children, index, depth + 1, application, mut entries, mut ids)!
+			flatten_menu(item.children, index, depth + 1, application, mut entries, mut scripts,
+				mut ids)!
 		}
 	}
 }

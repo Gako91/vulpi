@@ -419,3 +419,53 @@ fn test_main_thread_affinity_and_dispatcher() {
 	}
 	assert nil_failed
 }
+
+// test_linux_close_after_native_destroy_and_nil_callbacks_safe verifies that
+// closing a LinuxWebView after GTK already destroyed the native window does
+// not touch freed GObject handles or emit gtk_main_quit outside a loop.
+fn test_linux_close_after_native_destroy_and_nil_callbacks_safe() {
+	$if linux {
+		reset_window_manager()
+		defer { reset_window_manager() }
+		unsafe {
+			on_linux_uri_scheme(nil, nil)
+		}
+		view_id := register_window(true)
+		ctx := &BridgeContext{
+			view:          voidptr(uint(0x1))
+			router:        &ipc.Router{}
+			view_id:       view_id
+			enabled:       true
+			native_closed: true
+		}
+		retain_bridge_context(view_id, ctx)
+		assert retained_bridge_count() == 1
+		assert open_window_count() == 1
+		unsafe {
+			// Must drop immediately without touching GTK because native_closed is true.
+			on_script_message_received(nil, voidptr(uint(0x1)), voidptr(ctx))
+		}
+		mut wv := LinuxWebView{
+			window:             voidptr(uint(0x1))
+			view:               voidptr(uint(0x1))
+			manager:            voidptr(uint(0x1))
+			bridge_ctx:         ctx
+			view_id:            view_id
+			signal_handler_id:  11
+			policy_handler_id:  12
+			delete_handler_id:  13
+			destroy_handler_id: 14
+		}
+		wv.close()
+		assert wv.closed
+		assert wv.window == unsafe { nil }
+		assert wv.view == unsafe { nil }
+		assert wv.manager == unsafe { nil }
+		assert !ctx.enabled
+		assert retained_bridge_count() == 0
+		assert open_window_count() == 0
+		// Idempotent second close must be a safe no-op.
+		wv.close()
+		assert wv.closed
+	}
+}

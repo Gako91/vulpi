@@ -173,6 +173,101 @@ jobs:
           env -u DISPLAY WAYLAND_DISPLAY=wayland-vulpi XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland \
             "$RUNNER_TEMP/display_probe"
 
+      - name: TCC v run & unregistered-thread fork safety regression probe
+        if: matrix.mode == 'default'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/tcc_fork_probe.h" <<'EOF'
+          #include <pthread.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+          #undef pthread_create
+          #undef pthread_join
+          static void *vulpi_probe_worker(void *arg) {
+              (void)arg;
+              pid_t pid = fork();
+              if (pid == 0) {
+                  _exit(0);
+              }
+              if (pid < 0) {
+                  return (void *)(long)1;
+              }
+              int status = 0;
+              if (waitpid(pid, &status, 0) < 0) {
+                  return (void *)(long)2;
+              }
+              return (void *)(long)(WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 3);
+          }
+          static int vulpi_probe_unregistered_fork(void) {
+              pthread_t th;
+              if (pthread_create(&th, NULL, vulpi_probe_worker, NULL) != 0) {
+                  return 10;
+              }
+              void *ret = NULL;
+              if (pthread_join(th, &ret) != 0) {
+                  return 11;
+              }
+              return (int)(long)ret;
+          }
+          EOF
+          cat > "$RUNNER_TEMP/tcc_fork_probe.v" <<'EOF'
+          import os
+          import vulpi.runtime
+          import vulpi.webview
+
+          #include "@RUNNER_TEMP/tcc_fork_probe.h"
+
+          fn C.vulpi_probe_unregistered_fork() int
+
+          fn main() {
+          	_ = webview.detect_linux_session()
+          	mut keep := []string{}
+          	for i in 0 .. 256 {
+          		keep << 'alloc-${i}'
+          	}
+          	rc := C.vulpi_probe_unregistered_fork()
+          	if rc != 0 {
+          		eprintln('unregistered-thread fork failed: rc=${rc}')
+          		exit(rc)
+          	}
+          	if '--no-display-check' in os.args {
+          		_ = runtime.new_webview_backend(runtime.WebviewBackendConfig{
+          			url: 'vulpi://app/index.html'
+          		}) or {
+          			eprintln(err.msg())
+          			exit(1)
+          		}
+          		mut wb := runtime.new_webview_backend(runtime.WebviewBackendConfig{
+          			url: 'vulpi://app/index.html'
+          		}) or { exit(1) }
+          		wb.create_window('Probe', 320, 240) or {
+          			eprintln(err.msg())
+          			exit(2)
+          		}
+          	}
+          	println('TCC_FORK_PROBE_OK_${keep.len}')
+          }
+          EOF
+          sed -i "s|@RUNNER_TEMP|$RUNNER_TEMP|g" "$RUNNER_TEMP/tcc_fork_probe.v"
+          cd ~/.vmodules
+          out_tcc="$(v -no-parallel run "$RUNNER_TEMP/tcc_fork_probe.v")"
+          echo "$out_tcc"
+          grep -qxF "TCC_FORK_PROBE_OK_256" <<< "$out_tcc"
+
+          set +e
+          no_disp_out="$(env -u DISPLAY -u WAYLAND_DISPLAY v -no-parallel run "$RUNNER_TEMP/tcc_fork_probe.v" --no-display-check 2>&1)"
+          no_disp_rc=$?
+          set -e
+          echo "$no_disp_out"
+          test "$no_disp_rc" -eq 2
+          grep -q "no display available" <<< "$no_disp_out"
+          if grep -qiE "invalid memory access|segmentation fault" <<< "$no_disp_out"; then
+            echo "Unexpected segfault in no-display check" >&2
+            exit 1
+          fi
+
+          xvfb-run -a v -no-parallel run "$RUNNER_TEMP/display_probe.v" | grep -qxF "DISPLAY_PROBE_OK"
+
   darwin-webview:
     name: darwin webview (macos-15)
     needs: changes
