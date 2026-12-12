@@ -11,6 +11,8 @@ pub:
 	ok bool
 	// detail is a short human-readable observation.
 	detail string
+	// optional marks tooling that is advisory rather than required for core builds.
+	optional bool
 }
 
 // json_escape escapes a string for inclusion in a JSON string value.
@@ -36,9 +38,100 @@ fn run_command(args []string) (bool, string) {
 	return result.exit_code == 0, detail
 }
 
+// check_tool probes `tool` on `PATH` and optionally runs `version_args`.
+fn check_tool(name string, tool string, version_args []string, optional bool) Check {
+	path := os.find_abs_path_of_executable(tool) or {
+		return Check{
+			name:     name
+			ok:       false
+			detail:   '${tool} not found on PATH'
+			optional: optional
+		}
+	}
+	if version_args.len == 0 {
+		return Check{
+			name:     name
+			ok:       true
+			detail:   path
+			optional: optional
+		}
+	}
+	mut cmd := [path]
+	cmd << version_args
+	ok, detail := run_command(cmd)
+	return Check{
+		name:     name
+		ok:       ok
+		detail:   if detail != '' { detail } else { path }
+		optional: optional
+	}
+}
+
+// resolve_linux_display_backend resolves the effective Linux display backend
+// from `XDG_SESSION_TYPE`, `GDK_BACKEND`, `WAYLAND_DISPLAY`, and `DISPLAY`
+// without pulling GTK/WebKitGTK C headers into the standalone CLI binary.
+fn resolve_linux_display_backend(session_type string, gdk_backend string, wayland_display string, display string) string {
+	st := session_type.trim_space().to_lower()
+	gdk := gdk_backend.trim_space().to_lower()
+	has_wayland := wayland_display.trim_space() != ''
+	has_x11 := display.trim_space() != ''
+	if gdk == 'x11' && has_x11 {
+		if has_wayland || st == 'wayland' {
+			return 'xwayland'
+		}
+		return 'x11'
+	}
+	if gdk == 'wayland' && has_wayland {
+		return 'wayland'
+	}
+	if has_wayland {
+		return 'wayland'
+	}
+	if has_x11 {
+		if st == 'wayland' {
+			return 'xwayland'
+		}
+		return 'x11'
+	}
+	return 'unknown'
+}
+
+// linux_display_check_from_env evaluates Wayland and X11 display availability
+// from explicit session environment values.
+pub fn linux_display_check_from_env(session_type string, gdk_backend string, wayland_display string, display string) Check {
+	backend := resolve_linux_display_backend(session_type, gdk_backend, wayland_display,
+		display)
+	has_wl := wayland_display.trim_space() != ''
+	has_x11 := display.trim_space() != ''
+	if has_wl || has_x11 {
+		mut parts := []string{}
+		parts << 'backend=${backend}'
+		if has_wl {
+			parts << 'WAYLAND_DISPLAY=${wayland_display.trim_space()}'
+		}
+		if has_x11 {
+			parts << 'DISPLAY=${display.trim_space()}'
+		}
+		if session_type.trim_space() != '' {
+			parts << 'XDG_SESSION_TYPE=${session_type.trim_space()}'
+		}
+		if gdk_backend.trim_space() != '' {
+			parts << 'GDK_BACKEND=${gdk_backend.trim_space()}'
+		}
+		return Check{
+			name:   'display'
+			ok:     true
+			detail: parts.join(' ')
+		}
+	}
+	return Check{
+		name:   'display'
+		ok:     false
+		detail: 'neither WAYLAND_DISPLAY nor DISPLAY is set'
+	}
+}
+
 // run_doctor runs every doctor check and returns the results in order.
-//
-// This is the only part of the CLI that executes external commands.
 pub fn run_doctor() []Check {
 	mut checks := []Check{}
 	v_ok, v_detail := run_command(['v', 'version'])
@@ -47,35 +140,74 @@ pub fn run_doctor() []Check {
 		ok:     v_ok
 		detail: v_detail
 	}
-	gtk_ok, gtk_detail := run_command(['pkg-config', '--modversion', 'gtk+-3.0'])
-	checks << Check{
-		name:   'pkg_config_gtk_3_0'
-		ok:     gtk_ok
-		detail: if gtk_ok { 'gtk+-3.0 ${gtk_detail}' } else { 'gtk+-3.0 not found by pkg-config' }
-	}
-	webkit_ok, webkit_detail := run_command(['pkg-config', '--modversion', 'webkit2gtk-4.1'])
-	checks << Check{
-		name:   'pkg_config_webkit2gtk_4_1'
-		ok:     webkit_ok
-		detail: if webkit_ok {
-			'webkit2gtk-4.1 ${webkit_detail}'
-		} else {
-			'webkit2gtk-4.1 not found by pkg-config'
+	$if linux {
+		gtk_ok, gtk_detail := run_command(['pkg-config', '--modversion', 'gtk+-3.0'])
+		checks << Check{
+			name:   'pkg_config_gtk_3_0'
+			ok:     gtk_ok
+			detail: if gtk_ok {
+				'gtk+-3.0 ${gtk_detail}'
+			} else {
+				'gtk+-3.0 not found by pkg-config'
+			}
 		}
+		webkit_ok, webkit_detail := run_command(['pkg-config', '--modversion', 'webkit2gtk-4.1'])
+		checks << Check{
+			name:   'pkg_config_webkit2gtk_4_1'
+			ok:     webkit_ok
+			detail: if webkit_ok {
+				'webkit2gtk-4.1 ${webkit_detail}'
+			} else {
+				'webkit2gtk-4.1 not found by pkg-config'
+			}
+		}
+		session_type := os.getenv('XDG_SESSION_TYPE').trim_space().to_lower()
+		gdk_backend := os.getenv('GDK_BACKEND').trim_space().to_lower()
+		wayland_display := os.getenv('WAYLAND_DISPLAY').trim_space()
+		display := os.getenv('DISPLAY').trim_space()
+		checks << linux_display_check_from_env(session_type, gdk_backend, wayland_display,
+			display)
+		checks << Check{
+			name:     'session_env'
+			ok:       true
+			detail:   'XDG_SESSION_TYPE=${session_type} GDK_BACKEND=${gdk_backend}'
+			optional: true
+		}
+		checks << check_tool('dpkg_deb', 'dpkg-deb', ['--version'], true)
+		checks << check_tool('rpmbuild', 'rpmbuild', ['--version'], true)
+		checks << check_tool('appimagetool', 'appimagetool', ['--version'], true)
+	} $else $if darwin {
+		checks << check_tool('xcodebuild', 'xcodebuild', ['-version'], false)
+		checks << check_tool('codesign', 'codesign', ['--help'], true)
+		checks << check_tool('hdiutil', 'hdiutil', ['info'], true)
+		checks << check_tool('pkgbuild', 'pkgbuild', ['--version'], true)
+	} $else $if windows {
+		checks << check_tool('gxx', 'g++', ['--version'], false)
+		vulpi_root := find_vulpi_module_root(os.getwd())
+		wv2 := inspect_webview2_cache(webview2_cache_dir(), vulpi_root)
+		has_header := os.is_file(os.join_path(wv2.include_dir, 'WebView2.h'))
+		has_dll := os.is_file(wv2.loader_dll)
+		checks << Check{
+			name:     'webview2_sdk'
+			ok:       has_header && has_dll
+			detail:   if has_header && has_dll {
+				'cached ${webview2_sdk_version} at ${wv2.cache_root}'
+			} else {
+				'WebView2 ${webview2_sdk_version} not yet cached (auto-fetched on build at ${wv2.cache_root})'
+			}
+			optional: true
+		}
+		checks << check_tool('makensis', 'makensis', ['-VERSION'], true)
 	}
-	display := os.getenv('DISPLAY')
-	checks << Check{
-		name:   'display'
-		ok:     display != ''
-		detail: if display != '' { display } else { 'DISPLAY is not set' }
-	}
+	checks << check_tool('node', 'node', ['--version'], true)
+	checks << check_tool('npm', 'npm', ['--version'], true)
 	return checks
 }
 
-// doctor_ok reports whether every check passed.
+// doctor_ok reports whether every required check passed.
 pub fn doctor_ok(checks []Check) bool {
 	for check in checks {
-		if !check.ok {
+		if !check.optional && !check.ok {
 			return false
 		}
 	}
@@ -86,7 +218,7 @@ pub fn doctor_ok(checks []Check) bool {
 pub fn doctor_json(checks []Check) string {
 	mut parts := []string{}
 	for check in checks {
-		parts << '{"name":"${json_escape(check.name)}","ok":${check.ok},"detail":"${json_escape(check.detail)}"}'
+		parts << '{"name":"${json_escape(check.name)}","ok":${check.ok},"optional":${check.optional},"detail":"${json_escape(check.detail)}"}'
 	}
 	return '{"command":"doctor","ok":${doctor_ok(checks)},"checks":[${parts.join(',')}]}'
 }
@@ -95,7 +227,13 @@ pub fn doctor_json(checks []Check) string {
 pub fn doctor_text(checks []Check) string {
 	mut out := 'vulpi doctor\n'
 	for check in checks {
-		status := if check.ok { 'ok' } else { 'FAIL' }
+		status := if check.ok {
+			'ok'
+		} else if check.optional {
+			'WARN'
+		} else {
+			'FAIL'
+		}
 		out += '  [${status}] ${check.name}: ${check.detail}\n'
 	}
 	out += if doctor_ok(checks) { 'result: ok\n' } else { 'result: FAIL\n' }

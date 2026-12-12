@@ -1,0 +1,764 @@
+// Canonical core plugin `ipc.CommandSpec` catalog for `vulpi codegen`,
+// avoiding heavyweight GUI/HTTP transitive dependencies in the standalone CLI binary.
+module main
+
+import vulpi.ipc
+
+// core_command_specs returns canonical `ipc.CommandSpec` descriptors for
+// all official non-reserved Vulpi plugin commands.
+pub fn core_command_specs() []ipc.CommandSpec {
+	return [
+		ipc.CommandSpec{
+			command:        'fs.read'
+			description:    'Read a UTF-8 text file inside the scoped filesystem root.'
+			capability:     'fs.read'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:         'fs.write'
+			description:     'Write a UTF-8 text file inside the scoped filesystem root.'
+			capability:      'fs.write'
+			payload_format:  'text'
+			input_type_name: 'FsWriteInput'
+			input_fields:    [
+				ipc.FieldSpec{
+					name:        'path'
+					kind:        .string_type
+					description: 'Relative destination path inside the scope root.'
+				},
+				ipc.FieldSpec{
+					name:        'content'
+					kind:        .string_type
+					description: 'Text content to write.'
+				},
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{
+			command:        'fs.list'
+			description:    'List entries inside a scoped directory.'
+			capability:     'fs.list'
+			payload_format: 'text'
+			output_kind:    .array_type
+		},
+		ipc.CommandSpec{
+			command:          'fs.stat'
+			description:      'Return metadata for a scoped file or directory.'
+			capability:       'fs.stat'
+			payload_format:   'text'
+			output_type_name: 'FsStat'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'size'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'is_dir'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'is_file'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'is_link'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'modified_at'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'mode'
+					kind: .int_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:        'fs.mkdir'
+			description:    'Create a directory (and missing parents) inside the scope root.'
+			capability:     'fs.mkdir'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:        'fs.remove'
+			description:    'Remove a file or empty directory inside the scope root.'
+			capability:     'fs.remove'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:         'fs.copy'
+			description:     'Copy a regular file inside the scope root.'
+			capability:      'fs.copy'
+			payload_format:  'json'
+			input_type_name: 'FsCopyInput'
+			input_fields:    [
+				ipc.FieldSpec{
+					name: 'src'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'dst'
+					kind: .string_type
+				},
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{
+			command:          'fs.read_bytes'
+			description:      'Read a binary file as base64 inside the scope root.'
+			capability:       'fs.read_bytes'
+			payload_format:   'text'
+			output_type_name: 'FsReadBytesOutput'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'data_b64'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'size'
+					kind: .int_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:         'fs.write_bytes'
+			description:     'Write a base64-encoded binary file inside the scope root.'
+			capability:      'fs.write_bytes'
+			payload_format:  'json'
+			input_type_name: 'FsWriteBytesInput'
+			input_fields:    [
+				ipc.FieldSpec{
+					name: 'path'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'data_b64'
+					kind: .string_type
+				},
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{
+			command:        'log.write'
+			description:    'Write a structured log entry with optional level prefix.'
+			capability:     'log.write'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:          'os.info'
+			description:      'Query host OS, architecture, CPU cores, memory stats, hostname, and standard directories.'
+			capability:       'os.info'
+			payload_format:   'empty'
+			output_type_name: 'OsInfo'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'os_name'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'arch'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'hostname'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'home_dir'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'temp_dir'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'cpu_cores'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'total_memory_bytes'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'available_memory_bytes'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'config_dir'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'data_dir'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'cache_dir'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:        'storage.get'
+			description:    'Read a plain JSON KV entry by key.'
+			capability:     'storage.get'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:         'storage.set'
+			description:     'Write a plain JSON KV entry by key.'
+			capability:      'storage.set'
+			payload_format:  'text'
+			input_type_name: 'StorageSetInput'
+			input_fields:    [
+				ipc.FieldSpec{
+					name: 'key'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'value'
+					kind: .string_type
+				},
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{
+			command:        'storage.delete'
+			description:    'Delete a plain JSON KV entry by key.'
+			capability:     'storage.delete'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:        'storage.has'
+			description:    'Check whether a plain JSON KV entry exists.'
+			capability:     'storage.has'
+			payload_format: 'text'
+			output_kind:    .bool_type
+		},
+		ipc.CommandSpec{
+			command:        'storage.list'
+			description:    'List all stored KV keys.'
+			capability:     'storage.list'
+			payload_format: 'empty'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:          'i18n.locale'
+			description:      'Detect host locale and timezone settings from environment.'
+			capability:       'i18n.locale'
+			payload_format:   'empty'
+			output_type_name: 'LocaleInfo'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'locale'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'language'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'region'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'encoding'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'timezone'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'i18n.native'
+			description:      'Detect native OS locale and timezone settings.'
+			capability:       'i18n.native'
+			payload_format:   'empty'
+			output_type_name: 'NativeLocaleInfo'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'locale'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'language'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'region'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'encoding'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'timezone'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:        'http.get'
+			description:    'Execute an allowlisted HTTP(S) GET request with streaming size limits.'
+			capability:     'http.get'
+			payload_format: 'text'
+			output_kind:    .string_type
+		},
+		ipc.CommandSpec{
+			command:          'http.request'
+			description:      'Execute an allowlisted HTTP(S) request supporting methods, headers, timeouts, and size caps.'
+			capability:       'http.request'
+			payload_format:   'json'
+			input_type_name:  'HttpRequestInput'
+			input_fields:     [
+				ipc.FieldSpec{
+					name: 'method'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'url'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name:     'headers'
+					kind:     .object_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'body'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'timeout_ms'
+					kind:     .int_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'max_bytes'
+					kind:     .int_type
+					required: false
+				},
+			]
+			output_type_name: 'HttpResponse'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'status_code'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'headers'
+					kind: .object_type
+				},
+				ipc.FieldSpec{
+					name: 'body'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'localhost.status'
+			description:      'Query loopback local asset and OAuth callback server status.'
+			capability:       'localhost.status'
+			payload_format:   'empty'
+			output_type_name: 'LocalhostStatus'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'running'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'port'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'base_url'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'localhost.start'
+			description:      'Start an explicitly loopback-bound (127.0.0.1:0) asset and OAuth callback server.'
+			capability:       'localhost.start'
+			payload_format:   'json'
+			input_type_name:  'LocalhostStartInput'
+			input_fields:     [
+				ipc.FieldSpec{
+					name:     'root_dir'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'index_file'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'callback_path'
+					kind:     .string_type
+					required: false
+				},
+			]
+			output_type_name: 'LocalhostStartStatus'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'running'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'port'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'base_url'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'localhost.stop'
+			description:      'Stop the loopback local asset and OAuth callback server.'
+			capability:       'localhost.stop'
+			payload_format:   'empty'
+			output_type_name: 'LocalhostStopStatus'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'running'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'port'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'base_url'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'oauth.start'
+			description:      'Initialize a system-browser OAuth 2.0 PKCE (S256) authorization flow.'
+			capability:       'oauth.start'
+			payload_format:   'json'
+			input_type_name:  'OAuthProviderConfig'
+			input_fields:     [
+				ipc.FieldSpec{
+					name: 'client_id'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'auth_endpoint'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'token_endpoint'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'redirect_uri'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name:     'scopes'
+					kind:     .array_type
+					required: false
+				},
+			]
+			output_type_name: 'OAuthAuthorizationRequest'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'url'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'state'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'code_verifier'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'code_challenge'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'code_challenge_method'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'oauth.callback'
+			description:      'Verify an OAuth PKCE callback state and produce token exchange parameters.'
+			capability:       'oauth.callback'
+			payload_format:   'json'
+			input_type_name:  'OAuthCallbackInput'
+			input_fields:     [
+				ipc.FieldSpec{
+					name: 'state'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name:     'code'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'error'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'error_description'
+					kind:     .string_type
+					required: false
+				},
+			]
+			output_type_name: 'OAuthTokenExchangeRequest'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'grant_type'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'client_id'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'code'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'redirect_uri'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'code_verifier'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'token_endpoint'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'power.info'
+			description:      'Query host battery level, AC power status, and thermal state.'
+			capability:       'power.info'
+			payload_format:   'empty'
+			output_type_name: 'PowerInfo'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'source'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'on_battery'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'has_battery'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'battery_percent'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'thermal'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'platform_supported'
+					kind: .bool_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'connectivity.info'
+			description:      'Query host online/offline status and local network interface metadata.'
+			capability:       'connectivity.info'
+			payload_format:   'empty'
+			output_type_name: 'ConnectivityInfo'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'status'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'online'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'has_default_route'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'interfaces'
+					kind: .array_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'printing.print'
+			description:      'Invoke webview print through an attached native print hook.'
+			capability:       'printing.print'
+			payload_format:   'json'
+			input_type_name:  'PrintOptionsInput'
+			input_fields:     [
+				ipc.FieldSpec{
+					name:     'window'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'silent'
+					kind:     .bool_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'copies'
+					kind:     .int_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'orientation'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'page_size'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'print_background'
+					kind:     .bool_type
+					required: false
+				},
+			]
+			output_type_name: 'PrintResult'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'ok'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'output_path'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'bytes_written'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'detail'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'printing.export_pdf'
+			description:      'Export the webview document to a PDF file through an attached native PDF hook.'
+			capability:       'printing.export_pdf'
+			payload_format:   'json'
+			input_type_name:  'PdfExportOptionsInput'
+			input_fields:     [
+				ipc.FieldSpec{
+					name:     'window'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name: 'output_path'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name:     'orientation'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'page_size'
+					kind:     .string_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'print_background'
+					kind:     .bool_type
+					required: false
+				},
+				ipc.FieldSpec{
+					name:     'scale'
+					kind:     .float_type
+					required: false
+				},
+			]
+			output_type_name: 'PdfExportResult'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'ok'
+					kind: .bool_type
+				},
+				ipc.FieldSpec{
+					name: 'output_path'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'bytes_written'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'detail'
+					kind: .string_type
+				},
+			]
+		},
+		ipc.CommandSpec{
+			command:          'process.info'
+			description:      'Inspect current process PID, parent PID, executable path, uptime, and RSS memory.'
+			capability:       'process.info'
+			payload_format:   'empty'
+			output_type_name: 'ProcessInfo'
+			output_fields:    [
+				ipc.FieldSpec{
+					name: 'pid'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'ppid'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'executable'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'cwd'
+					kind: .string_type
+				},
+				ipc.FieldSpec{
+					name: 'uptime_ms'
+					kind: .int_type
+				},
+				ipc.FieldSpec{
+					name: 'rss_bytes'
+					kind: .int_type
+				},
+			]
+		},
+	]
+}

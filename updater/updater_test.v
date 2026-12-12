@@ -1,7 +1,9 @@
 module updater
 
 import crypto.ed25519
+import crypto.sha256
 import encoding.hex
+import os
 
 // valid_manifest returns a well-formed manifest for `version`.
 fn valid_manifest(version string) UpdateManifest {
@@ -79,14 +81,26 @@ fn test_check_rejects_bad_versions() {
 	assert false, 'expected bad current version to be denied'
 }
 
-// test_compare_versions covers numeric semver ordering.
+// test_compare_versions covers SemVer 2.0.0 core and prerelease ordering.
 fn test_compare_versions() {
 	assert compare_versions('1.2.3', '1.2.3')! == 0
 	assert compare_versions('1.2.4', '1.2.3')! == 1
 	assert compare_versions('1.2.3', '1.2.4')! == -1
 	assert compare_versions('2.0.0', '1.9.9')! == 1
 	assert compare_versions('1.0.0', '2.0.0')! == -1
-	assert compare_versions('1.2.3-beta.1', '1.2.3')! == 0
+	assert compare_versions('1.2.3-beta.1', '1.2.3')! == -1
+	assert compare_versions('1.0.0-alpha.1', '1.0.0')! == -1
+	assert compare_versions('1.0.0-alpha.1', '1.0.0-beta.1')! == -1
+	assert compare_versions('1.0.0-rc.1', '1.0.0')! == -1
+	assert compare_versions('1.0.0', '1.0.0-rc.1')! == 1
+	assert compare_versions('1.0.0-alpha', '1.0.0-alpha.1')! == -1
+	assert compare_versions('1.0.0-alpha.1', '1.0.0-alpha.beta')! == -1
+	assert compare_versions('1.0.0-alpha.beta', '1.0.0-beta')! == -1
+	assert compare_versions('1.0.0-beta', '1.0.0-beta.2')! == -1
+	assert compare_versions('1.0.0-beta.2', '1.0.0-beta.11')! == -1
+	assert compare_versions('1.0.0-1', '1.0.0-alpha')! == -1
+	assert compare_versions('1.0.0+build.1', '1.0.0+build.2')! == 0
+	assert check('1.0.0-rc.1', valid_manifest('1.0.0'))!
 }
 
 // test_verify_hash_matches covers SHA-256 hex verification with the
@@ -232,4 +246,186 @@ fn test_verify_hash_rejects_mismatch() {
 	assert !verify_hash('abd'.bytes(), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 	assert !verify_hash('abc'.bytes(), '')
 	assert !verify_hash('abc'.bytes(), 'not-hex')
+}
+
+struct MockStreamTransport {
+	chunks      [][]u8
+	status_code int = 200
+	fail_msg    string
+}
+
+fn (m MockStreamTransport) stream_get(url string, _timeout_ms int, on_chunk ChunkReceiver) !int {
+	if !url.starts_with('https://') {
+		return error('updater.download: url must use https')
+	}
+	if m.fail_msg != '' {
+		return error(m.fail_msg)
+	}
+	mut total := i64(0)
+	for c in m.chunks {
+		total += i64(c.len)
+	}
+	for c in m.chunks {
+		on_chunk(c, total, m.status_code)!
+	}
+	return m.status_code
+}
+
+fn test_download_with_transport_streams_and_verifies_sha256() {
+	root := os.join_path(os.temp_dir(), 'vulpi-updater-dl-ok')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	payload := 'hello-vulpi-update-payload'.bytes()
+	want := hex.encode(sha256.sum(payload))
+	dest := os.join_path(root, 'stage', 'app.bin')
+	mut events := []i64{}
+	events_ref := &events
+	transport := MockStreamTransport{
+		chunks: ['hello-'.bytes(), 'vulpi-'.bytes(), 'update-payload'.bytes()]
+	}
+	res := download_with_transport(DownloadConfig{
+		url:             'https://updates.example.com/app.bin'
+		expected_sha256: want
+		dest_path:       dest
+		max_bytes:       1024
+		on_progress:     fn [events_ref] (downloaded i64, _total i64) {
+			unsafe {
+				events_ref << downloaded
+			}
+		}
+	}, transport)!
+	assert res.bytes_written == i64(payload.len)
+	assert res.sha256 == want
+	assert events == [i64(6), 12, 26]
+	assert os.read_bytes(dest)! == payload
+	assert !os.exists('${dest}.part')
+}
+
+fn test_download_with_transport_enforces_max_bytes_and_hash_mismatch() {
+	root := os.join_path(os.temp_dir(), 'vulpi-updater-dl-err')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	dest := os.join_path(root, 'app.bin')
+	want := hex.encode(sha256.sum('1234567890'.bytes()))
+	download_with_transport(DownloadConfig{
+		url:             'https://updates.example.com/app.bin'
+		expected_sha256: want
+		dest_path:       dest
+		max_bytes:       5
+	}, MockStreamTransport{
+		chunks: ['1234'.bytes(), '5678'.bytes()]
+	}) or {
+		assert err.msg().contains('max_bytes')
+		assert !os.exists(dest)
+		assert !os.exists('${dest}.part')
+		download_with_transport(DownloadConfig{
+			url:             'https://updates.example.com/app.bin'
+			expected_sha256: want
+			dest_path:       dest
+			max_bytes:       1024
+		}, MockStreamTransport{
+			chunks: ['tampered'.bytes()]
+		}) or {
+			assert err.msg().contains('sha256 mismatch')
+			assert !os.exists(dest)
+			assert !os.exists('${dest}.part')
+			return
+		}
+		assert false, 'expected sha256 mismatch error'
+	}
+	assert false, 'expected max_bytes error'
+}
+
+fn test_stage_swap_and_crash_rollback_simulation() {
+	root := os.join_path(os.temp_dir(), 'vulpi-updater-swap')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	state_dir := os.join_path(root, 'state')
+	staging_dir := os.join_path(root, 'staging')
+	target := os.join_path(root, 'bin', 'myapp')
+	os.mkdir_all(os.dir(target))!
+	os.write_file(target, 'old-v1.0.0-binary')!
+
+	new_bytes := 'new-v1.1.0-binary'.bytes()
+	new_hash := hex.encode(sha256.sum(new_bytes))
+	raw_dl := os.join_path(root, 'dl', 'myapp')
+	os.mkdir_all(os.dir(raw_dl))!
+	os.write_file_array(raw_dl, new_bytes)!
+
+	staged := stage_update(raw_dl, staging_dir, '1.1.0', new_hash)!
+	marker := apply_atomic_swap(staged, target, '1.0.0', state_dir)!
+	assert marker.pending_verify
+	assert os.read_file(target)! == 'new-v1.1.0-binary'
+	assert os.read_file(marker.backup_path)! == 'old-v1.0.0-binary'
+
+	// First launch registers boot attempt (1/1) without rolling back yet.
+	r1 := check_and_recover_rollback(state_dir)!
+	assert r1.had_pending_marker && !r1.rolled_back
+
+	// Second launch simulates crash before confirm_update_healthy -> auto-rollback!
+	r2 := check_and_recover_rollback(state_dir)!
+	assert r2.had_pending_marker && r2.rolled_back
+	assert r2.restored_version == '1.0.0'
+	assert os.read_file(target)! == 'old-v1.0.0-binary'
+	assert !os.is_file(os.join_path(state_dir, rollback_marker_file))
+}
+
+fn test_stage_swap_and_confirm_healthy_cleans_backup() {
+	root := os.join_path(os.temp_dir(), 'vulpi-updater-healthy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	state_dir := os.join_path(root, 'state')
+	staging_dir := os.join_path(root, 'staging')
+	app_bundle := os.join_path(root, 'MyApp.app')
+	os.mkdir_all(os.join_path(app_bundle, 'Contents', 'MacOS'))!
+	os.write_file(os.join_path(app_bundle, 'Contents', 'MacOS', 'myapp'), 'old-app')!
+
+	new_bundle := os.join_path(root, 'dl', 'MyApp.app')
+	os.mkdir_all(os.join_path(new_bundle, 'Contents', 'MacOS'))!
+	os.write_file(os.join_path(new_bundle, 'Contents', 'MacOS', 'myapp'), 'new-app')!
+
+	staged := stage_update(new_bundle, staging_dir, '2.0.0', 'dir')!
+	assert staged.is_bundle
+	marker := apply_atomic_swap(staged, app_bundle, '1.0.0', state_dir)!
+	r1 := check_and_recover_rollback(state_dir)!
+	assert r1.had_pending_marker && !r1.rolled_back
+	confirm_update_healthy(state_dir)!
+	assert !os.exists(marker.backup_path)
+	assert !os.exists(os.join_path(state_dir, rollback_marker_file))
+	assert os.read_file(os.join_path(app_bundle, 'Contents', 'MacOS', 'myapp'))! == 'new-app'
+}
+
+fn test_build_windows_swap_plan() {
+	plan := build_windows_swap_plan('C:\\stage\\app.exe', 'C:\\Program Files\\App\\app.exe',
+		'C:\\state', 4242, true)!
+	assert plan.script_body.contains('TargetPid = 4242')
+	assert plan.script_body.contains('Move-Item -Force')
+	assert plan.script_body.contains('Start-Process')
+	assert plan.command.contains('powershell')
+}
+
+fn test_generate_keypair_and_json_sign_verify() {
+	kp := generate_keypair()!
+	assert kp.key_id.len == 16
+	assert kp.public_key_hex.len == 64
+	assert kp.seed_hex.len == 64
+	raw := '{"version":"2.0.0","url":"https://example.com/app.tar.gz","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","channel":"stable"}'
+	signed_json := sign_manifest_json(raw, kp.seed_hex)!
+	trusted := trusted_keys_from_json('{"${kp.key_id}":"${kp.public_key_hex}"}')!
+	assert verify_manifest_json('1.9.0', signed_json, trusted, 'stable')!
+}
+
+fn test_parse_http_response_headers() {
+	code, hdrs := parse_http_response_headers('HTTP/1.1 200 OK\r\nContent-Length: 42\r\nTransfer-Encoding: chunked')!
+	assert code == 200
+	assert hdrs['content-length'] == '42'
+	assert hdrs['transfer-encoding'] == 'chunked'
 }

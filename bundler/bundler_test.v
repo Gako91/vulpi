@@ -821,3 +821,128 @@ fn test_bundle_plan_rejects_invalid_config() {
 	}
 	assert false, 'expected absolute binary to be denied'
 }
+
+fn test_configurable_bundle_id_and_desktop_mime_category() {
+	cfg := PackageConfig{
+		name:         'notes'
+		version:      '1.2.3'
+		binary:       'target/release/notes'
+		icon:         'assets/notes.png'
+		description:  'Notes app'
+		bundle_id:    'org.acme.notes'
+		app_category: 'Office'
+		mime_types:   ['text/markdown', 'text/plain']
+	}
+	plist := cfg.info_plist()!
+	assert plist.contains('<string>org.acme.notes</string>')
+	assert !plist.contains('dev.vulpi.notes')
+	entry := cfg.desktop_entry()!
+	assert entry.contains('Categories=Office;\n')
+	assert entry.contains('MimeType=text/markdown;text/plain;\n')
+}
+
+fn test_appimage_materialize_and_rpm_staging_and_tar_gz() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-linux-extra')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'bin-data')!
+	os.write_file(os.join_path(src, 'assets', 'my-app.png'), 'png-data')!
+	os.write_file(os.join_path(src, 'dist', 'index.html'), '<h1>Hi</h1>')!
+
+	cfg := PackageConfig{
+		name:          'my-app'
+		version:       '1.2.3'
+		binary:        'build/my-app'
+		icon:          'assets/my-app.png'
+		description:   'My test app'
+		resources_dir: 'dist'
+		license:       'MIT'
+	}
+
+	appdir := os.join_path(root, 'AppDir')
+	appdir_written := cfg.materialize_appdir(src, appdir)!
+	assert appdir_written.contains('AppRun')
+	assert appdir_written.contains('.DirIcon')
+	assert appdir_written.contains('usr/share/my-app/dist/index.html')
+	assert os.is_file(os.join_path(appdir, 'usr', 'bin', 'my-app'))
+
+	rpm_dir := os.join_path(root, 'rpmbuild')
+	rpm_written := cfg.materialize_rpm_staging(src, rpm_dir)!
+	assert rpm_written.contains('SPECS/my-app.spec')
+	spec := os.read_file(os.join_path(rpm_dir, 'SPECS', 'my-app.spec'))!
+	assert spec.contains('Name:           my-app')
+	assert spec.contains('License:        MIT')
+
+	tar_out := os.join_path(root, 'tar-out')
+	tgz := cfg.build_tar_gz(src, tar_out)!
+	assert os.is_file(tgz)
+	assert os.file_size(tgz) > 0
+}
+
+fn test_macos_entitlements_and_windows_dpi_nsis_wix_and_sbom() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-cross-meta')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.write_file(os.join_path(src, 'build', 'my-app.exe'), 'exe-data')!
+	os.write_file(os.join_path(src, 'assets', 'WebView2Loader.dll'), 'dll-data')!
+	os.write_file(os.join_path(src, 'assets', 'app.ico'), 'ico-data')!
+
+	cfg := PackageConfig{
+		name:              'my-app'
+		version:           '1.2.3'
+		binary:            'build/my-app.exe'
+		webview2_loader:   'assets/WebView2Loader.dll'
+		ico:               'assets/app.ico'
+		emit_dpi_manifest: true
+		bundle_id:         'com.example.myapp'
+		description:       'Cross test'
+		license:           'MIT'
+	}
+
+	ent := cfg.macos_entitlements_plist()!
+	assert ent.contains('com.apple.security.network.client')
+
+	win_out := os.join_path(root, 'win-bundle')
+	win_written := cfg.materialize_windows_bundle(src, win_out)!
+	assert win_written == ['my-app.exe', 'WebView2Loader.dll', 'app.ico', 'my-app.exe.manifest']
+	manifest := os.read_file(os.join_path(win_out, 'my-app.exe.manifest'))!
+	assert manifest.contains('PerMonitorV2')
+
+	nsi := cfg.windows_nsis_script('my-app-1.2.3-setup.exe')!
+	assert nsi.contains('WebView2Loader.dll')
+	assert nsi.contains('my-app.exe.manifest')
+
+	wxs := cfg.windows_wix_manifest('12345678-1234-1234-1234-1234567890AB')!
+	assert wxs.contains('UpgradeCode="12345678-1234-1234-1234-1234567890AB"')
+	assert wxs.contains('WebView2Loader.dll')
+
+	sums := generate_sha256sums(win_out, ['my-app.exe', 'WebView2Loader.dll'])!
+	assert sums.contains('  WebView2Loader.dll\n')
+	assert sums.contains('  my-app.exe\n')
+	sums_path := write_sha256sums(win_out, ['my-app.exe'], os.join_path(win_out, 'SHA256SUMS'))!
+	assert os.is_file(sums_path)
+
+	h_exe := compute_sha256_file(os.join_path(win_out, 'my-app.exe'))!
+	cdx := cfg.generate_cyclonedx_sbom({
+		'my-app.exe': h_exe
+	})!
+	assert cdx.contains('"bomFormat": "CycloneDX"')
+	assert cdx.contains(h_exe)
+
+	spdx := cfg.generate_spdx_sbom({
+		'my-app.exe': h_exe
+	})!
+	assert spdx.contains('"spdxVersion": "SPDX-2.3"')
+	assert spdx.contains(h_exe)
+}

@@ -1,0 +1,409 @@
+// Linux packaging builders for vulpi.bundler: Debian maintainer scripts
+// and multi-size icon staging, AppImage (AppDir + appimagetool), RPM
+// (.spec + rpmbuild), and deterministic portable `.tar.gz` archives.
+module bundler
+
+import os
+
+// default_deterministic_epoch is used for reproducible archive timestamps
+// when `PackageConfig.deterministic_epoch` and `SOURCE_DATE_EPOCH` are unset.
+pub const default_deterministic_epoch = i64(1700000000)
+
+// AppImageBuildError is returned when an `.AppImage` cannot be built
+// (non-Linux host, missing `appimagetool`, or build failure).
+pub struct AppImageBuildError {
+pub:
+	// message is the human-readable error message.
+	message string
+}
+
+// msg returns the AppImageBuildError message (IError).
+pub fn (e AppImageBuildError) msg() string {
+	return e.message
+}
+
+// code returns 1 for AppImageBuildError (IError).
+pub fn (e AppImageBuildError) code() int {
+	return 1
+}
+
+// RpmBuildError is returned when an `.rpm` cannot be built (non-Linux host,
+// missing `rpmbuild`, or build failure).
+pub struct RpmBuildError {
+pub:
+	// message is the human-readable error message.
+	message string
+}
+
+// msg returns the RpmBuildError message (IError).
+pub fn (e RpmBuildError) msg() string {
+	return e.message
+}
+
+// code returns 1 for RpmBuildError (IError).
+pub fn (e RpmBuildError) code() int {
+	return 1
+}
+
+// deb_postinst_script returns the Debian `DEBIAN/postinst` maintainer script
+// updating desktop and icon caches when available.
+pub fn (c PackageConfig) deb_postinst_script() string {
+	return '#!/bin/sh\nset -e\nif [ "\$1" = "configure" ]; then\n  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true\n  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true\nfi\nexit 0\n'
+}
+
+// deb_prerm_script returns the Debian `DEBIAN/prerm` maintainer script
+// refreshing desktop/icon caches on package removal.
+pub fn (c PackageConfig) deb_prerm_script() string {
+	return '#!/bin/sh\nset -e\nif [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then\n  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true\nfi\nexit 0\n'
+}
+
+// write_deb_extras writes `DEBIAN/postinst`, `DEBIAN/prerm`, multi-size
+// icon entries, and optional `resources_dir` assets into a Debian staging tree.
+fn (c PackageConfig) write_deb_extras(source_dir string, staging_root string) ! {
+	debian_dir := os.join_path(staging_root, 'DEBIAN')
+	os.mkdir_all(debian_dir)!
+	postinst := os.join_path(debian_dir, 'postinst')
+	prerm := os.join_path(debian_dir, 'prerm')
+	os.write_file(postinst, c.deb_postinst_script())!
+	os.write_file(prerm, c.deb_prerm_script())!
+	$if !windows {
+		os.chmod(postinst, 0o755)!
+		os.chmod(prerm, 0o755)!
+		os.chmod(os.join_path(debian_dir, 'control'), 0o644) or {}
+		os.chmod(os.join_path(staging_root, 'usr', 'share', 'applications', '${c.name}.desktop'),
+			0o644) or {}
+	}
+	if c.icon != '' {
+		icon_src := resolve_bundle_source(source_dir, 'icon', c.icon)!
+		icon_base := base_name(c.icon)
+		sizes := if icon_base.to_lower().ends_with('.svg') {
+			['scalable']
+		} else {
+			['48x48', '128x128', '256x256']
+		}
+		for sz in sizes {
+			dst := os.join_path(staging_root, 'usr', 'share', 'icons', 'hicolor', sz,
+				'apps', icon_base)
+			os.mkdir_all(os.dir(dst))!
+			os.cp(icon_src, dst)!
+			$if !windows {
+				os.chmod(dst, 0o644) or {}
+			}
+		}
+	}
+	if c.resources_dir != '' {
+		copy_resources_tree(source_dir, c.resources_dir, os.join_path(staging_root, 'usr',
+			'share', c.name, 'dist'), 'usr/share/${c.name}/dist')!
+	}
+}
+
+// appimage_apprun returns the deterministic `AppRun` wrapper script for AppDir.
+pub fn (c PackageConfig) appimage_apprun() !string {
+	c.validate()!
+	return '#!/bin/sh\nset -e\nHERE="\$(dirname "\$(readlink -f "\$0")")"\nexport PATH="\$HERE/usr/bin:\$PATH"\nexport VULPI_RESOURCES_DIR="\$HERE/usr/share/${c.name}/dist"\nexec "\$HERE/usr/bin/${c.name}" "\$@"\n'
+}
+
+// appimage_plan returns the relative paths inside an AppImage AppDir tree.
+pub fn (c PackageConfig) appimage_plan() ![]string {
+	c.validate()!
+	mut plan := []string{}
+	plan << 'AppRun'
+	plan << '${c.name}.desktop'
+	plan << 'usr/bin/${c.name}'
+	plan << 'usr/share/applications/${c.name}.desktop'
+	if c.icon != '' {
+		icon_base := base_name(c.icon)
+		plan << icon_base
+		plan << '.DirIcon'
+		plan << 'usr/share/icons/hicolor/256x256/apps/${icon_base}'
+	}
+	return plan
+}
+
+// materialize_appdir writes a valid AppImage `AppDir` tree into `out_dir`.
+pub fn (c PackageConfig) materialize_appdir(source_dir string, out_dir string) ![]string {
+	plan := c.appimage_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	apprun := c.appimage_apprun()!
+	entry := c.desktop_entry()!
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel == 'AppRun' {
+			os.write_file(dest, apprun)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		} else if rel.ends_with('.desktop') {
+			os.write_file(dest, entry)!
+			$if !windows {
+				os.chmod(dest, 0o644) or {}
+			}
+		} else if rel.starts_with('usr/bin/') {
+			os.cp(bin_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		} else {
+			os.cp(icon_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o644) or {}
+			}
+		}
+		written << rel
+	}
+	if c.resources_dir != '' {
+		written << copy_resources_tree(source_dir, c.resources_dir, os.join_path(out_dir, 'usr',
+			'share', c.name, 'dist'), 'usr/share/${c.name}/dist')!
+	}
+	return written
+}
+
+// appimage_file_name returns the conventional `.AppImage` filename.
+pub fn (c PackageConfig) appimage_file_name() !string {
+	c.validate()!
+	arch := if c.architecture != '' { c.architecture } else { 'x86_64' }
+	return '${c.name}-${c.version}-${arch}.AppImage'
+}
+
+// build_appimage materializes an `AppDir` under `appdir_root` and builds a real
+// `.AppImage` beside it using `appimagetool`. Errors with `AppImageBuildError`
+// on non-Linux or when `appimagetool` is absent.
+pub fn (c PackageConfig) build_appimage(source_dir string, appdir_root string) !string {
+	c.validate()!
+	$if !linux {
+		return AppImageBuildError{
+			message: 'building an AppImage requires Linux with appimagetool; this platform is not Linux'
+		}
+	}
+	tool := os.find_abs_path_of_executable('appimagetool') or {
+		return AppImageBuildError{
+			message: 'appimagetool not found on PATH; cannot build .AppImage (use materialize_appdir for AppDir staging)'
+		}
+	}
+	c.materialize_appdir(source_dir, appdir_root)!
+	file_name := c.appimage_file_name()!
+	parent := os.dir(appdir_root.trim_right('/'))
+	os.mkdir_all(parent)!
+	out_path := os.join_path(parent, file_name)
+	if os.exists(out_path) {
+		os.rm(out_path)!
+	}
+	result := os.exec([tool, '--no-appstream', appdir_root, out_path])
+	if result.exit_code != 0 {
+		if os.exists(out_path) {
+			os.rm(out_path) or {}
+		}
+		return AppImageBuildError{
+			message: 'appimagetool failed (exit ${result.exit_code}): ${result.output.trim_space()}'
+		}
+	}
+	if !os.is_file(out_path) || os.file_size(out_path) == 0 {
+		return AppImageBuildError{
+			message: 'appimagetool reported success but produced no AppImage at ${out_path}'
+		}
+	}
+	return out_path
+}
+
+// rpm_arch returns the RPM architecture corresponding to `PackageConfig.architecture`.
+pub fn (c PackageConfig) rpm_arch() string {
+	return match c.architecture {
+		'', 'amd64' { 'x86_64' }
+		'arm64' { 'aarch64' }
+		else { c.architecture }
+	}
+}
+
+// rpm_package_file_name returns `<name>-<version>-1.<arch>.rpm`.
+pub fn (c PackageConfig) rpm_package_file_name() !string {
+	c.validate()!
+	return '${c.name}-${c.version}-1.${c.rpm_arch()}.rpm'
+}
+
+// rpm_spec renders a valid RPM `.spec` file for `PackageConfig`.
+pub fn (c PackageConfig) rpm_spec() !string {
+	c.validate()!
+	lic := if c.license.trim_space() != '' { c.license.trim_space() } else { 'MIT' }
+	summary := if c.description.trim_space() != '' {
+		c.description.trim_space()
+	} else {
+		'${c.name} desktop application'
+	}
+	rpm_ver := c.version.replace('-', '~')
+	mut lines := []string{}
+	lines << 'Name:           ${c.name}'
+	lines << 'Version:        ${rpm_ver}'
+	lines << 'Release:        1'
+	lines << 'Summary:        ${summary}'
+	lines << 'License:        ${lic}'
+	if c.homepage.trim_space() != '' {
+		lines << 'URL:            ${c.homepage.trim_space()}'
+	}
+	lines << ''
+	lines << '%description'
+	lines << summary
+	lines << ''
+	lines << '%install'
+	lines << 'mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/applications'
+	lines << 'cp -a %{_sourcedir}/${c.name} %{buildroot}/usr/bin/${c.name}'
+	lines << 'cp -a %{_sourcedir}/${c.name}.desktop %{buildroot}/usr/share/applications/${c.name}.desktop'
+	if c.icon != '' {
+		icon_base := base_name(c.icon)
+		lines << 'mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps'
+		lines << 'cp -a %{_sourcedir}/${icon_base} %{buildroot}/usr/share/icons/hicolor/256x256/apps/${icon_base}'
+	}
+	lines << ''
+	lines << '%files'
+	lines << '/usr/bin/${c.name}'
+	lines << '/usr/share/applications/${c.name}.desktop'
+	if c.icon != '' {
+		lines << '/usr/share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
+	}
+	return lines.join('\n') + '\n'
+}
+
+// rpm_stage_plan returns the staged source files prepared before `rpmbuild`.
+pub fn (c PackageConfig) rpm_stage_plan() ![]string {
+	c.validate()!
+	mut plan := ['SPECS/${c.name}.spec', 'SOURCES/${c.name}', 'SOURCES/${c.name}.desktop']
+	if c.icon != '' {
+		plan << 'SOURCES/${base_name(c.icon)}'
+	}
+	return plan
+}
+
+// materialize_rpm_staging writes an `rpmbuild` topdir tree under `out_dir`.
+pub fn (c PackageConfig) materialize_rpm_staging(source_dir string, out_dir string) ![]string {
+	plan := c.rpm_stage_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	spec := c.rpm_spec()!
+	entry := c.desktop_entry()!
+	for sub in ['BUILD', 'RPMS', 'SOURCES', 'SPECS', 'SRPMS'] {
+		os.mkdir_all(os.join_path(out_dir, sub))!
+	}
+	os.write_file(os.join_path(out_dir, 'SPECS', '${c.name}.spec'), spec)!
+	bin_dst := os.join_path(out_dir, 'SOURCES', c.name)
+	os.cp(bin_src, bin_dst)!
+	$if !windows {
+		os.chmod(bin_dst, 0o755)!
+	}
+	os.write_file(os.join_path(out_dir, 'SOURCES', '${c.name}.desktop'), entry)!
+	if c.icon != '' {
+		os.cp(icon_src, os.join_path(out_dir, 'SOURCES', base_name(c.icon)))!
+	}
+	return plan
+}
+
+// build_rpm_package stages an RPM topdir and invokes `rpmbuild -bb` on Linux.
+pub fn (c PackageConfig) build_rpm_package(source_dir string, topdir string) !string {
+	c.validate()!
+	$if !linux {
+		return RpmBuildError{
+			message: 'building an .rpm requires Linux with rpmbuild; this platform is not Linux'
+		}
+	}
+	tool := os.find_abs_path_of_executable('rpmbuild') or {
+		return RpmBuildError{
+			message: 'rpmbuild not found on PATH; cannot build .rpm (use materialize_rpm_staging for staging only)'
+		}
+	}
+	c.materialize_rpm_staging(source_dir, topdir)!
+	spec_path := os.join_path(topdir, 'SPECS', '${c.name}.spec')
+	res := os.exec([tool, '--define', '_topdir ${os.abs_path(topdir)}', '--target', c.rpm_arch(),
+		'-bb', spec_path])
+	if res.exit_code != 0 {
+		return RpmBuildError{
+			message: 'rpmbuild failed (exit ${res.exit_code}): ${res.output.trim_space()}'
+		}
+	}
+	arch_dir := os.join_path(topdir, 'RPMS', c.rpm_arch())
+	entries := os.ls(arch_dir) or { []string{} }
+	for e in entries {
+		if e.ends_with('.rpm') {
+			return os.join_path(arch_dir, e)
+		}
+	}
+	return RpmBuildError{
+		message: 'rpmbuild completed but no .rpm was found under ${arch_dir}'
+	}
+}
+
+// tar_gz_file_name returns the portable `.tar.gz` filename for `PackageConfig`.
+pub fn (c PackageConfig) tar_gz_file_name() !string {
+	c.validate()!
+	arch := if c.architecture != '' { c.architecture } else { 'linux-x64' }
+	return '${c.name}-${c.version}-${arch}.tar.gz'
+}
+
+// effective_epoch returns `deterministic_epoch`, `SOURCE_DATE_EPOCH`, or `default_deterministic_epoch`.
+pub fn (c PackageConfig) effective_epoch() i64 {
+	if c.deterministic_epoch > 0 {
+		return c.deterministic_epoch
+	}
+	env_epoch := os.getenv('SOURCE_DATE_EPOCH').trim_space()
+	if env_epoch != '' {
+		parsed := env_epoch.i64()
+		if parsed > 0 {
+			return parsed
+		}
+	}
+	return default_deterministic_epoch
+}
+
+// build_tar_gz materializes a deterministic bundle and packages it as a
+// reproducible `.tar.gz` archive inside `out_dir`.
+pub fn (c PackageConfig) build_tar_gz(source_dir string, out_dir string) !string {
+	c.validate()!
+	tar_bin := os.find_abs_path_of_executable('tar') or {
+		return error('tar executable not found on PATH; cannot build .tar.gz')
+	}
+	stage_root := os.join_path(out_dir, 'tar-stage')
+	bundle_dir := os.join_path(stage_root, c.name)
+	if os.exists(stage_root) {
+		os.rmdir_all(stage_root)!
+	}
+	c.materialize_bundle(source_dir, bundle_dir)!
+	if c.resources_dir != '' {
+		copy_resources_tree(source_dir, c.resources_dir, os.join_path(bundle_dir, 'share',
+			c.name, 'dist'), 'share/${c.name}/dist')!
+	}
+	os.mkdir_all(out_dir)!
+	file_name := c.tar_gz_file_name()!
+	abs_out_dir := os.abs_path(out_dir)
+	archive_path := os.join_path(abs_out_dir, file_name)
+	if os.exists(archive_path) {
+		os.rm(archive_path)!
+	}
+	epoch := c.effective_epoch()
+	prev_dir := os.getwd()
+	os.chdir(abs_out_dir)!
+	defer {
+		os.chdir(prev_dir) or {}
+	}
+	mut res := os.exec([tar_bin, '--sort=name', '--mtime=@${epoch}', '--owner=0', '--group=0',
+		'--numeric-owner', '-czf', file_name, '-C', 'tar-stage', c.name])
+	if res.exit_code != 0 {
+		// BSD/macOS/Windows tar fallback without GNU-specific flags
+		res = os.exec([tar_bin, '-czf', file_name, '-C', 'tar-stage', c.name])
+	}
+	if res.exit_code != 0 {
+		if os.exists(archive_path) {
+			os.rm(archive_path) or {}
+		}
+		return error('tar -czf failed (exit ${res.exit_code}): ${res.output.trim_space()}')
+	}
+	if !os.is_file(archive_path) || os.file_size(archive_path) == 0 {
+		return error('tar -czf produced an empty archive at ${archive_path}')
+	}
+	return archive_path
+}
