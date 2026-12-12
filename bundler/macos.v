@@ -164,6 +164,16 @@ pub fn (c PackageConfig) build_macos_dmg(source_dir string, out_dir string) !str
 	}
 	c.materialize_macos_bundle(source_dir, stage_dir)!
 	app_path := os.join_path(stage_dir, '${macos_display_name(c.name)}.app')
+	apps_link := os.join_path(stage_dir, 'Applications')
+	if !os.exists(apps_link) {
+		os.symlink('/Applications', apps_link) or {}
+	}
+	if c.dmg_background != '' {
+		bg_src := resolve_bundle_source(source_dir, 'dmg_background', c.dmg_background)!
+		bg_dir := os.join_path(stage_dir, '.background')
+		os.mkdir_all(bg_dir)!
+		os.cp(bg_src, os.join_path(bg_dir, base_name(c.dmg_background)))!
+	}
 	if c.codesign_identity.trim_space() != '' {
 		mut ent_path := ''
 		if c.entitlements != '' {
@@ -211,6 +221,13 @@ pub fn (c PackageConfig) build_macos_pkg(source_dir string, out_dir string) !str
 	}
 	c.materialize_macos_bundle(source_dir, stage_dir)!
 	app_path := os.join_path(stage_dir, '${macos_display_name(c.name)}.app')
+	if c.codesign_identity.trim_space() != '' {
+		mut ent_path := ''
+		if c.entitlements != '' {
+			ent_path = resolve_bundle_source(source_dir, 'entitlements', c.entitlements)!
+		}
+		codesign_macos_bundle(app_path, c.codesign_identity, ent_path)!
+	}
 	pkg_path := os.join_path(out_dir, c.macos_pkg_file_name()!)
 	if os.exists(pkg_path) {
 		os.rm(pkg_path)!
@@ -226,4 +243,40 @@ pub fn (c PackageConfig) build_macos_pkg(source_dir string, out_dir string) !str
 		}
 	}
 	return pkg_path
+}
+
+// macos_dmg_layout_script renders the AppleScript Finder layout specification
+// configuring custom window dimensions, icon size, Applications shortcut position,
+// and optional background image for `.dmg` packaging.
+pub fn (c PackageConfig) macos_dmg_layout_script(vol_name string) !string {
+	c.validate()!
+	app_bundle := '${macos_display_name(c.name)}.app'
+	w := if c.dmg_window_width > 0 { c.dmg_window_width } else { 640 }
+	h := if c.dmg_window_height > 0 { c.dmg_window_height } else { 400 }
+	icon_sz := if c.dmg_icon_size > 0 { c.dmg_icon_size } else { 96 }
+	ax := if c.dmg_app_x > 0 { c.dmg_app_x } else { 180 }
+	ay := if c.dmg_app_y > 0 { c.dmg_app_y } else { 200 }
+	px := if c.dmg_applications_x > 0 { c.dmg_applications_x } else { 460 }
+	py := if c.dmg_applications_y > 0 { c.dmg_applications_y } else { 200 }
+	mut lines := [
+		'tell application "Finder"',
+		'  tell disk "${vol_name}"',
+		'    open',
+		'    set current view of container window to icon view',
+		'    set toolbar visible of container window to false',
+		'    set statusbar visible of container window to false',
+		'    set the bounds of container window to {100, 100, ${100 + w}, ${100 + h}}',
+		'    set viewOptions to the icon view options of container window',
+		'    set icon size of viewOptions to ${icon_sz}',
+		'    set position of item "${app_bundle}" of container window to {${ax}, ${ay}}',
+		'    set position of item "Applications" of container window to {${px}, ${py}}',
+	]
+	if c.dmg_background != '' {
+		bg := base_name(c.dmg_background)
+		lines << '    set background picture of viewOptions to file ".background:${bg}"'
+	}
+	lines << '    close'
+	lines << '  end tell'
+	lines << 'end tell'
+	return lines.join('\n') + '\n'
 }

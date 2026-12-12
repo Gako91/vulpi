@@ -16,6 +16,8 @@
 // unbounded body into RAM.
 module http
 
+import encoding.base64
+import net
 import net.http as net_http
 import net.urllib
 import time
@@ -42,6 +44,59 @@ pub enum HttpMethod {
 	head
 }
 
+// RedirectPolicy controls how HTTP 3xx responses are handled.
+pub enum RedirectPolicy {
+	// error rejects any HTTP 3xx redirect response.
+	error
+	// manual returns the HTTP 3xx response directly to the caller.
+	manual
+	// follow validates each redirect target and follows up to `max_redirects`.
+	follow
+}
+
+// BodyKind selects the wire representation of a `RequestBody`.
+pub enum BodyKind {
+	// none uses the legacy `RequestOptions.body` string field.
+	none
+	// text sends a UTF-8 text payload.
+	text
+	// base64 decodes `text` as Base64 into raw request body bytes.
+	base64
+	// bytes sends `data` directly as raw request body bytes.
+	bytes
+	// multipart encodes `parts` as `multipart/form-data`.
+	multipart
+}
+
+// MultipartPart represents one field or file upload in a multipart request.
+pub struct MultipartPart {
+pub:
+	// name is the form field name.
+	name string
+	// filename is the optional upload filename.
+	filename string
+	// content_type is the optional part Content-Type header.
+	content_type string
+	// data holds the raw bytes of the part.
+	data []u8
+}
+
+// RequestBody represents structured v2 request body payloads (Text, Base64,
+// raw bytes, or multipart form data).
+pub struct RequestBody {
+pub:
+	// kind chooses which payload field is encoded.
+	kind BodyKind = .none
+	// text holds UTF-8 or Base64 string payloads.
+	text string
+	// data holds raw binary payloads.
+	data []u8
+	// parts holds multipart form parts when `kind == .multipart`.
+	parts []MultipartPart
+	// boundary optionally overrides the generated multipart boundary.
+	boundary string
+}
+
 // RequestOptions configures a single HTTP request passed to `HttpClient.request`.
 pub struct RequestOptions {
 pub:
@@ -53,6 +108,12 @@ pub:
 	headers map[string]string
 	// body holds the optional request body (used by POST/PUT/PATCH/DELETE).
 	body string
+	// body_v2 provides structured Text/Base64/Bytes/Multipart payloads.
+	body_v2 RequestBody
+	// redirect_policy controls redirect handling (default `.error` on legacy `request`).
+	redirect_policy RedirectPolicy = .error
+	// max_redirects caps redirect hops when `redirect_policy == .follow`.
+	max_redirects int = 5
 	// timeout_ms overrides the client timeout when positive.
 	timeout_ms int
 	// max_bytes overrides the client response body cap when positive.
@@ -68,7 +129,12 @@ pub:
 	headers map[string]string
 	// body holds the response body bytes as a string.
 	body string
+	// final_url records the effective URL after any validated redirects.
+	final_url string
 }
+
+// ResolveHostFn resolves `host` into literal IP strings for SSRF inspection.
+pub type ResolveHostFn = fn (host string) ![]string
 
 // FetchFn fetches `url` and returns its response body. Tests inject a
 // fake FetchFn so they never touch the network.
@@ -116,6 +182,31 @@ pub fn parse_method(name string) !HttpMethod {
 	}
 }
 
+// default_resolve_host resolves `host` via the OS resolver for SSRF validation.
+fn default_resolve_host(host string) ![]string {
+	clean := host.trim_space().trim('[]')
+	if clean == '' {
+		return error('vulpi.plugins.http: empty host')
+	}
+	addrs := net.resolve_ipaddrs('${clean}:80', .unspec, .tcp)!
+	mut out := []string{cap: addrs.len}
+	for a in addrs {
+		s := a.str()
+		if s.starts_with('[') {
+			if end := s.index(']') {
+				out << s[1..end]
+				continue
+			}
+		}
+		if colon := s.last_index(':') {
+			out << s[..colon]
+		} else {
+			out << s
+		}
+	}
+	return out
+}
+
 // default_request executes `opts` through `net.http.fetch` with
 // redirects disabled, timeouts applied, custom headers validated, and
 // `limit` enforced mid-stream via `on_progress_body`.
@@ -158,6 +249,7 @@ fn default_request(opts RequestOptions, limit int) !HttpResponse {
 		status_code: resp.status_code
 		headers:     resp_headers
 		body:        resp.body
+		final_url:   opts.url
 	}
 }
 
@@ -167,8 +259,14 @@ pub struct HttpClient {
 pub:
 	// allowed_hosts holds the exact host names that may be fetched,
 	// matched case-insensitively with no wildcards. An empty list
-	// denies every URL.
+	// denies every URL unless `allow_public_hosts` is enabled.
 	allowed_hosts []string
+	// allow_public_hosts permits public non-private HTTPS destinations when
+	// `allowed_hosts` is empty, while still blocking SSRF targets by default.
+	allow_public_hosts bool
+	// allow_private_network disables deny-by-default SSRF blocking of
+	// RFC1918/loopback/link-local/metadata IP ranges and private DNS results.
+	allow_private_network bool
 	// max_bytes caps the response body size in bytes. A value at or
 	// below zero uses `default_max_bytes`.
 	max_bytes int = default_max_bytes
@@ -179,6 +277,8 @@ pub:
 	fetch FetchFn = default_fetch
 	// request_fn performs general HTTP requests when overridden by tests.
 	request_fn RequestFn = default_request
+	// resolve_host resolves hostnames to IP literals for DNS-rebinding checks.
+	resolve_host ResolveHostFn = default_resolve_host
 }
 
 // new_client returns an HttpClient that may fetch `allowed_hosts` with
@@ -206,7 +306,8 @@ pub fn (c HttpClient) allows_host(host string) bool {
 }
 
 // validate_url checks `url` against scheme, credential, fragment,
-// control-character, and host-allowlist rules, returning the trimmed URL.
+// control-character, SSRF private-network, and host-allowlist rules,
+// returning the trimmed URL.
 pub fn (c HttpClient) validate_url(url string) !string {
 	trimmed := url.trim_space()
 	if trimmed == '' {
@@ -218,17 +319,17 @@ pub fn (c HttpClient) validate_url(url string) !string {
 		}
 	}
 	if trimmed.contains('#') {
-		return error('vulpi.plugins.http: url fragment denied: "${url}"')
+		return error('vulpi.plugins.http: url fragment denied: "${redact_url(url)}"')
 	}
 	parsed := urllib.parse(trimmed) or {
-		return error('vulpi.plugins.http: invalid url "${url}": ${err.msg()}')
+		return error('vulpi.plugins.http: invalid url "${redact_url(url)}": ${err.msg()}')
 	}
 	if has_credentials(trimmed) {
-		return error('vulpi.plugins.http: url credentials denied: "${url}"')
+		return error('vulpi.plugins.http: url credentials denied: "${redact_url(url)}"')
 	}
 	host := host_name(parsed.host)
 	if host == '' {
-		return error('vulpi.plugins.http: url host must not be empty: "${url}"')
+		return error('vulpi.plugins.http: url host must not be empty: "${redact_url(url)}"')
 	}
 	scheme := parsed.scheme.to_lower()
 	is_local := host.to_lower() == 'localhost' || host == '127.0.0.1'
@@ -239,10 +340,52 @@ pub fn (c HttpClient) validate_url(url string) !string {
 	} else if scheme != 'https' {
 		return error('vulpi.plugins.http: url scheme denied: "${parsed.scheme}"')
 	}
-	if !c.allows_host(parsed.host) {
+	explicit_allowed := c.allows_host(parsed.host)
+	if !c.allow_public_hosts && !explicit_allowed {
 		return error('vulpi.plugins.http: host not allowed: "${host}"')
 	}
+	c.validate_ssrf_host(host, explicit_allowed)!
 	return trimmed
+}
+
+// validate_ssrf_host rejects private/loopback/link-local/metadata IP literals
+// and DNS-rebound targets unless explicitly permitted.
+fn (c HttpClient) validate_ssrf_host(host string, explicit_allowed bool) ! {
+	if c.allow_private_network {
+		return
+	}
+	lower := host.to_lower().trim('[]')
+	if is_forbidden_metadata_hostname(lower) {
+		return error('vulpi.plugins.http: ssrf metadata/internal host denied: "${host}"')
+	}
+	if lower == 'localhost' || lower == '127.0.0.1' {
+		if !explicit_allowed {
+			return error('vulpi.plugins.http: ssrf loopback host denied: "${host}"')
+		}
+	} else if is_private_or_reserved_ip(lower) {
+		return error('vulpi.plugins.http: ssrf private or reserved ip denied: "${host}"')
+	}
+	// Run DNS resolution check when custom resolver is injected OR when using real transport
+	// (avoiding network DNS lookups in offline fake-fetch unit tests on non-IP hosts).
+	is_custom_resolver := voidptr(c.resolve_host) != voidptr(default_resolve_host)
+	using_real_transport := voidptr(c.fetch) == voidptr(default_fetch)
+		&& voidptr(c.request_fn) == voidptr(default_request)
+	if (is_custom_resolver || using_real_transport) && lower != 'localhost' && lower != '127.0.0.1'
+		&& !is_numeric_ip_literal(lower) {
+		resolved_ips := c.resolve_host(host) or {
+			if is_custom_resolver {
+				return error('vulpi.plugins.http: dns resolution failed for "${host}": ${err.msg()}')
+			}
+			// Let real transport fail normally if OS resolver returns offline error,
+			// unless an IP was actually returned.
+			return
+		}
+		for ip in resolved_ips {
+			if is_private_or_reserved_ip(ip) {
+				return error('vulpi.plugins.http: ssrf dns-rebinding denied: "${host}" resolved to private ip "${ip}"')
+			}
+		}
+	}
 }
 
 // validate_headers checks every custom header name and value against
@@ -315,23 +458,491 @@ pub fn (c HttpClient) get(url string) !string {
 // DELETE, PATCH, and HEAD with custom headers, timeouts, and streaming
 // body size enforcement.
 pub fn (c HttpClient) request(opts RequestOptions) !HttpResponse {
-	trimmed := c.validate_url(opts.url)!
+	return c.request_v2(opts)
+}
+
+// request_v2 executes an HTTP request with structured body encoding
+// (`Text`, `Base64`, `Bytes`, `Multipart`), configurable redirect validation,
+// SSRF protection, and secret redaction.
+pub fn (c HttpClient) request_v2(opts RequestOptions) !HttpResponse {
+	mut current_url := c.validate_url(opts.url)!
 	validate_headers(opts.headers)!
 	limit := c.effective_limit(opts.max_bytes)
 	timeout_ms := c.effective_timeout(opts.timeout_ms)
-	resolved := RequestOptions{
-		method:     opts.method
-		url:        trimmed
-		headers:    opts.headers.clone()
-		body:       opts.body
-		timeout_ms: timeout_ms
-		max_bytes:  limit
+	mut cur_method := opts.method
+	mut cur_headers := opts.headers.clone()
+	encoded_body, extra_ct := encode_request_body(opts.body, opts.body_v2)!
+	if extra_ct != '' && !has_header_ci(cur_headers, 'content-type') {
+		cur_headers['Content-Type'] = extra_ct
 	}
-	resp := c.request_fn(resolved, limit)!
-	if resp.body.len > limit {
-		return error('vulpi.plugins.http: response body of ${resp.body.len} bytes exceeds max_bytes ${limit}')
+	mut cur_body := encoded_body
+	max_hops := if opts.max_redirects <= 0 { 5 } else { opts.max_redirects }
+	for hop := 0; hop <= max_hops; hop++ {
+		resolved := RequestOptions{
+			method:          cur_method
+			url:             current_url
+			headers:         cur_headers.clone()
+			body:            cur_body
+			redirect_policy: opts.redirect_policy
+			max_redirects:   max_hops
+			timeout_ms:      timeout_ms
+			max_bytes:       limit
+		}
+		resp := c.request_fn(resolved, limit)!
+		if resp.body.len > limit {
+			return error('vulpi.plugins.http: response body of ${resp.body.len} bytes exceeds max_bytes ${limit}')
+		}
+		if is_redirect_status(resp.status_code) {
+			match opts.redirect_policy {
+				.manual {
+					return HttpResponse{
+						status_code: resp.status_code
+						headers:     resp.headers
+						body:        resp.body
+						final_url:   current_url
+					}
+				}
+				.error {
+					return error('vulpi.plugins.http: redirect denied (${resp.status_code}) from "${redact_url(current_url)}"')
+				}
+				.follow {
+					if hop >= max_hops {
+						return error('vulpi.plugins.http: exceeded max_redirects (${max_hops})')
+					}
+					loc := header_value_ci(resp.headers, 'location')
+					if loc == '' {
+						return error('vulpi.plugins.http: redirect response (${resp.status_code}) missing Location header')
+					}
+					next_raw := resolve_redirect_url(current_url, loc)!
+					next_url := c.validate_url(next_raw)!
+					if !same_origin(current_url, next_url) {
+						strip_sensitive_cross_origin_headers(mut cur_headers)
+					}
+					if resp.status_code == 303
+						|| ((resp.status_code == 301 || resp.status_code == 302) && cur_method == .post) {
+						cur_method = .get
+						cur_body = ''
+					}
+					current_url = next_url
+					continue
+				}
+			}
+		}
+		return HttpResponse{
+			status_code: resp.status_code
+			headers:     resp.headers
+			body:        resp.body
+			final_url:   current_url
+		}
 	}
-	return resp
+	return error('vulpi.plugins.http: exceeded max_redirects (${max_hops})')
+}
+
+// redact_url replaces sensitive query parameter values and embedded URL
+// credentials with `[REDACTED]`.
+pub fn redact_url(raw_url string) string {
+	trimmed := raw_url.trim_space()
+	parsed := urllib.parse(trimmed) or { return redact_secrets(trimmed) }
+	mut out := '${parsed.scheme}://'
+	if parsed.host != '' {
+		out += parsed.host
+	}
+	out += parsed.path
+	if parsed.raw_query != '' {
+		mut qparts := []string{}
+		for pair in parsed.raw_query.split('&') {
+			if eq := pair.index('=') {
+				key := pair[..eq]
+				val := pair[eq + 1..]
+				if is_sensitive_param(key) {
+					qparts << '${key}=[REDACTED]'
+				} else {
+					qparts << '${key}=${val}'
+				}
+			} else {
+				qparts << pair
+			}
+		}
+		out += '?' + qparts.join('&')
+	}
+	return out
+}
+
+// redact_headers returns a copy of `headers` with sensitive credential headers
+// (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) redacted.
+pub fn redact_headers(headers map[string]string) map[string]string {
+	mut out := map[string]string{}
+	for k, v in headers {
+		if is_sensitive_header(k) {
+			out[k] = '[REDACTED]'
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// redact_secrets redacts common bearer tokens, URL query secrets, and key=value
+// credentials from free-form text/error strings.
+pub fn redact_secrets(text string) string {
+	mut out := text
+	for key in ['access_token', 'refresh_token', 'client_secret', 'api_key', 'apikey', 'password',
+		'secret', 'token'] {
+		out = redact_kv_pattern(out, '${key}=')
+	}
+	for prefix in ['Bearer ', 'bearer '] {
+		out = redact_bearer_prefix(out, prefix)
+	}
+	return out
+}
+
+// is_private_or_reserved_ip reports whether `raw_ip` denotes a loopback,
+// RFC1918 private, link-local, CGNAT, metadata, unspecified, multicast, or
+// obfuscated IP address.
+pub fn is_private_or_reserved_ip(raw_ip string) bool {
+	mut clean := raw_ip.trim_space().trim('[]').to_lower()
+	if pct := clean.index('%') {
+		clean = clean[..pct]
+	}
+	if clean == '' {
+		return true
+	}
+	// Handle IPv6 first.
+	if clean.contains(':') {
+		if clean == '::' || clean == '::1' || clean == '0:0:0:0:0:0:0:1'
+			|| clean == '0:0:0:0:0:0:0:0' {
+			return true
+		}
+		if clean.starts_with('fc') || clean.starts_with('fd') {
+			return true
+		}
+		if clean.starts_with('fe8') || clean.starts_with('fe9') || clean.starts_with('fea')
+			|| clean.starts_with('feb') {
+			return true
+		}
+		if clean.starts_with('ff') {
+			return true
+		}
+		if clean.starts_with('::ffff:') {
+			mapped := clean[7..]
+			if mapped.contains('.') {
+				return is_private_or_reserved_ipv4(mapped)
+			}
+			// Hex mapped IPv4 e.g. ::ffff:7f00:1
+			if octs := parse_hex_mapped_ipv4(mapped) {
+				return is_private_v4_octets(octs[0], octs[1], octs[2], octs[3])
+			}
+			return true
+		}
+		return false
+	}
+	if clean.starts_with('0x') || is_all_digits(clean) {
+		return true
+	}
+	if clean.contains('.') {
+		return is_private_or_reserved_ipv4(clean)
+	}
+	return false
+}
+
+fn is_numeric_ip_literal(lower string) bool {
+	if lower.contains(':') || lower.starts_with('0x') || is_all_digits(lower) {
+		return true
+	}
+	segs := lower.split('.')
+	if segs.len >= 2 && segs.len <= 4 {
+		mut all_num := true
+		for s in segs {
+			if s == '' || !is_ip_part_numeric(s) {
+				all_num = false
+				break
+			}
+		}
+		return all_num
+	}
+	return false
+}
+
+fn is_ip_part_numeric(s string) bool {
+	if s.starts_with('0x') {
+		return s.len > 2
+	}
+	return is_all_digits(s)
+}
+
+fn is_all_digits(s string) bool {
+	if s.len == 0 {
+		return false
+	}
+	for ch in s {
+		if ch < `0` || ch > `9` {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_private_or_reserved_ipv4(ip string) bool {
+	parts := ip.split('.')
+	if parts.len != 4 {
+		// Reject shorthand dotted forms like `127.1` or `0177.0.0.1` as unsafe literals
+		return is_numeric_ip_literal(ip)
+	}
+	mut oct := [4]u8{}
+	for i, p in parts {
+		if p.len == 0 || !is_all_digits(p) {
+			return true
+		}
+		if p.len > 1 && p.starts_with('0') {
+			// Octal IPv4 obfuscation like 0177.0.0.1
+			return true
+		}
+		v := p.int()
+		if v < 0 || v > 255 {
+			return true
+		}
+		oct[i] = u8(v)
+	}
+	return is_private_v4_octets(oct[0], oct[1], oct[2], oct[3])
+}
+
+fn is_private_v4_octets(a u8, b u8, c u8, _d u8) bool {
+	if a == 0 || a == 10 || a == 127 || a >= 224 {
+		return true
+	}
+	if a == 100 && b >= 64 && b <= 127 {
+		return true
+	}
+	if a == 169 && b == 254 {
+		return true
+	}
+	if a == 172 && b >= 16 && b <= 31 {
+		return true
+	}
+	if a == 192 && b == 168 {
+		return true
+	}
+	if a == 192 && b == 0 && (c == 0 || c == 2) {
+		return true
+	}
+	if a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)) {
+		return true
+	}
+	if a == 203 && b == 0 && c == 113 {
+		return true
+	}
+	return false
+}
+
+fn parse_hex_mapped_ipv4(hex_pair string) ?[4]u8 {
+	halves := hex_pair.split(':')
+	if halves.len != 2 {
+		return none
+	}
+	hi := strconv_parse_hex16(halves[0]) or { return none }
+	lo := strconv_parse_hex16(halves[1]) or { return none }
+	return [u8(hi >> 8), u8(hi & 0xff), u8(lo >> 8), u8(lo & 0xff)]!
+}
+
+fn strconv_parse_hex16(s string) ?u16 {
+	if s.len == 0 || s.len > 4 {
+		return none
+	}
+	mut val := u16(0)
+	for ch in s {
+		val <<= 4
+		if ch >= `0` && ch <= `9` {
+			val |= u16(ch - `0`)
+		} else if ch >= `a` && ch <= `f` {
+			val |= u16(ch - `a` + 10)
+		} else if ch >= `A` && ch <= `F` {
+			val |= u16(ch - `A` + 10)
+		} else {
+			return none
+		}
+	}
+	return val
+}
+
+fn is_forbidden_metadata_hostname(lower string) bool {
+	return lower == 'metadata' || lower == 'metadata.google.internal'
+		|| lower == 'instance-data' || lower.ends_with('.internal')
+		|| lower.ends_with('.local') || lower == 'localhost.localdomain'
+}
+
+fn is_sensitive_param(k string) bool {
+	low := k.to_lower()
+	return low in ['token', 'access_token', 'refresh_token', 'id_token', 'code', 'secret',
+		'client_secret', 'password', 'api_key', 'apikey', 'key', 'auth', 'sig', 'signature']
+}
+
+fn is_sensitive_header(k string) bool {
+	low := k.to_lower()
+	return low in ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key',
+		'x-auth-token']
+}
+
+fn redact_kv_pattern(src string, needle string) string {
+	lower := src.to_lower()
+	mut out := ''
+	mut pos := 0
+	for pos < src.len {
+		idx := lower.index_after(needle, pos) or {
+			out += src[pos..]
+			break
+		}
+		out += src[pos..idx + needle.len] + '[REDACTED]'
+		mut end := idx + needle.len
+		for end < src.len {
+			ch := src[end]
+			if ch == `&` || ch == ` ` || ch == `\t` || ch == `\r` || ch == `\n` || ch == `"`
+				|| ch == `'` {
+				break
+			}
+			end++
+		}
+		pos = end
+	}
+	return out
+}
+
+fn redact_bearer_prefix(src string, prefix string) string {
+	mut out := ''
+	mut pos := 0
+	for pos < src.len {
+		idx := src.index_after(prefix, pos) or {
+			out += src[pos..]
+			break
+		}
+		out += src[pos..idx + prefix.len] + '[REDACTED]'
+		mut end := idx + prefix.len
+		for end < src.len {
+			ch := src[end]
+			if ch == ` ` || ch == `\t` || ch == `\r` || ch == `\n` || ch == `"` || ch == `'`
+				|| ch == `,` {
+				break
+			}
+			end++
+		}
+		pos = end
+	}
+	return out
+}
+
+// encode_request_body encodes `body_v2` (falling back to `legacy_body`),
+// returning `(payload_string, auto_content_type)`.
+fn encode_request_body(legacy_body string, body_v2 RequestBody) !(string, string) {
+	match body_v2.kind {
+		.none {
+			return legacy_body, ''
+		}
+		.text {
+			return body_v2.text, ''
+		}
+		.base64 {
+			decoded := base64.decode(body_v2.text)
+			return decoded.bytestr(), ''
+		}
+		.bytes {
+			return body_v2.data.bytestr(), ''
+		}
+		.multipart {
+			return encode_multipart(body_v2.parts, body_v2.boundary)
+		}
+	}
+}
+
+// encode_multipart serializes `parts` into a `multipart/form-data` payload and
+// returns `(body, content_type_header)`.
+fn encode_multipart(parts []MultipartPart, custom_boundary string) !(string, string) {
+	mut boundary := custom_boundary.trim_space()
+	if boundary == '' {
+		boundary = 'vulpiBoundary${time.now().unix_nano()}'
+	}
+	if boundary.contains('\r') || boundary.contains('\n') || boundary.contains('"') {
+		return error('vulpi.plugins.http: invalid multipart boundary')
+	}
+	mut buf := []u8{cap: 1024}
+	for part in parts {
+		if part.name.contains('\r') || part.name.contains('\n') || part.name.contains('"') {
+			return error('vulpi.plugins.http: invalid multipart field name')
+		}
+		if part.filename.contains('\r') || part.filename.contains('\n') || part.filename.contains('"') {
+			return error('vulpi.plugins.http: invalid multipart filename')
+		}
+		if part.content_type.contains('\r') || part.content_type.contains('\n') {
+			return error('vulpi.plugins.http: invalid multipart content-type')
+		}
+		buf << '--${boundary}\r\n'.bytes()
+		if part.filename != '' {
+			buf << 'Content-Disposition: form-data; name="${part.name}"; filename="${part.filename}"\r\n'.bytes()
+		} else {
+			buf << 'Content-Disposition: form-data; name="${part.name}"\r\n'.bytes()
+		}
+		if part.content_type != '' {
+			buf << 'Content-Type: ${part.content_type}\r\n'.bytes()
+		}
+		buf << '\r\n'.bytes()
+		buf << part.data
+		buf << '\r\n'.bytes()
+	}
+	buf << '--${boundary}--\r\n'.bytes()
+	return buf.bytestr(), 'multipart/form-data; boundary=${boundary}'
+}
+
+fn is_redirect_status(code int) bool {
+	return code in [301, 302, 303, 307, 308]
+}
+
+fn has_header_ci(headers map[string]string, name string) bool {
+	low := name.to_lower()
+	for k, _ in headers {
+		if k.to_lower() == low {
+			return true
+		}
+	}
+	return false
+}
+
+fn header_value_ci(headers map[string]string, name string) string {
+	low := name.to_lower()
+	for k, v in headers {
+		if k.to_lower() == low {
+			return v
+		}
+	}
+	return ''
+}
+
+fn resolve_redirect_url(base_url string, location string) !string {
+	loc := location.trim_space()
+	if loc.starts_with('http://') || loc.starts_with('https://') {
+		return loc
+	}
+	base := urllib.parse(base_url) or { return error('vulpi.plugins.http: invalid base url') }
+	rel := urllib.parse(loc) or { return error('vulpi.plugins.http: invalid redirect location') }
+	resolved := base.resolve_reference(rel) or {
+		return error('vulpi.plugins.http: invalid redirect target: ${err.msg()}')
+	}
+	return resolved.str()
+}
+
+fn same_origin(a string, b string) bool {
+	pa := urllib.parse(a) or { return false }
+	pb := urllib.parse(b) or { return false }
+	return pa.scheme.to_lower() == pb.scheme.to_lower() && pa.host.to_lower() == pb.host.to_lower()
+}
+
+fn strip_sensitive_cross_origin_headers(mut headers map[string]string) {
+	mut to_del := []string{}
+	for k, _ in headers {
+		if is_sensitive_header(k) {
+			to_del << k
+		}
+	}
+	for k in to_del {
+		headers.delete(k)
+	}
 }
 
 // has_credentials reports whether `url` carries userinfo: an `@` in

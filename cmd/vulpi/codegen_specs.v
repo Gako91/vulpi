@@ -7,7 +7,7 @@ import vulpi.ipc
 // core_command_specs returns canonical `ipc.CommandSpec` descriptors for
 // all official non-reserved Vulpi plugin commands.
 pub fn core_command_specs() []ipc.CommandSpec {
-	return [
+	base_specs := [
 		ipc.CommandSpec{
 			command:        'fs.read'
 			description:    'Read a UTF-8 text file inside the scoped filesystem root.'
@@ -760,5 +760,43 @@ pub fn core_command_specs() []ipc.CommandSpec {
 				},
 			]
 		},
+	]
+	mut out := base_specs.clone()
+	out << dez_core_command_specs()
+	return out
+}
+
+// dez_core_command_specs appends canonical Track B+D+F descriptors for
+// grants, assets, multi-root FS, streaming HTTP, confinement, opener, idle, and paths.
+fn dez_core_command_specs() []ipc.CommandSpec {
+	return [
+		ipc.CommandSpec{ command: 'grant.check', description: 'Check whether a dynamic grant permits access to a path.', capability: 'grant.check', payload_format: 'json', output_type_name: 'bool' },
+		ipc.CommandSpec{ command: 'grant.list', description: 'List active dynamic filesystem grants.', capability: 'grant.list', payload_format: 'empty', output_type_name: 'DynamicGrant[]' },
+		ipc.CommandSpec{ command: 'grant.revoke', description: 'Revoke a dynamic filesystem grant by id or path.', capability: 'grant.revoke', payload_format: 'json', output_type_name: 'bool' },
+		ipc.CommandSpec{ command: 'asset.register', description: 'Register a local file in AssetRegistry and return an asset:// URL.', capability: 'asset.register', payload_format: 'json', output_type_name: 'AssetRegisterResult' },
+		ipc.CommandSpec{ command: 'asset.revoke', description: 'Revoke a registered asset:// URL, id, or path.', capability: 'asset.revoke', payload_format: 'json', output_type_name: 'bool' },
+		ipc.CommandSpec{ command: 'fs.move', description: 'Move a file within or across capability-scoped roots.', capability: 'fs.move', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'fs.tree', description: 'Traverse a bounded directory tree inside a scoped root.', capability: 'fs.tree', payload_format: 'json', output_type_name: 'FileTreeNode[]' },
+		ipc.CommandSpec{ command: 'fs.canonical_path', description: 'Resolve the canonical OS path for a scoped entry.', capability: 'fs.canonical_path', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'fs.temp_folders', description: 'List available temporary/cache folders.', capability: 'fs.temp_folders', payload_format: 'empty', output_type_name: 'string[]' },
+		ipc.CommandSpec{ command: 'fs.export_file', description: 'Atomically export a scoped file to an approved destination path.', capability: 'fs.export_file', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'http.request_v2', description: 'Execute a v2 HTTP request with structured bodies, redirect policies, and SSRF protection.', capability: 'http.request_v2', payload_format: 'json', output_type_name: 'HttpResponse' },
+		ipc.CommandSpec{ command: 'http.stream', description: 'Stream an HTTP/SSE response incrementally over a Channel.', capability: 'http.stream', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'http.cancel', description: 'Cancel an active streaming HTTP request by stream_id.', capability: 'http.cancel', payload_format: 'json', output_type_name: 'bool' },
+		ipc.CommandSpec{ command: 'http.download', description: 'Stream an HTTP download directly to disk or bounded inline Base64.', capability: 'http.download', payload_format: 'json', output_type_name: 'DownloadResult' },
+		ipc.CommandSpec{ command: 'confinement.capabilities', description: 'Probe kernel and OS process confinement capabilities.', capability: 'confinement.capabilities', payload_format: 'empty', output_type_name: 'ConfinementCapabilities' },
+		ipc.CommandSpec{ command: 'opener.open_url', description: 'Open an external https/http/mailto URL in the OS default handler.', capability: 'opener.open_url', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'opener.open_path', description: 'Open a scoped or dynamically granted file/directory in the OS handler.', capability: 'opener.open_path', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'opener.reveal_in_dir', description: 'Reveal a scoped or dynamically granted path inside the OS file manager.', capability: 'opener.reveal_in_dir', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'idle.user_idle_ms', description: 'Return user inactivity duration in milliseconds, or null when unavailable.', capability: 'idle.user_idle_ms', payload_format: 'empty', output_type_name: 'number | null' },
+		ipc.CommandSpec{ command: 'paths.resolve_resource', description: 'Resolve a relative resource path under the application resource directory.', capability: 'paths.resolve_resource', payload_format: 'text', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.resource_dir', description: 'Return the application resource directory.', capability: 'paths.resource_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.executable_dir', description: 'Return the directory containing the running executable.', capability: 'paths.executable_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.app_data_dir', description: 'Return the per-application persistent data directory.', capability: 'paths.app_data_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.app_config_dir', description: 'Return the per-application configuration directory.', capability: 'paths.app_config_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.app_cache_dir', description: 'Return the per-application cache directory.', capability: 'paths.app_cache_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.app_log_dir', description: 'Return the per-application log directory.', capability: 'paths.app_log_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.home_dir', description: 'Return the current user home directory.', capability: 'paths.home_dir', payload_format: 'empty', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'paths.temp_dir', description: 'Return the OS temporary directory.', capability: 'paths.temp_dir', payload_format: 'empty', output_kind: .string_type },
 	]
 }

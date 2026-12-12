@@ -1,14 +1,17 @@
 module adapters
 
 import encoding.base64
+import net
 import os
 import vulpi.capabilities
 import vulpi.ipc
+import vulpi.plugins.confinement
 import vulpi.plugins.fs
 import vulpi.plugins.http
 import vulpi.plugins.i18n
 import vulpi.plugins.log
 import vulpi.plugins.oauth
+import vulpi.plugins.opener
 import vulpi.plugins.osinfo
 import vulpi.plugins.printing
 import vulpi.plugins.process_info
@@ -38,7 +41,16 @@ fn grant_all() capabilities.PermissionSet {
 		command_window_is_fullscreen, command_window_set_fullscreen, command_window_inner_size,
 		command_window_outer_size, command_window_outer_position, command_window_scale_factor,
 		command_window_available_monitors, command_window_primary_monitor,
-		command_window_open_devtools, command_window_gdk_backend, command_window_close] {
+		command_window_open_devtools, command_window_gdk_backend, command_window_close,
+		command_grant_check, command_grant_list, command_grant_revoke, command_asset_register,
+		command_asset_revoke, command_fs_move, command_fs_tree, command_fs_canonical_path,
+		command_fs_temp_folders, command_fs_export_file, command_http_request_v2, command_http_stream,
+		command_http_cancel, command_http_download, command_confinement_capabilities,
+		command_opener_open_url, command_opener_open_path, command_opener_reveal_in_dir,
+		command_idle_user_idle_ms, command_paths_resolve_resource, command_paths_resource_dir,
+		command_paths_executable_dir, command_paths_app_data_dir, command_paths_app_config_dir,
+		command_paths_app_cache_dir, command_paths_app_log_dir, command_paths_home_dir,
+		command_paths_temp_dir] {
 		perms.grant(capabilities.Capability{
 			window:  'main'
 			command: command
@@ -201,13 +213,15 @@ fn test_json_escaping_in_os_info_and_i18n_locale() {
 // test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
 fn test_command_specs_covers_all_non_reserved_plugins() {
 	specs := command_specs()
-	assert specs.len == 52
+	assert specs.len == 80
 	ts := ipc.generate_typescript_bindings(specs)
 	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
 		'logWrite', 'osInfo', 'i18nLocale', 'i18nNative', 'localhostStatus', 'localhostStart',
 		'localhostStop', 'oauthStart', 'oauthCallback', 'powerInfo', 'connectivityInfo', 'printingPrint',
 		'printingExportPdf', 'processInfo', 'windowShow', 'windowSetSize', 'windowAvailableMonitors',
-		'windowGdkBackend', 'windowOpenDevtools'] {
+		'windowGdkBackend', 'windowOpenDevtools', 'grantCheck', 'assetRegister', 'fsMove', 'fsTree',
+		'httpRequestV2', 'httpStream', 'httpDownload', 'confinementCapabilities', 'openerOpenUrl',
+		'idleUserIdleMs', 'pathsAppDataDir'] {
 		assert ts.contains(expected), 'missing TS binding for ${expected}'
 	}
 }
@@ -626,4 +640,226 @@ fn test_window_adapters_granted_and_denied() {
 	assert !host.shown
 	assert router.dispatch(ipc.new_message('w23', command_window_close, ''))! == 'ok'
 	assert host.closed
+}
+
+// test_dez_track_bdf_adapters covers dynamic grants, AssetRegistry, multi-root FS,
+// BinaryStore zero-port transfers, streaming HTTP, confinement, opener, idle, and paths.
+fn test_dez_track_bdf_adapters() {
+	base := make_test_root('dez_bdf')
+	outside := os.join_path(os.temp_dir(), 'vulpi_dez_outside_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	os.rmdir_all(outside) or {}
+	defer { os.rmdir_all(base) or {} }
+	defer { os.rmdir_all(outside) or {} }
+
+	app_dir := os.join_path(base, 'app')
+	app_data := os.join_path(base, 'appdata')
+	resource_dir := os.join_path(base, 'resources')
+	export_dir := os.join_path(base, 'exports')
+	os.mkdir_all(app_dir)!
+	os.mkdir_all(app_data)!
+	os.mkdir_all(resource_dir)!
+	os.mkdir_all(outside)!
+	ext_file := os.join_path(outside, 'photo.png')
+	os.write_file(ext_file, 'PNGDATA')!
+
+	// Deny-by-default check for new commands
+	scoped := fs.new_scoped_fs(app_dir)!
+	mut logger := log.new_logger(.debug)
+	denied_ads := new_adapters(scoped, mut logger, capabilities.new_permission_set(),
+		'main', '')
+	mut denied_rt := ipc.new_router()
+	denied_ads.register_with_specs(mut denied_rt)!
+	mut blocked := false
+	denied_rt.dispatch(ipc.new_message('d0', command_confinement_capabilities, '')) or {
+		blocked = err.msg().contains('capability denied')
+	}
+	assert blocked
+
+	// Granted adapters with BinaryStore, custom roots, channel emitter, opener & idle mocks
+	mut bs := ipc.new_binary_store(1024 * 1024)
+	mut channel_events := []string{}
+	ev_ptr := &channel_events
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	defer { listener.close() or {} }
+	port := listener.addr()!.port()!
+	spawn fn (mut l net.TcpListener) {
+		for _ in 0 .. 3 {
+			mut conn := l.accept() or { return }
+			mut req := []u8{len: 2048}
+			_ = conn.read(mut req) or { 0 }
+			conn.write_string('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nstream-ok') or {}
+			conn.close() or {}
+		}
+	}(mut listener)
+
+	ads := new_adapters_with_http(scoped, http.HttpClient{
+		allowed_hosts: ['127.0.0.1']
+	}, mut logger, grant_all(), 'main', '')
+	ads.set_root_config(fs.RootConfig{
+		app_id:         'dez-demo'
+		app_dir:        app_dir
+		app_data_dir:   app_data
+		app_config_dir: os.join_path(base, 'appconfig')
+		app_cache_dir:  os.join_path(base, 'appcache')
+		app_log_dir:    os.join_path(base, 'applog')
+		resource_dir:   resource_dir
+		home_dir:       base
+		temp_dir:       base
+	})
+	ads.set_binary_store(mut bs)
+	ads.set_channel_emitter(fn [ev_ptr] (ch_id string, kind ipc.ChannelEventKind, payload string) {
+		unsafe {
+			(*ev_ptr) << '${ch_id}:${kind}:${payload}'
+		}
+	})
+	ads.set_opener_dispatch(fn (_act opener.OpenerAction, _target string, _with string) ! {})
+	ads.set_idle_query(fn () ?u64 {
+		return u64(777)
+	})
+	ads.set_executable_dir(os.join_path(base, 'bin'))
+
+	mut router := ipc.new_router()
+	ads.register_with_specs(mut router)!
+
+	// 1. Grants + AssetRegistry
+	mut gr := ads.grants()
+	grant := gr.grant(capabilities.GrantRequest{
+		path:       ext_file
+		mode:       .read
+		webview_id: 'main'
+	})!
+	assert router.dispatch(ipc.new_message('g1', command_grant_check, json2.encode({
+		'path':       ext_file
+		'mode':       'read'
+		'webview_id': 'main'
+	})))! == 'true'
+	assert router.dispatch(ipc.new_message('g2', command_grant_list, ''))!.contains(grant.id)
+
+	reg_json := router.dispatch(ipc.new_message('a1', command_asset_register, json2.encode({
+		'path':       ext_file
+		'mime_type':  'image/png'
+		'webview_id': 'main'
+	})))!
+	assert reg_json.contains('asset://localhost/')
+	assert router.dispatch(ipc.new_message('a2', command_asset_revoke, reg_json_extract_id(reg_json)))! == 'true'
+	assert router.dispatch(ipc.new_message('g3', command_grant_revoke, grant.id))! == 'true'
+
+	// 2. Multi-root FS + move + tree + canonical + temp_folders + export + BinaryStore
+	assert router.dispatch(ipc.new_message('f1', command_fs_write, json2.encode({
+		'root':    'AppData'
+		'path':    'notes/todo.txt'
+		'content': 'alpha'
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('f2', command_fs_read, json2.encode({
+		'root': 'AppData'
+		'path': 'notes/todo.txt'
+	})))! == 'alpha'
+	assert router.dispatch(ipc.new_message('f3', command_fs_move, json2.encode({
+		'root':     'AppData'
+		'dst_root': 'AppCache'
+		'src':      'notes/todo.txt'
+		'dst':      'notes/done.txt'
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('f4', command_fs_tree, json2.encode(FsTreeInput{
+		root:  'AppCache'
+		path:  ''
+		depth: 3
+	})))!.contains('notes/done.txt')
+	canon_res := router.dispatch(ipc.new_message('f5', command_fs_canonical_path, json2.encode({
+		'root': 'AppCache'
+		'path': 'notes/done.txt'
+	})))!
+	assert canon_res.ends_with('notes/done.txt') || canon_res.ends_with('notes\\done.txt')
+	temp_folders := json2.decode[[]string](router.dispatch(ipc.new_message('f6', command_fs_temp_folders,
+		''))!)!
+	assert base.trim_right('/\\') in temp_folders
+
+	// BinaryStore round-trip
+	rb_res := router.dispatch(ipc.new_message('f7', command_fs_read_bytes, json2.encode(FsReadBytesInput{
+		root:   'AppCache'
+		path:   'notes/done.txt'
+		binary: true
+	})))!
+	assert rb_res.contains('vulpi://ipc-bin/')
+	bin_url := json2.decode[BinaryUrlPayload](rb_res)!.binary_url
+	assert router.dispatch(ipc.new_message('f8', command_fs_write_bytes, json2.encode({
+		'root':       'AppData'
+		'path':       'copy.bin'
+		'binary_url': bin_url
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('f9', command_fs_read, json2.encode({
+		'root': 'AppData'
+		'path': 'copy.bin'
+	})))! == 'alpha'
+
+	export_dst := os.join_path(export_dir, 'exported.txt')
+	gr.grant(capabilities.GrantRequest{
+		path:       export_dst
+		mode:       .write
+		webview_id: 'main'
+	})!
+	assert router.dispatch(ipc.new_message('f10', command_fs_export_file, json2.encode(FsExportInput{
+		root:      'AppData'
+		src:       'copy.bin'
+		dst:       export_dst
+		overwrite: false
+	})))!.contains('exported.txt')
+	assert os.read_file(export_dst)! == 'alpha'
+
+	// 3. HTTP v2 + stream + download
+	assert router.dispatch(ipc.new_message('h1', command_http_stream, json2.encode({
+		'channel_id': 'ch-1'
+		'stream_id':  'st-1'
+		'url':        'http://127.0.0.1:${port}/hello'
+	})))! == 'ok'
+	assert channel_events.any(it.contains('ch-1:data:') && it.contains('"kind":"done"'))
+	assert router.dispatch(ipc.new_message('h2', command_http_cancel, 'missing'))! == 'false'
+	dl_res := router.dispatch(ipc.new_message('h3', command_http_download, json2.encode({
+		'url':  'http://127.0.0.1:${port}/dl'
+		'root': 'AppData'
+		'path': 'dl.txt'
+	})))!
+	assert dl_res.contains('"size":9')
+	assert router.dispatch(ipc.new_message('h4', command_http_request_v2, json2.encode({
+		'method': 'GET'
+		'url':    'http://127.0.0.1:${port}/ok'
+	})))!.contains('stream-ok')
+
+	// 4. Confinement, Opener, Idle, Paths
+	conf_caps := json2.decode[confinement.ConfinementCapabilities](router.dispatch(ipc.new_message('c1',
+		command_confinement_capabilities, ''))!)!
+	assert conf_caps.os != ''
+
+	assert router.dispatch(ipc.new_message('o1', command_opener_open_url, 'https://vulpi.dev'))! == 'ok'
+	assert router.dispatch(ipc.new_message('o2', command_opener_open_path, json2.encode({
+		'root': 'AppData'
+		'path': 'copy.bin'
+	})))!.contains('copy.bin')
+	assert router.dispatch(ipc.new_message('o3', command_opener_reveal_in_dir, json2.encode({
+		'root': 'AppData'
+		'path': 'copy.bin'
+	})))!.contains('copy.bin')
+
+	assert router.dispatch(ipc.new_message('id1', command_idle_user_idle_ms, ''))! == '777'
+
+	assert router.dispatch(ipc.new_message('p1', command_paths_resolve_resource, 'icon.png'))! == os.join_path(resource_dir,
+		'icon.png')
+	assert router.dispatch(ipc.new_message('p2', command_paths_resource_dir, ''))! == resource_dir
+	assert router.dispatch(ipc.new_message('p3', command_paths_executable_dir, ''))! == os.join_path(base,
+		'bin')
+	assert router.dispatch(ipc.new_message('p4', command_paths_app_data_dir, ''))! == app_data
+	assert router.dispatch(ipc.new_message('p5', command_paths_home_dir, ''))! == base
+	assert router.dispatch(ipc.new_message('p6', command_paths_temp_dir, ''))! == base
+
+	// 5. Specs / TS codegen coverage
+	ts := ipc.generate_typescript_bindings(router.specs())
+	assert ts.contains('grant.check') && ts.contains('fs.move') && ts.contains('http.stream')
+		&& ts.contains('opener.open_url') && ts.contains('idle.user_idle_ms')
+		&& ts.contains('paths.app_data_dir') && ts.contains('confinement.capabilities')
+}
+
+fn reg_json_extract_id(raw string) string {
+	out := json2.decode[AssetRegisterOutput](raw) or { return '' }
+	return out.id
 }

@@ -6,6 +6,7 @@ module fs
 import os
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -19,6 +20,9 @@ fn C.fstatat(dirfd i32, pathname &char, statbuf &C.stat, flags i32) i32
 fn C.fstat(fd i32, statbuf &C.stat) i32
 fn C.fdopendir(fd i32) voidptr
 fn C.dup(fd i32) i32
+fn C.fsync(fd i32) i32
+fn C.renameat(olddirfd i32, oldpath &char, newdirfd i32, newpath &char) i32
+fn C.fchmod(fd i32, mode u32) i32
 
 const max_symlink_hops = 40
 
@@ -301,11 +305,99 @@ fn platform_read_bytes(root string, cleaned string, orig_path string) ![]u8 {
 	return read_all_fd(fd, orig_path)
 }
 
-// platform_write_bytes writes bytes descriptor-relatively on POSIX.
+// platform_write_bytes writes bytes descriptor-relatively on POSIX using
+// atomic `temp + fsync + renameat` with mode `0600`.
 fn platform_write_bytes(root string, cleaned string, orig_path string, data []u8) ! {
-	fd := nix_open_file_for_write(root, cleaned, orig_path)!
-	defer { C.close(fd) }
-	write_all_fd(fd, data, orig_path)!
+	platform_write_bytes_atomic(root, cleaned, orig_path, data, 0o600)!
+}
+
+// nix_resolve_write_parent resolves the parent directory fd and final leaf name
+// for writing `cleaned` inside `root_fd`, resolving in-root leaf symlinks safely.
+fn nix_resolve_write_parent(root_fd i32, resolved_root string, cleaned string, orig_path string) !(i32, string) {
+	mut parts := cleaned.split('/')
+	mut hops := 0
+	for {
+		parent_fd, leaf, parent_parts, _ := open_parent_dir_fd(root_fd, resolved_root,
+			parts, orig_path, true)!
+		mut st := C.stat{}
+		if C.fstatat(parent_fd, &char(leaf.str), &st, C.AT_SYMLINK_NOFOLLOW) == 0 {
+			ftype := u32(st.st_mode) & u32(C.S_IFMT)
+			if ftype == u32(C.S_IFLNK) {
+				target := posix_readlink_at(parent_fd, leaf) or {
+					C.close(parent_fd)
+					return err
+				}
+				C.close(parent_fd)
+				hops++
+				if hops > max_symlink_hops {
+					return error('vulpi.plugins.fs: too many symlink hops for "${orig_path}"')
+				}
+				parts = resolve_symlink_in_root(resolved_root, parent_parts, target, orig_path)!
+				continue
+			}
+			if ftype == u32(C.S_IFDIR) {
+				C.close(parent_fd)
+				return error('vulpi.plugins.fs: "${orig_path}" is a directory')
+			}
+		}
+		return parent_fd, leaf
+	}
+	return error('vulpi.plugins.fs: unreachable')
+}
+
+// platform_write_bytes_atomic writes `data` via an exclusive temporary file,
+// `fchmod(mode)`, `fsync`, and `renameat` inside `parent_fd`.
+fn platform_write_bytes_atomic(root string, cleaned string, orig_path string, data []u8, mode u32) ! {
+	if cleaned == '' {
+		return error('vulpi.plugins.fs: cannot overwrite scope root')
+	}
+	os.mkdir_all(root)!
+	root_fd, resolved_root := open_root_fd(root)!
+	defer { C.close(root_fd) }
+	parent_fd, leaf := nix_resolve_write_parent(root_fd, resolved_root, cleaned, orig_path)!
+	defer { C.close(parent_fd) }
+	mut tmp_fd := i32(-1)
+	mut tmp_name := ''
+	pid := os.getpid()
+	for attempt := 0; attempt < 32; attempt++ {
+		candidate := '.vulpi.tmp.${pid}.${attempt}'
+		fd := C.openat(parent_fd, &char(candidate.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW | C.O_CLOEXEC,
+			int(mode))
+		if fd >= 0 {
+			tmp_fd = fd
+			tmp_name = candidate
+			break
+		}
+		if int(C.errno) != C.EEXIST {
+			return error('vulpi.plugins.fs: cannot create temp file for "${orig_path}": ${os.posix_get_error_msg(int(C.errno))}')
+		}
+	}
+	if tmp_fd < 0 {
+		return error('vulpi.plugins.fs: exhausted temporary filenames for "${orig_path}"')
+	}
+	mut renamed := false
+	defer {
+		if tmp_fd >= 0 {
+			C.close(tmp_fd)
+		}
+		if !renamed && tmp_name != '' {
+			C.unlinkat(parent_fd, &char(tmp_name.str), 0)
+		}
+	}
+	if C.fchmod(tmp_fd, mode) != 0 {
+		return error('vulpi.plugins.fs: fchmod failed for "${orig_path}": ${os.posix_get_error_msg(int(C.errno))}')
+	}
+	write_all_fd(tmp_fd, data, orig_path)!
+	if C.fsync(tmp_fd) != 0 && int(C.errno) != C.EINVAL {
+		return error('vulpi.plugins.fs: fsync failed for "${orig_path}": ${os.posix_get_error_msg(int(C.errno))}')
+	}
+	C.close(tmp_fd)
+	tmp_fd = -1
+	if C.renameat(parent_fd, &char(tmp_name.str), parent_fd, &char(leaf.str)) != 0 {
+		return error('vulpi.plugins.fs: atomic rename failed for "${orig_path}": ${os.posix_get_error_msg(int(C.errno))}')
+	}
+	renamed = true
+	C.fsync(parent_fd)
 }
 
 // nix_open_dir_fd opens a directory inside `root` with `O_DIRECTORY | O_NOFOLLOW`.
@@ -522,4 +614,132 @@ fn platform_copy(root string, src_clean string, src_orig string, dst_clean strin
 		}
 		write_all_fd(dst_fd, buf[..int(n)], dst_orig)!
 	}
+}
+
+// platform_has_link_below checks whether any path segment under `root` along
+// `cleaned` is a symbolic link using `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
+fn platform_has_link_below(root string, cleaned string, orig_path string) !bool {
+	if cleaned == '' {
+		return false
+	}
+	root_fd, _ := open_root_fd(root)!
+	mut cur_fd := root_fd
+	defer {
+		if cur_fd >= 0 {
+			C.close(cur_fd)
+		}
+	}
+	parts := cleaned.split('/')
+	for i, seg in parts {
+		mut st := C.stat{}
+		if C.fstatat(cur_fd, &char(seg.str), &st, C.AT_SYMLINK_NOFOLLOW) != 0 {
+			err_no := int(C.errno)
+			if err_no == C.ENOENT {
+				return false
+			}
+			return error('vulpi.plugins.fs: link inspection failed for "${orig_path}": ${os.posix_get_error_msg(err_no)}')
+		}
+		ftype := u32(st.st_mode) & u32(C.S_IFMT)
+		if ftype == u32(C.S_IFLNK) {
+			return true
+		}
+		if i < parts.len - 1 {
+			if ftype != u32(C.S_IFDIR) {
+				return false
+			}
+			next_fd := C.openat(cur_fd, &char(seg.str), C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC)
+			if next_fd < 0 {
+				err_no := int(C.errno)
+				if err_no == C.ELOOP || err_no == C.ENOTDIR {
+					return err_no == C.ELOOP
+				}
+				return error('vulpi.plugins.fs: link inspection open failed for "${orig_path}": ${os.posix_get_error_msg(err_no)}')
+			}
+			C.close(cur_fd)
+			cur_fd = next_fd
+		}
+	}
+	return false
+}
+
+// platform_move moves/renames a file or directory descriptor-relatively on POSIX.
+fn platform_move(root string, src_clean string, src_orig string, dst_clean string, dst_orig string) ! {
+	root_fd, resolved_root := open_root_fd(root)!
+	defer { C.close(root_fd) }
+	src_parts := src_clean.split('/')
+	src_parent, src_leaf, src_parent_parts, _ := open_parent_dir_fd(root_fd, resolved_root,
+		src_parts, src_orig, false)!
+	defer { C.close(src_parent) }
+	mut st := C.stat{}
+	if C.fstatat(src_parent, &char(src_leaf.str), &st, C.AT_SYMLINK_NOFOLLOW) != 0 {
+		return error('vulpi.plugins.fs: move source "${src_orig}" failed: ${os.posix_get_error_msg(int(C.errno))}')
+	}
+	if (u32(st.st_mode) & u32(C.S_IFMT)) == u32(C.S_IFLNK) {
+		target := posix_readlink_at(src_parent, src_leaf)!
+		_ = resolve_symlink_in_root(resolved_root, src_parent_parts, target, src_orig)!
+	}
+	dst_parts := dst_clean.split('/')
+	dst_parent, dst_leaf, _, _ := open_parent_dir_fd(root_fd, resolved_root, dst_parts,
+		dst_orig, true)!
+	defer { C.close(dst_parent) }
+	if C.renameat(src_parent, &char(src_leaf.str), dst_parent, &char(dst_leaf.str)) != 0 {
+		err_no := int(C.errno)
+		if err_no == C.EXDEV {
+			platform_copy(root, src_clean, src_orig, dst_clean, dst_orig)!
+			platform_remove(root, src_clean, src_orig)!
+			return
+		}
+		return error('vulpi.plugins.fs: move "${src_orig}" -> "${dst_orig}" failed: ${os.posix_get_error_msg(err_no)}')
+	}
+	C.fsync(dst_parent)
+}
+
+// platform_canonical_path resolves `cleaned` safely inside `root` and returns the
+// canonical absolute filesystem path verified to remain inside `resolved_root`.
+fn platform_canonical_path(root string, cleaned string, orig_path string) !string {
+	root_fd, resolved_root := open_root_fd(root)!
+	defer { C.close(root_fd) }
+	if cleaned == '' {
+		return resolved_root
+	}
+	mut parts := cleaned.split('/')
+	mut hops := 0
+	for {
+		if parts.len == 0 {
+			return resolved_root
+		}
+		parent_fd, leaf, parent_parts, _ := open_parent_dir_fd(root_fd, resolved_root,
+			parts, orig_path, false)!
+		mut st := C.stat{}
+		if C.fstatat(parent_fd, &char(leaf.str), &st, C.AT_SYMLINK_NOFOLLOW) != 0 {
+			err_no := int(C.errno)
+			C.close(parent_fd)
+			return error('vulpi.plugins.fs: canonical_path failed for "${orig_path}": ${os.posix_get_error_msg(err_no)}')
+		}
+		if (u32(st.st_mode) & u32(C.S_IFMT)) == u32(C.S_IFLNK) {
+			target := posix_readlink_at(parent_fd, leaf) or {
+				C.close(parent_fd)
+				return err
+			}
+			C.close(parent_fd)
+			hops++
+			if hops > max_symlink_hops {
+				return error('vulpi.plugins.fs: too many symlink hops for "${orig_path}"')
+			}
+			parts = resolve_symlink_in_root(resolved_root, parent_parts, target, orig_path)!
+			continue
+		}
+		C.close(parent_fd)
+		joined := if resolved_root == '/' {
+			'/' + parts.join('/')
+		} else {
+			resolved_root + '/' + parts.join('/')
+		}
+		canon := normalised_for_compare(os.real_path(joined))
+		if canon != resolved_root && !canon.starts_with(resolved_root + '/') {
+			return error('vulpi.plugins.fs: canonical_path escapes scope root: "${orig_path}"')
+		}
+		return canon
+	}
+	return error('vulpi.plugins.fs: unreachable')
 }

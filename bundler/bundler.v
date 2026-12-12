@@ -83,6 +83,30 @@ pub:
 	resources_dir string
 	// deterministic_epoch sets a reproducible archive timestamp when `> 0`.
 	deterministic_epoch i64
+	// bundle_media_framework enables opt-in GStreamer + patchelf RPATH bundling
+	// inside Linux AppImage artifacts.
+	bundle_media_framework bool
+	// assets_car is the optional relative path to a compiled macOS `Assets.car`.
+	assets_car string
+	// external_bins lists relative paths to auxiliary/sidecar binaries bundled
+	// alongside the main binary (`Contents/MacOS/` / `usr/bin/`).
+	external_bins []string
+	// dmg_background is an optional relative image path for custom DMG layouts.
+	dmg_background string
+	// dmg_window_width sets custom Finder window width for macOS DMG creation.
+	dmg_window_width int = 640
+	// dmg_window_height sets custom Finder window height for macOS DMG creation.
+	dmg_window_height int = 400
+	// dmg_icon_size sets custom icon size for macOS DMG Finder layouts.
+	dmg_icon_size int = 96
+	// dmg_app_x sets the `.app` icon X coordinate inside custom DMG layouts.
+	dmg_app_x int = 180
+	// dmg_app_y sets the `.app` icon Y coordinate inside custom DMG layouts.
+	dmg_app_y int = 200
+	// dmg_applications_x sets the `/Applications` alias X coordinate in DMG layouts.
+	dmg_applications_x int = 460
+	// dmg_applications_y sets the `/Applications` alias Y coordinate in DMG layouts.
+	dmg_applications_y int = 200
 }
 
 // validate reports whether the package configuration is well formed.
@@ -154,6 +178,15 @@ pub fn (c PackageConfig) validate() ! {
 	}
 	if c.resources_dir != '' {
 		validate_relative_path('resources_dir', c.resources_dir)!
+	}
+	if c.assets_car != '' {
+		validate_relative_path('assets_car', c.assets_car)!
+	}
+	if c.dmg_background != '' {
+		validate_relative_path('dmg_background', c.dmg_background)!
+	}
+	for eb in c.external_bins {
+		validate_relative_path('external_bins', eb)!
 	}
 	if c.license.contains('\n') || c.license.contains('\r') {
 		return error('package license must be a single line')
@@ -527,6 +560,12 @@ pub fn (c PackageConfig) macos_bundle_plan() ![]string {
 	} else if c.icon != '' {
 		plan << '${app}/Contents/Resources/${base_name(c.icon)}'
 	}
+	if c.assets_car != '' {
+		plan << '${app}/Contents/Resources/${base_name(c.assets_car)}'
+	}
+	for eb in c.external_bins {
+		plan << '${app}/Contents/MacOS/${macos_external_bin_name(eb)}'
+	}
 	return plan
 }
 
@@ -603,11 +642,28 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 		os.mkdir_all(os.dir(dest))!
 		if rel.ends_with('/Info.plist') {
 			os.write_file(dest, plist)!
-		} else if rel.contains('/Contents/MacOS/') {
+		} else if rel.contains('/Contents/MacOS/${c.name}') && rel.ends_with('/${c.name}') {
 			os.cp(bin_src, dest)!
 			$if !windows {
 				os.chmod(dest, 0o755)!
 			}
+		} else if rel.contains('/Contents/MacOS/') {
+			eb_name := base_name(rel)
+			mut eb_rel := ''
+			for eb in c.external_bins {
+				if macos_external_bin_name(eb) == eb_name {
+					eb_rel = eb
+					break
+				}
+			}
+			eb_src := resolve_bundle_source(source_dir, 'external_bin', eb_rel)!
+			os.cp(eb_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		} else if c.assets_car != '' && rel.ends_with('/${base_name(c.assets_car)}') {
+			car_src := resolve_bundle_source(source_dir, 'assets_car', c.assets_car)!
+			os.cp(car_src, dest)!
 		} else {
 			os.cp(icon_src, dest)!
 		}
@@ -619,6 +675,18 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 			app, 'Contents', 'Resources', 'dist'), '${app}/Contents/Resources/dist')!
 	}
 	return written
+}
+
+// macos_external_bin_name strips common target triple suffixes so bundled
+// external binaries match `Contents/MacOS/<name>` lookups at runtime.
+pub fn macos_external_bin_name(rel string) string {
+	base := base_name(rel)
+	for suffix in ['-aarch64-apple-darwin', '-x86_64-apple-darwin', '-universal-apple-darwin'] {
+		if base.ends_with(suffix) && base.len > suffix.len {
+			return base[..base.len - suffix.len]
+		}
+	}
+	return base
 }
 
 // macos_display_name returns `name` with its first letter

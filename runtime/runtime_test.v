@@ -158,3 +158,26 @@ fn test_mock_backend_unknown_window() {
 	}
 	assert false, 'unknown id should fail'
 }
+
+fn test_app_shutdown_runs_cleanup_hooks_lifo() {
+	mut order := []int{cap: 2}
+	order_ptr := &order
+	mut app := new_app(AppConfig{
+		name:  'cleanup-demo'
+		title: 'Cleanup'
+	}, MockBackend{})!
+	app.on_shutdown(fn [order_ptr] () {
+		unsafe {
+			(*order_ptr) << 1
+		}
+	})
+	app.on_shutdown(fn [order_ptr] () {
+		unsafe {
+			(*order_ptr) << 2
+		}
+	})
+	app.run()!
+	app.shutdown()!
+	assert order == [2, 1]
+	assert app.state == .stopped
+}

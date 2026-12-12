@@ -98,6 +98,30 @@ pub fn official_plugins() []OfficialPluginInfo {
 			npm_package: '@vulpi-apps/plugin-process-info'
 			description: 'Current process PID, uptime, executable, and RSS memory'
 		},
+		OfficialPluginInfo{
+			name:        'confinement'
+			module_path: 'vulpi.plugins.confinement'
+			npm_package: '@vulpi-apps/plugin-confinement'
+			description: 'OS-level process confinement discovery and fail-closed enforcement'
+		},
+		OfficialPluginInfo{
+			name:        'opener'
+			module_path: 'vulpi.plugins.opener'
+			npm_package: '@vulpi-apps/plugin-opener'
+			description: 'Scoped external URL, local file open, and file manager reveal'
+		},
+		OfficialPluginInfo{
+			name:        'idle'
+			module_path: 'vulpi.plugins.idle'
+			npm_package: '@vulpi-apps/plugin-idle'
+			description: 'OS user inactivity duration queries'
+		},
+		OfficialPluginInfo{
+			name:        'paths'
+			module_path: 'vulpi.plugins.paths'
+			npm_package: '@vulpi-apps/plugin-paths'
+			description: 'Standard OS app directories and scoped resource resolution'
+		},
 	]
 }
 
@@ -882,6 +906,60 @@ pub fn analyze_migration(project_dir string, from_framework string) !MigrationRe
 						dev_url = du
 					}
 				}
+				if bdl_any := m['bundle'] {
+					bdlm := bdl_any.as_map()
+					if eb_any := bdlm['externalBin'] {
+						for item in eb_any.as_array() {
+							if item is string {
+								findings << MigrationFinding{
+									severity:    'info'
+									source_file: conf_path
+									message:     'Mapped Tauri externalBin "${item}" to bundle.external_bins.'
+								}
+							}
+						}
+					}
+				}
+			}
+			// Inspect Tauri v2 capability JSON files under src-tauri/capabilities/
+			caps_dir := os.join_path(abs_dir, 'src-tauri', 'capabilities')
+			if os.is_dir(caps_dir) {
+				for cf in os.ls(caps_dir) or { []string{} } {
+					if !cf.ends_with('.json') {
+						continue
+					}
+					cf_path := os.join_path(caps_dir, cf)
+					c_raw := os.read_file(cf_path) or { continue }
+					if c_raw.contains('fs:allow') || c_raw.contains('fs:default') {
+						for fc in ['fs.read', 'fs.write', 'fs.list', 'fs.stat'] {
+							if fc !in granted_caps {
+								granted_caps << fc
+							}
+						}
+					}
+					if c_raw.contains('http:') {
+						if 'http.request' !in granted_caps {
+							granted_caps << 'http.request'
+						}
+					}
+					if c_raw.contains('opener:') {
+						if 'opener.open_url' !in granted_caps {
+							granted_caps << 'opener.open_url'
+						}
+					}
+					if c_raw.contains('core:path:') || c_raw.contains('path:') {
+						if 'paths.app_data_dir' !in granted_caps {
+							granted_caps << 'paths.app_data_dir'
+						}
+					}
+					if c_raw.contains('shell:allow') {
+						findings << MigrationFinding{
+							severity:    'high'
+							source_file: cf_path
+							message:     'Tauri shell capability found; migrate arbitrary shell commands to scoped sidecar + confinement.'
+						}
+					}
+				}
 			}
 		}
 		'electron' {
@@ -932,6 +1010,16 @@ pub fn analyze_migration(project_dir string, from_framework string) !MigrationRe
 						severity:    'info'
 						source_file: fp
 						message:     'Migrate ipcMain.handle(...) handlers to vulpi.ipc.Router commands.'
+					}
+				}
+			}
+			for cfg_cand in ['forge.config.js', 'forge.config.ts', 'electron-builder.yml'] {
+				cp := os.join_path(abs_dir, cfg_cand)
+				if os.is_file(cp) {
+					findings << MigrationFinding{
+						severity:    'info'
+						source_file: cp
+						message:     'Map ${cfg_cand} packaging metadata into vulpi.config.json "bundle" section.'
 					}
 				}
 			}

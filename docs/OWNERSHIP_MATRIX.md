@@ -29,3 +29,23 @@ capabilities** and two active draft PRs:
    aligned with PR `#8` (`menu:action`).
 5. Keep `runtime.MockBackend` and `MockWebView` strictly test-only (`*_test.v`
    and headless examples).
+
+## Pending Track C Additive Extensions (`@medvednikov` Modules)
+
+To complete full desktop parity without altering or competing with the 14
+reserved modules, the following additive extensions belong in `@medvednikov`'s
+ownership scope:
+
+- **`sidecar` (`plugins/sidecar`)**: expose `confinement.ConfinementPolicy`
+  integration on sidecar spawn (`setpgid`/Job Object tree termination and
+  stdout/stderr streaming channels).
+- **`file_drop` (`webview/file_drop*`)**: issue temporary read `DynamicGrant`
+  entries in `capabilities.GrantRegistry` when users drop files onto a
+  webview, scoped to that webview ID.
+- **`menu` (`webview/menu*`)**: expose dynamic menu item check/enable mutation
+  and submenu update commands matching `@vulpi-apps/api`.
+- **`dialogs` (`webview/dialogs*`)**: optionally mint scoped read/write
+  `DynamicGrant` tokens for paths returned by native Open/Save dialogs.
+- **`notifications` (`webview/notifications*`)**: expose action-button and
+  reply callback events back through `window.__vulpi__.emit`.
+
