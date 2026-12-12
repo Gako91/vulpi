@@ -29,11 +29,11 @@ jobs:
       # Build + unit tests only: never runs a GUI (no bridge-probe run,
       # no `run()`). macOS runners have a live WindowServer, so the
       # webview tests must not depend on display absence.
-      - name: Test vulpi/webview on Darwin
+      - name: Test webview on Darwin
         shell: bash
         run: |
           set -euo pipefail
-          v test vulpi/webview/
+          v test webview/
       - name: Build bridge-probe example (link check only)
         shell: bash
         run: |
@@ -61,7 +61,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = $env:WEBVIEW2_VERSION
-          $dest = "vulpi/webview/thirdparty/webview2/$ver"
+          $dest = "webview/thirdparty/webview2/$ver"
           New-Item -ItemType Directory -Force $dest | Out-Null
           $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.web.webview2.$ver.nupkg"
           Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg" -OutFile $nupkg
@@ -77,16 +77,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $inc = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
-          & g++ -std=c++17 -c vulpi/webview/webview_windows_shim.cpp -o vulpi/webview/webview_windows_shim.o -I $inc
+          $inc = "webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
+          & g++ -std=c++17 -c webview/webview_windows_shim.cpp -o webview/webview_windows_shim.o -I $inc
           if ($LASTEXITCODE -ne 0) { throw 'g++ shim precompile failed' }
       # Build + unit tests only: never runs a GUI (no bridge-probe run, no run()).
-      - name: Test vulpi/webview on Windows
+      - name: Test webview on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & v -cc gcc test vulpi/webview/
-          if ($LASTEXITCODE -ne 0) { throw 'v test vulpi/webview failed' }
+          & v -cc gcc test webview/
+          if ($LASTEXITCODE -ne 0) { throw 'v test webview failed' }
       - name: Build bridge-probe example (link check only)
         shell: pwsh
         run: |
@@ -95,7 +95,7 @@ jobs:
           & v -cc gcc -o $out examples/bridge-probe/
           if ($LASTEXITCODE -ne 0) { throw 'bridge-probe build failed' }
           # The shim loads WebView2Loader.dll beside the exe at runtime.
-          $dll = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
+          $dll = "webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
           Copy-Item $dll (Join-Path $env:RUNNER_TEMP 'WebView2Loader.dll')
   compile:
     name: compile (${{ matrix.os }})
@@ -114,21 +114,21 @@ jobs:
           check-latest: true
           stable: false
       # This job intentionally covers only platform-independent modules.
-      # vulpi/webview and vulpi/window (the GUI backends, via vulpi/runtime
+      # webview and window (the GUI backends, via runtime
       # and examples/minimal) are NOT built or tested here, and no
       # GTK/WebKitGTK system packages are installed. The Linux `test` job
       # exercises the Linux GUI backend via ./bin/test; the
       # `darwin-webview` and `windows-webview` jobs above cover
-      # vulpi/webview and examples/bridge-probe on macOS/Windows.
+      # webview and examples/bridge-probe on macOS/Windows.
       - name: Note skipped GUI backends
         shell: bash
-        run: echo "Skipping vulpi/webview, vulpi/window, vulpi/runtime and examples (GUI backends) on ${{ matrix.os }}; compiling platform-independent modules only."
+        run: echo "Skipping webview, window, runtime and examples (GUI backends) on ${{ matrix.os }}; compiling platform-independent modules only."
       - name: Test platform-independent modules
         shell: bash
         run: |
           set -euo pipefail
           for m in capabilities ipc platform plugins updater bundler; do
-            v test "vulpi/$m/"
+            v test "$m/"
           done
           v test cmd/vulpi/
       - name: Compile vulpi CLI

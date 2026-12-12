@@ -27,7 +27,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = $env:WEBVIEW2_VERSION
-          $dest = "vulpi/webview/thirdparty/webview2/$ver"
+          $dest = "webview/thirdparty/webview2/$ver"
           New-Item -ItemType Directory -Force $dest | Out-Null
           $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.web.webview2.$ver.nupkg"
           Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg" -OutFile $nupkg
@@ -41,8 +41,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $inc = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
-          & g++ -std=c++17 -c vulpi/webview/webview_windows_shim.cpp -o vulpi/webview/webview_windows_shim.o -I $inc
+          $inc = "webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
+          & g++ -std=c++17 -c webview/webview_windows_shim.cpp -o webview/webview_windows_shim.o -I $inc
           if ($LASTEXITCODE -ne 0) { throw 'g++ shim precompile failed' }
       - name: Build bridge-probe
         shell: pwsh
@@ -51,7 +51,7 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'vulpi-bridge-probe.exe'
           & v -cc gcc -o $out examples/bridge-probe/
           if ($LASTEXITCODE -ne 0) { throw 'bridge-probe build failed' }
-          $dll = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
+          $dll = "webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
           Copy-Item $dll (Join-Path $env:RUNNER_TEMP 'WebView2Loader.dll')
           echo "PROBE_EXE=$out" >> $env:GITHUB_ENV
       - name: Run bridge-probe (60s budget)
