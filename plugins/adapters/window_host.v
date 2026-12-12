@@ -6,6 +6,9 @@ import vulpi.ipc
 import vulpi.plugins.osinfo
 import x.json2
 
+// command_window_set_title is the capability and IPC command name for setting window title.
+pub const command_window_set_title = 'window.set_title'
+
 // command_window_show is the capability and IPC command name for showing a window.
 pub const command_window_show = 'window.show'
 
@@ -116,6 +119,15 @@ pub:
 	window_id int
 }
 
+// WindowTitleInput parses JSON arguments for `window.set_title`.
+pub struct WindowTitleInput {
+pub:
+	// window_id selects a specific window, or `0` for the primary window.
+	window_id int
+	// title is the requested non-empty UTF-8 window title.
+	title string
+}
+
 // WindowSizeInput parses JSON arguments for `window.set_size`.
 pub struct WindowSizeInput {
 pub:
@@ -155,6 +167,8 @@ pub:
 // to serve `window.*` IPC commands without cyclic imports into `vulpi.webview`.
 pub interface WindowHost {
 mut:
+	// set_window_title sets the native window title.
+	set_window_title(window_id int, title string) !
 	// show_window displays the window.
 	show_window(window_id int) !
 	// hide_window hides the window.
@@ -203,6 +217,10 @@ mut:
 
 // UnboundWindowHost is the default WindowHost when no runtime backend is bound.
 struct UnboundWindowHost {}
+
+fn (mut _h UnboundWindowHost) set_window_title(_id int, _title string) ! {
+	return error('vulpi.plugins.adapters: no WindowHost attached')
+}
 
 fn (mut _h UnboundWindowHost) show_window(_id int) ! {
 	return error('vulpi.plugins.adapters: no WindowHost attached')
@@ -322,6 +340,9 @@ fn parse_window_id(payload string) !int {
 
 // register_window registers all `window.*` IPC commands on `router`.
 pub fn register_window(mut router ipc.Router, a Adapters) {
+	router.register(command_window_set_title, fn [a] (msg ipc.Message) !string {
+		return a.handle_window_set_title(msg)!
+	})
 	router.register(command_window_show, fn [a] (msg ipc.Message) !string {
 		return a.handle_window_show(msg)!
 	})
@@ -388,6 +409,20 @@ pub fn register_window(mut router ipc.Router, a Adapters) {
 	router.register(command_window_close, fn [a] (msg ipc.Message) !string {
 		return a.handle_window_close(msg)!
 	})
+}
+
+// handle_window_set_title handles `window.set_title`.
+pub fn (a Adapters) handle_window_set_title(msg ipc.Message) !string {
+	a.require_capability(command_window_set_title)!
+	inp := json2.decode[WindowTitleInput](msg.payload) or {
+		return error('vulpi.plugins.adapters: invalid window.set_title JSON: ${err.msg()}')
+	}
+	if inp.title.len == 0 {
+		return error('vulpi.plugins.adapters: window.set_title requires non-empty title')
+	}
+	mut host := a.window_host()
+	host.set_window_title(inp.window_id, inp.title)!
+	return 'ok'
 }
 
 // handle_window_show handles `window.show`.
@@ -600,6 +635,18 @@ pub fn (a Adapters) handle_window_close(msg ipc.Message) !string {
 // `window.*` core commands.
 pub fn window_command_specs() []ipc.CommandSpec {
 	return [
+		ipc.CommandSpec{
+			command:         command_window_set_title
+			description:     'Set the title of the current or specified native window.'
+			capability:      command_window_set_title
+			payload_format:  'json'
+			input_type_name: 'WindowTitleInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'window_id', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'title', kind: .string_type },
+			]
+			output_kind:     .string_type
+		},
 		ipc.CommandSpec{
 			command:        command_window_show
 			description:    'Show the current or specified native window.'

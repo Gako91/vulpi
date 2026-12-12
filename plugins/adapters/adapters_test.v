@@ -34,13 +34,13 @@ fn grant_all() capabilities.PermissionSet {
 		command_i18n_locale, command_i18n_native, command_http_get, command_http_request,
 		command_localhost_status, command_localhost_start, command_localhost_stop, command_oauth_start,
 		command_oauth_callback, command_power_info, command_connectivity_info, command_printing_print,
-		command_printing_export_pdf, command_process_info, command_window_show, command_window_hide,
-		command_window_focus, command_window_is_focused, command_window_set_size,
-		command_window_set_position, command_window_maximize, command_window_unmaximize,
-		command_window_minimize, command_window_is_maximized, command_window_is_minimized,
-		command_window_is_fullscreen, command_window_set_fullscreen, command_window_inner_size,
-		command_window_outer_size, command_window_outer_position, command_window_scale_factor,
-		command_window_available_monitors, command_window_primary_monitor,
+		command_printing_export_pdf, command_process_info, command_window_set_title,
+		command_window_show, command_window_hide, command_window_focus, command_window_is_focused,
+		command_window_set_size, command_window_set_position, command_window_maximize,
+		command_window_unmaximize, command_window_minimize, command_window_is_maximized,
+		command_window_is_minimized, command_window_is_fullscreen, command_window_set_fullscreen,
+		command_window_inner_size, command_window_outer_size, command_window_outer_position,
+		command_window_scale_factor, command_window_available_monitors, command_window_primary_monitor,
 		command_window_open_devtools, command_window_gdk_backend, command_window_close,
 		command_grant_check, command_grant_list, command_grant_revoke, command_asset_register,
 		command_asset_revoke, command_fs_move, command_fs_tree, command_fs_canonical_path,
@@ -213,15 +213,15 @@ fn test_json_escaping_in_os_info_and_i18n_locale() {
 // test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
 fn test_command_specs_covers_all_non_reserved_plugins() {
 	specs := command_specs()
-	assert specs.len == 80
+	assert specs.len == 81
 	ts := ipc.generate_typescript_bindings(specs)
 	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
 		'logWrite', 'osInfo', 'i18nLocale', 'i18nNative', 'localhostStatus', 'localhostStart',
 		'localhostStop', 'oauthStart', 'oauthCallback', 'powerInfo', 'connectivityInfo', 'printingPrint',
-		'printingExportPdf', 'processInfo', 'windowShow', 'windowSetSize', 'windowAvailableMonitors',
-		'windowGdkBackend', 'windowOpenDevtools', 'grantCheck', 'assetRegister', 'fsMove', 'fsTree',
-		'httpRequestV2', 'httpStream', 'httpDownload', 'confinementCapabilities', 'openerOpenUrl',
-		'idleUserIdleMs', 'pathsAppDataDir'] {
+		'printingExportPdf', 'processInfo', 'windowSetTitle', 'windowShow', 'windowSetSize',
+		'windowAvailableMonitors', 'windowGdkBackend', 'windowOpenDevtools', 'grantCheck',
+		'assetRegister', 'fsMove', 'fsTree', 'httpRequestV2', 'httpStream', 'httpDownload',
+		'confinementCapabilities', 'openerOpenUrl', 'idleUserIdleMs', 'pathsAppDataDir'] {
 		assert ts.contains(expected), 'missing TS binding for ${expected}'
 	}
 }
@@ -238,20 +238,20 @@ fn test_denied_by_default_fails() {
 		command_i18n_native, command_http_get, command_http_request, command_localhost_status,
 		command_localhost_start, command_localhost_stop, command_oauth_start, command_oauth_callback,
 		command_power_info, command_connectivity_info, command_printing_print,
-		command_printing_export_pdf, command_process_info, command_window_show, command_window_hide,
-		command_window_focus, command_window_is_focused, command_window_set_size,
-		command_window_set_position, command_window_maximize, command_window_unmaximize,
-		command_window_minimize, command_window_is_maximized, command_window_is_minimized,
-		command_window_is_fullscreen, command_window_set_fullscreen, command_window_inner_size,
-		command_window_outer_size, command_window_outer_position, command_window_scale_factor,
-		command_window_available_monitors, command_window_primary_monitor,
+		command_printing_export_pdf, command_process_info, command_window_set_title,
+		command_window_show, command_window_hide, command_window_focus, command_window_is_focused,
+		command_window_set_size, command_window_set_position, command_window_maximize,
+		command_window_unmaximize, command_window_minimize, command_window_is_maximized,
+		command_window_is_minimized, command_window_is_fullscreen, command_window_set_fullscreen,
+		command_window_inner_size, command_window_outer_size, command_window_outer_position,
+		command_window_scale_factor, command_window_available_monitors, command_window_primary_monitor,
 		command_window_open_devtools, command_window_gdk_backend, command_window_close]
 	payloads := ['a.txt', 'a.txt\nx', '', 'a.txt', 'd', 'a.txt', 'a.txt\nb.txt', 'a.txt',
 		'{"path":"a.txt","data_b64":""}', 'hello', '', 'theme', 'theme\ndark', 'theme', 'theme',
 		'', '', '', 'https://example.com/', '{"method":"POST","url":"https://example.com/"}', '',
-		'{}', '', '{}', '{"state":"s"}', '', '', '{}', '{"output_path":"a.pdf"}', '', '', '', '',
-		'', '{"width":800,"height":600}', '{"x":0,"y":0}', '', '', '', '', '', '', '{"fullscreen":true}',
-		'', '', '', '', '', '', '', '', '']
+		'{}', '', '{}', '{"state":"s"}', '', '', '{}', '{"output_path":"a.pdf"}', '', '{"title":"x"}',
+		'', '', '', '', '{"width":800,"height":600}', '{"x":0,"y":0}', '', '', '', '', '', '',
+		'{"fullscreen":true}', '', '', '', '', '', '', '', '', '']
 	for i, command in commands {
 		payload := payloads[i]
 		router.dispatch(ipc.new_message('1', command, payload)) or {
@@ -456,6 +456,7 @@ fn test_i18n_locale_uses_environment() {
 @[heap]
 struct MockWindowHost {
 mut:
+	title         string
 	shown         bool
 	focused       bool
 	maximized     bool
@@ -468,6 +469,10 @@ mut:
 	x             int = 100
 	y             int = 80
 	scale         f64 = 2.0
+}
+
+fn (mut m MockWindowHost) set_window_title(_id int, title string) ! {
+	m.title = title
 }
 
 fn (mut m MockWindowHost) show_window(_id int) ! {
@@ -580,7 +585,7 @@ fn (mut m MockWindowHost) close_window(_id int) ! {
 	m.closed = true
 }
 
-// test_window_adapters_granted_and_denied covers all 22 window.* IPC commands.
+// test_window_adapters_granted_and_denied covers all 23 window.* IPC commands.
 fn test_window_adapters_granted_and_denied() {
 	root := make_test_root('window_cmds')
 	defer { os.rmdir_all(root) or {} }
@@ -608,6 +613,13 @@ fn test_window_adapters_granted_and_denied() {
 	ads.set_window_host(host)
 	mut router := ipc.new_router()
 	ads.register_with_specs(mut router)!
+	assert router.dispatch(ipc.new_message('w0', command_window_set_title, '{"window_id":0,"title":"Dez Studio"}'))! == 'ok'
+	assert host.title == 'Dez Studio'
+	mut empty_title_failed := false
+	router.dispatch(ipc.new_message('w0b', command_window_set_title, '{"title":""}')) or {
+		empty_title_failed = true
+	}
+	assert empty_title_failed
 	assert router.dispatch(ipc.new_message('w1', command_window_show, ''))! == 'ok'
 	assert host.shown
 	assert router.dispatch(ipc.new_message('w2', command_window_focus, ''))! == 'ok'
@@ -792,6 +804,35 @@ fn test_dez_track_bdf_adapters() {
 		'root': 'AppData'
 		'path': 'copy.bin'
 	})))! == 'alpha'
+
+	// invokeBinary BinaryEnvelope with top-level root/path and nested args metadata
+	env_b64 := base64.encode('binary-meta-ok'.bytes())
+	assert router.dispatch(ipc.new_message('f9b', command_fs_write_bytes, json2.encode({
+		'id':          json2.Any('bin-1')
+		'mime_type':   json2.Any('application/octet-stream')
+		'total_bytes': json2.Any(14)
+		'data_b64':    json2.Any(env_b64)
+		'args':        json2.Any({
+			'root': json2.Any('AppData')
+			'path': json2.Any('nested-meta.bin')
+		})
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('f9c', command_fs_read, json2.encode({
+		'root': 'AppData'
+		'path': 'nested-meta.bin'
+	})))! == 'binary-meta-ok'
+	assert router.dispatch(ipc.new_message('f9d', command_fs_write_bytes, json2.encode({
+		'id':          json2.Any('bin-2')
+		'mime_type':   json2.Any('application/octet-stream')
+		'total_bytes': json2.Any(14)
+		'data_b64':    json2.Any(env_b64)
+		'root':        json2.Any('AppData')
+		'path':        json2.Any('flat-meta.bin')
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('f9e', command_fs_read, json2.encode({
+		'root': 'AppData'
+		'path': 'flat-meta.bin'
+	})))! == 'binary-meta-ok'
 
 	export_dst := os.join_path(export_dir, 'exported.txt')
 	gr.grant(capabilities.GrantRequest{

@@ -141,10 +141,25 @@ fn test_bridge_script_exposes_resolve_hooks() {
 	assert script.contains('return promise;')
 }
 
-// test_bridge_emit_script_matches_menu_action_convention checks JSON encoding.
+// test_bridge_emit_script_matches_menu_action_convention checks structured JSON
+// delivery without double-encoding and safe fallback for plain strings.
 fn test_bridge_emit_script_matches_menu_action_convention() {
 	script := bridge_emit_script('menu:action', '{"id":"save"}')
-	assert script == 'window.__vulpi__ && window.__vulpi__.emit("menu:action", "{\\"id\\":\\"save\\"}");'
+	assert script == 'window.__vulpi__ && window.__vulpi__.emit("menu:action", {"id":"save"});'
+	plain := bridge_emit_script('menu:action', 'save')
+	assert plain == 'window.__vulpi__ && window.__vulpi__.emit("menu:action", "save");'
+}
+
+// test_bridge_emit_script_channel_frame_shape verifies exact emitted JS payload
+// shape for ChannelFrame objects and rejects trailing JS injection tokens.
+fn test_bridge_emit_script_channel_frame_shape() {
+	frame_json := '{"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","seq":1,"payload":{"kind":"chunk","data_b64":"aGk="}}'
+	script := bridge_emit_script('channel:stream-1:data', frame_json)
+	assert script == 'window.__vulpi__ && window.__vulpi__.emit("channel:stream-1:data", {"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"data_b64":"aGk=","kind":"chunk"},"seq":1});'
+
+	// Trailing JS code must not decode as raw JSON; it falls back to a safe string literal.
+	injected := bridge_emit_script('channel:stream-1:data', '{"a":1};alert(1)')
+	assert injected == 'window.__vulpi__ && window.__vulpi__.emit("channel:stream-1:data", "{\\"a\\":1};alert(1)");'
 }
 
 // test_bridge_rejects_oversized_payload_before_json_decode checks max_payload_bytes.

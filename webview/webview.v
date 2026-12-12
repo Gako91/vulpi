@@ -129,8 +129,10 @@ pub:
 //     and `AbortSignal`). `_resolve(id, result)` and `_reject(id, message)`
 //     settle pending promises.
 //   - `cancel(id)` sends `ipc.cancel` for an in-flight request or channel.
-//   - `invokeBinary(command, bytes, mimeType)` encodes binary payloads into
-//     a `BinaryEnvelope` and invokes `command`.
+//   - `invokeBinary(command, bytes, mimeType, options)` encodes binary
+//     payloads into a `BinaryEnvelope` (preserving optional `args` / `meta`
+//     / `headers['X-Vulpi-Args']` / JSON `requestId` metadata, or a 3rd-arg
+//     metadata object) and invokes `command`.
 //   - `listen(event, callback)` registers a listener and returns a cleanup fn.
 //   - `listenChannel(id, handlers)` subscribes to `channel:<id>:{data,end,error}`.
 //   - `emit(event, payload)` dispatches events to listeners (used by both
@@ -232,17 +234,60 @@ pub const bridge_script_source = '(function () {
     }
     return btoa(binary);
   }
-  function invokeBinary(command, bytes, mimeType) {
+  function invokeBinary(command, bytes, mimeType, options) {
     var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var resolvedMime = "application/octet-stream";
+    var opts = options && typeof options === "object" ? options : {};
+    var meta = null;
+    if (typeof mimeType === "string" && mimeType.length > 0) {
+      resolvedMime = mimeType;
+    } else if (mimeType && typeof mimeType === "object") {
+      if (mimeType.args && typeof mimeType.args === "object") {
+        meta = mimeType.args;
+        opts = mimeType;
+      } else {
+        meta = mimeType;
+      }
+      if (typeof mimeType.mimeType === "string" && mimeType.mimeType.length > 0) {
+        resolvedMime = mimeType.mimeType;
+      }
+    }
+    if (!meta && opts.args && typeof opts.args === "object") {
+      meta = opts.args;
+    } else if (!meta && opts.meta && typeof opts.meta === "object") {
+      meta = opts.meta;
+    } else if (!meta && opts.headers && typeof opts.headers["X-Vulpi-Args"] === "string") {
+      try {
+        meta = JSON.parse(opts.headers["X-Vulpi-Args"]);
+      } catch (_e) {
+        meta = null;
+      }
+    } else if (!meta && typeof opts.requestId === "string" && opts.requestId.trim().charAt(0) === "{") {
+      try {
+        meta = JSON.parse(opts.requestId);
+      } catch (_e) {
+        meta = null;
+      }
+    }
     nextId += 1;
     var binId = "bin-" + Date.now().toString(36) + "-" + nextId.toString(36);
-    var envelope = JSON.stringify({
+    var envelopeObj = {
       id: binId,
-      mime_type: mimeType || "application/octet-stream",
+      mime_type: resolvedMime,
       total_bytes: arr.length,
       data_b64: toBase64(arr)
-    });
-    return invoke(command, envelope);
+    };
+    if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+      for (var k in meta) {
+        if (Object.prototype.hasOwnProperty.call(meta, k) && !(k in envelopeObj)) {
+          envelopeObj[k] = meta[k];
+        }
+      }
+      envelopeObj.args = meta;
+    } else if (meta !== null) {
+      envelopeObj.args = meta;
+    }
+    return invoke(command, JSON.stringify(envelopeObj), opts);
   }
   function _resolve(id, result) {
     var entry = pending[id];
@@ -447,6 +492,8 @@ pub interface EventEmitterHost {
 // support runtime window visibility, focus, bounds, maximize/minimize,
 // fullscreen, and DPI scale control.
 pub interface WindowControlHost {
+	// set_title sets the native window title.
+	set_title(title string) !
 	// show displays the window.
 	show() !
 	// hide hides the window.
@@ -831,6 +878,11 @@ pub fn emit_event(view WebView, event string, payload_json string) ! {
 		}
 	}
 	view.eval(bridge_emit_script(event, payload_json))!
+}
+
+// set_view_title updates the native window title for `view`.
+pub fn set_view_title(view WebView, title string) ! {
+	view.set_title(title)!
 }
 
 // show_view displays the native window behind `view`.

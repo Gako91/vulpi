@@ -11,6 +11,7 @@ import vulpi.ipc
 import vulpi.plugins.adapters
 import vulpi.webview
 import vulpi.window
+import x.json2
 
 // WebviewBackendConfig configures a `WebviewBackend` runtime host.
 pub struct WebviewBackendConfig {
@@ -94,6 +95,7 @@ mut:
 	bound_adapters []adapters.Adapters
 	cleanup_hooks  []CleanupHook
 	next_id        int = 1
+	channel_seqs   map[string]u64
 	views          map[int]webview.WebView
 	windows        map[int]window.Window
 }
@@ -351,16 +353,79 @@ pub fn (mut b WebviewBackend) emit_all(event string, payload_json string) ! {
 	}
 }
 
+// format_channel_frame_json builds a structured JSON `ChannelFrame` object
+// (`{ channel_id, event, kind, seq, payload }`) whose `payload` preserves
+// structured JSON values directly (objects/arrays/booleans/numbers/null)
+// instead of double-encoding JSON into a nested string.
+pub fn format_channel_frame_json(channel_id string, kind ipc.ChannelEventKind, seq u64, payload_json string) string {
+	event_name := ipc.channel_event_name(channel_id, kind)
+	kind_str := match kind {
+		.data { 'data' }
+		.end { 'end' }
+		.error { 'error' }
+		.ack { 'ack' }
+	}
+	trimmed := payload_json.trim_space()
+	if trimmed != '' {
+		if any_val := json2.decode[json2.Any](trimmed) {
+			if any_val is map[string]json2.Any {
+				mut m := any_val.as_map().clone()
+				has_frame := ('channel_id' in m) && ('kind' in m)
+					&& (('payload' in m) || ('data' in m) || ('error' in m))
+				if has_frame {
+					if 'event' !in m || m['event'] or { json2.Any('') }.str() == '' {
+						m['event'] = json2.Any(event_name)
+					}
+					if p := m['payload'] {
+						if p is string {
+							p_trim := p.trim_space()
+							if p_trim.starts_with('{') || p_trim.starts_with('[') {
+								if nested := json2.decode[json2.Any](p_trim) {
+									m['payload'] = nested
+								}
+							}
+						}
+					}
+					return json2.Any(m).json_str()
+				}
+			}
+			mut frame := map[string]json2.Any{}
+			frame['channel_id'] = json2.Any(channel_id)
+			frame['event'] = json2.Any(event_name)
+			frame['kind'] = json2.Any(kind_str)
+			frame['seq'] = json2.Any(i64(seq))
+			frame['payload'] = any_val
+			return json2.Any(frame).json_str()
+		}
+	}
+	mut frame := map[string]json2.Any{}
+	frame['channel_id'] = json2.Any(channel_id)
+	frame['event'] = json2.Any(event_name)
+	frame['kind'] = json2.Any(kind_str)
+	frame['seq'] = json2.Any(i64(seq))
+	frame['payload'] = if trimmed == '' {
+		json2.Any(json2.null)
+	} else {
+		json2.Any(payload_json)
+	}
+	return json2.Any(frame).json_str()
+}
+
 // emit_channel pushes a streaming `ipc.Channel` event (`channel:<id>:<kind>`)
-// to `window_id` (`0` = primary window) safely onto the UI main thread via
-// `webview.dispatch_main`.
+// carrying a structured `ChannelFrame` object to `window_id` (`0` = primary window)
+// safely onto the UI main thread via `webview.dispatch_main`.
 pub fn (mut b WebviewBackend) emit_channel(window_id int, channel_id string, kind ipc.ChannelEventKind, payload_json string) ! {
 	if channel_id.trim_space() == '' {
 		return error('vulpi.runtime: emit_channel requires a non-empty channel_id')
 	}
 	target_id := b.resolve_window_id(window_id)!
+	b.mu.lock()
+	next_seq := (b.channel_seqs[channel_id] or { u64(0) }) + 1
+	b.channel_seqs[channel_id] = next_seq
+	b.mu.unlock()
 	event_name := ipc.channel_event_name(channel_id, kind)
-	b.emit_event(target_id, event_name, payload_json)!
+	frame_json := format_channel_frame_json(channel_id, kind, next_seq, payload_json)
+	b.emit_event(target_id, event_name, frame_json)!
 }
 
 // emit_channel_data pushes a `channel:<id>:data` payload to `window_id` on the UI thread.
@@ -596,6 +661,11 @@ pub fn (mut b WebviewBackend) install_content_rules(window_id int, rules_json st
 struct WebviewWindowHost {
 mut:
 	backend &WebviewBackend
+}
+
+fn (mut h WebviewWindowHost) set_window_title(id int, title string) ! {
+	target_id := h.backend.resolve_window_id(id)!
+	h.backend.set_title(target_id, title)!
 }
 
 fn (mut h WebviewWindowHost) show_window(id int) ! {
