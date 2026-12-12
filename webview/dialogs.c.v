@@ -12,11 +12,11 @@ $if linux {
 }
 
 $if linux || darwin || windows {
-	fn C.vulpi_dialog_pick(kind int, title &char, status &int) &char
+	fn C.vulpi_dialog_pick(kind int, title &char, status &i32) &char
 	fn C.vulpi_dialog_free(text &char)
 
 	fn native_pick_path(opts DialogOptions) !DialogResult {
-		mut status := -1
+		mut status := i32(-1)
 		unsafe {
 			text := C.vulpi_dialog_pick(int(opts.kind), opts.title.str, &status)
 			if text != nil {

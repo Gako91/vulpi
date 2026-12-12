@@ -14,7 +14,7 @@ $if linux {
 
 $if linux || darwin || windows {
 	fn C.vulpi_credential_set(app &char, key &char, value &char) int
-	fn C.vulpi_credential_get(app &char, key &char, status &int) &char
+	fn C.vulpi_credential_get(app &char, key &char, status &i32) &char
 	fn C.vulpi_credential_delete(app &char, key &char) int
 	fn C.vulpi_credential_free(value &char)
 
@@ -25,7 +25,7 @@ $if linux || darwin || windows {
 	}
 
 	fn native_credential_get(app string, key string) !CredentialValue {
-		mut status := -1
+		mut status := i32(-1)
 		unsafe {
 			value := C.vulpi_credential_get(app.str, key.str, &status)
 			if value != nil {
