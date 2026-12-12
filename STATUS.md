@@ -10,6 +10,7 @@ Maturity scale: 1 Not started 2 Designed 3 Implemented 4 Unit tested 5 Integrati
 | plugins/updater/bundler | 4 | v test per module (bin/test); fs/log/osinfo/storage/i18n/http + IPC adapters capability-checked; bundler materializes a Linux bundle (binary + desktop entry + icon) from a validated config, plus Windows/macOS bundle plans and materializers and DEB staging (control + layout only, no built .deb) at level 4; signed updater Ed25519 verification implemented in ADR 0008 at level 4 (unit tested: RFC 8032 known-answer, sign/verify round trip, tamper/unknown-key/wrong-channel/downgrade rejection); signing custody and release signing step still external, not in this repo |
 | Module layout | 5 | Root v.mod `vulpi`; modules at repo root; `v install --git` + scratch consumer verified locally and in PR #1 verification |
 | CLI doctor/info/capabilities/build/dev/check/bundle | 4 | unit tests + doctor --json run; shipped in release tarballs |
+| Mobile (Android/iOS) | 2 | ADR 0009 designed only: V 0.5.3 emits C for `-os android`/`-os ios` but linking fails on this host (no NDK/SDK/Xcode); no backend code, APK/AAB/IPA, or device verification |
 | Create Vlang App template | 5 | cva-templates PRs #132, #134, #135 merged; template pins Vulpi v0.8.0 in v.mod and drives the real vulpi.runtime (MockBackend headless); scaffold matrix incl. template-vulpi cell passes |
 | JS SDK | 4 | vulpi-apps/js, 36 node tests, CI green; typed clients fs/log/os/storage/i18n/http plus Channel/createChannel; bridge dispatch live-verified on Linux and Windows |
 
