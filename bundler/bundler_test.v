@@ -1,5 +1,7 @@
 module bundler
 
+import os
+
 // valid_config returns a well-formed package configuration.
 fn valid_config() PackageConfig {
 	return PackageConfig{
@@ -160,6 +162,74 @@ fn test_bundle_plan_without_icon() {
 	}
 	plan := cfg.bundle_plan()!
 	assert plan == ['bin/tool', 'share/applications/tool.desktop']
+}
+
+// test_materialize_bundle_writes_files covers the happy path:
+// binary copied byte-for-byte and made executable, desktop entry
+// written, icon copied.
+fn test_materialize_bundle_writes_files() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-happy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'binary-bytes')!
+	os.write_file(os.join_path(src, 'assets', 'my-app.png'), 'icon-bytes')!
+	cfg := valid_config()
+	written := cfg.materialize_bundle(src, out)!
+	assert written == cfg.bundle_plan()!
+	bin_out := os.join_path(out, 'bin', 'my-app')
+	assert os.read_file(bin_out)! == 'binary-bytes'
+	assert os.is_executable(bin_out)
+	desktop := os.read_file(os.join_path(out, 'share', 'applications', 'my-app.desktop'))!
+	assert desktop == cfg.desktop_entry()!
+	assert os.read_file(os.join_path(out, 'share', 'icons', 'hicolor', '256x256', 'apps',
+		'my-app.png'))! == 'icon-bytes'
+}
+
+// test_materialize_bundle_missing_binary covers the denial path:
+// a missing binary source errors and leaves no desktop file.
+fn test_materialize_bundle_missing_binary() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-missing')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(src)!
+	cfg := valid_config()
+	cfg.materialize_bundle(src, out) or {
+		assert err.msg().contains('does not exist')
+		assert !os.exists(os.join_path(out, 'share', 'applications', 'my-app.desktop'))
+		return
+	}
+	assert false, 'expected missing binary to be denied'
+}
+
+// test_materialize_bundle_rejects_invalid_config covers that an
+// invalid configuration creates nothing.
+fn test_materialize_bundle_rejects_invalid_config() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-invalid')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	out := os.join_path(root, 'out')
+	cfg := PackageConfig{
+		name:    'app'
+		version: '1.0.0'
+		binary:  '/usr/bin/app'
+	}
+	cfg.materialize_bundle(root, out) or {
+		assert !os.exists(out)
+		return
+	}
+	assert false, 'expected invalid config to be denied'
 }
 
 // test_bundle_plan_rejects_invalid_config covers validation
