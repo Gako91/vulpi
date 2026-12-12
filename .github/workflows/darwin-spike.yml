@@ -1,0 +1,246 @@
+name: Darwin Spike (ADR 0006 Step 0)
+
+# Manual spike only. This is never a PR/push gate: it answers the
+# ADR 0006 Step 0 question of whether V's generated translation unit
+# on macOS can compile a textually included Objective-C shim, and
+# whether the plain-C objc/runtime.h fallback works instead.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    name: darwin textual-include spike
+    runs-on: macos-15
+    env:
+      VJOBS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version: 'master'
+          check-latest: true
+          stable: false
+
+      - name: Record toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          SPIKE_DIR="${RUNNER_TEMP}/darwin-spike"
+          mkdir -p "${SPIKE_DIR}"
+          {
+            echo "== sw_vers =="
+            sw_vers || true
+            echo "== clang =="
+            clang --version || true
+            echo "== v =="
+            v --version || true
+            echo "VJOBS=${VJOBS}"
+          } 2>&1 | tee "${SPIKE_DIR}/toolchain.log"
+
+      - name: Probe 1 - textual Objective-C shim (.m content)
+        shell: bash
+        run: |
+          set +e
+          SPIKE_DIR="${RUNNER_TEMP}/darwin-spike"
+          PROBE="${SPIKE_DIR}/probe_objc"
+          mkdir -p "${PROBE}"
+          VERDICT_FILE="${SPIKE_DIR}/verdicts.txt"
+          touch "${VERDICT_FILE}"
+
+          cat > "${PROBE}/v.mod" <<'EOF'
+          Module {
+          	name: 'probe_objc'
+          	description: 'ADR 0006 Step 0 spike: textual Objective-C include in V TU'
+          	version: '0.0.0'
+          	license: 'MIT'
+          	dependencies: []
+          }
+          EOF
+
+          cat > "${PROBE}/spike_objc_shim.m" <<'EOF'
+          #import <Foundation/Foundation.h>
+
+          int spike_objc_len(const char *s) {
+          	NSString *str = [NSString stringWithUTF8String:s];
+          	if (str == nil) {
+          		return -1;
+          	}
+          	return (int)[str length];
+          }
+          EOF
+
+          cat > "${PROBE}/shim.c.v" <<'EOF'
+          module main
+
+          #flag darwin -framework Foundation
+          #include "@VMODROOT/spike_objc_shim.m"
+
+          fn C.spike_objc_len(s &char) int
+          EOF
+
+          cat > "${PROBE}/main.v" <<'EOF'
+          module main
+
+          fn main() {
+          	n := C.spike_objc_len('hello'.str)
+          	println('spike_objc_len=${n}')
+          	if n != 5 {
+          		eprintln('FAIL: expected 5, got ${n}')
+          		exit(1)
+          	}
+          	println('SPIKE_OBJC_OK')
+          }
+          EOF
+
+          echo "== build probe_objc ==" | tee "${PROBE}/build.log"
+          (cd "${PROBE}" && v -o spike_objc . ) >> "${PROBE}/build.log" 2>&1
+          BUILD_RC=$?
+          cat "${PROBE}/build.log"
+          RUN_RC=1
+          OUT=""
+          if [ "${BUILD_RC}" -eq 0 ]; then
+          	OUT="$("${PROBE}/spike_objc" 2>&1)"
+          	RUN_RC=$?
+          	echo "${OUT}" | tee "${PROBE}/run.log"
+          else
+          	echo "build failed rc=${BUILD_RC}; run skipped" | tee "${PROBE}/run.log"
+          fi
+          if [ "${BUILD_RC}" -eq 0 ] && [ "${RUN_RC}" -eq 0 ] && echo "${OUT}" | grep -qF 'SPIKE_OBJC_OK' && echo "${OUT}" | grep -qF 'spike_objc_len=5'; then
+          	echo "objc: PASS" >> "${VERDICT_FILE}"
+          else
+          	echo "objc: FAIL (build_rc=${BUILD_RC} run_rc=${RUN_RC})" >> "${VERDICT_FILE}"
+          fi
+          # Deliberately do not fail this step: the fallback probe must still run.
+          exit 0
+
+      - name: Probe 2 - plain-C fallback (objc/runtime.h, objc_msgSend)
+        shell: bash
+        run: |
+          set +e
+          SPIKE_DIR="${RUNNER_TEMP}/darwin-spike"
+          PROBE="${SPIKE_DIR}/probe_plainc"
+          mkdir -p "${PROBE}"
+          VERDICT_FILE="${SPIKE_DIR}/verdicts.txt"
+          touch "${VERDICT_FILE}"
+
+          cat > "${PROBE}/v.mod" <<'EOF'
+          Module {
+          	name: 'probe_plainc'
+          	description: 'ADR 0006 Step 0 spike: plain-C objc runtime fallback'
+          	version: '0.0.0'
+          	license: 'MIT'
+          	dependencies: []
+          }
+          EOF
+
+          cat > "${PROBE}/spike_plain_shim.c" <<'EOF'
+          #include <objc/runtime.h>
+          #include <objc/message.h>
+
+          int spike_plain_len(const char *s) {
+          	void *cls = (void *)objc_getClass("NSString");
+          	if (cls == 0) {
+          		return -1;
+          	}
+          	void *str = ((void *(*)(void *, void *, const char *))objc_msgSend)(
+          		cls, (void *)sel_registerName("stringWithUTF8String:"), s);
+          	if (str == 0) {
+          		return -1;
+          	}
+          	unsigned long len = ((unsigned long (*)(void *, void *))objc_msgSend)(
+          		str, (void *)sel_registerName("length"));
+          	return (int)len;
+          }
+          EOF
+
+          cat > "${PROBE}/shim.c.v" <<'EOF'
+          module main
+
+          #flag darwin -framework Foundation
+          #include "@VMODROOT/spike_plain_shim.c"
+
+          fn C.spike_plain_len(s &char) int
+          EOF
+
+          cat > "${PROBE}/main.v" <<'EOF'
+          module main
+
+          fn main() {
+          	n := C.spike_plain_len('hello'.str)
+          	println('spike_plain_len=${n}')
+          	if n != 5 {
+          		eprintln('FAIL: expected 5, got ${n}')
+          		exit(1)
+          	}
+          	println('SPIKE_PLAINC_OK')
+          }
+          EOF
+
+          echo "== build probe_plainc ==" | tee "${PROBE}/build.log"
+          (cd "${PROBE}" && v -o spike_plainc . ) >> "${PROBE}/build.log" 2>&1
+          BUILD_RC=$?
+          cat "${PROBE}/build.log"
+          RUN_RC=1
+          OUT=""
+          if [ "${BUILD_RC}" -eq 0 ]; then
+          	OUT="$("${PROBE}/spike_plainc" 2>&1)"
+          	RUN_RC=$?
+          	echo "${OUT}" | tee "${PROBE}/run.log"
+          else
+          	echo "build failed rc=${BUILD_RC}; run skipped" | tee "${PROBE}/run.log"
+          fi
+          if [ "${BUILD_RC}" -eq 0 ] && [ "${RUN_RC}" -eq 0 ] && echo "${OUT}" | grep -qF 'SPIKE_PLAINC_OK' && echo "${OUT}" | grep -qF 'spike_plain_len=5'; then
+          	echo "plainc: PASS" >> "${VERDICT_FILE}"
+          else
+          	echo "plainc: FAIL (build_rc=${BUILD_RC} run_rc=${RUN_RC})" >> "${VERDICT_FILE}"
+          fi
+          # Deliberately do not fail this step: verdicts are reported below.
+          exit 0
+
+      - name: Verdict (step summary)
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          SPIKE_DIR="${RUNNER_TEMP}/darwin-spike"
+          VERDICT_FILE="${SPIKE_DIR}/verdicts.txt"
+          OBJC_VERDICT="UNKNOWN (probe did not report)"
+          PLAINC_VERDICT="UNKNOWN (probe did not report)"
+          if [ -f "${VERDICT_FILE}" ]; then
+          	if grep -q '^objc: PASS' "${VERDICT_FILE}"; then OBJC_VERDICT="PASS"; elif grep -q '^objc: FAIL' "${VERDICT_FILE}"; then OBJC_VERDICT="FAIL"; fi
+          	if grep -q '^plainc: PASS' "${VERDICT_FILE}"; then PLAINC_VERDICT="PASS"; elif grep -q '^plainc: FAIL' "${VERDICT_FILE}"; then PLAINC_VERDICT="FAIL"; fi
+          fi
+          {
+          	echo "## ADR 0006 Step 0 — Darwin textual-include spike"
+          	echo ""
+          	echo "- Objective-C textual include (\`.m\` via \`@VMODROOT\`, \`#flag darwin -framework Foundation\`): **${OBJC_VERDICT}**"
+          	echo "- Plain-C fallback (\`objc/runtime.h\` + typed \`objc_msgSend\` cast): **${PLAINC_VERDICT}**"
+          	echo ""
+          	if [ "${OBJC_VERDICT}" = "PASS" ]; then
+          		echo "Verdict: write the WKWebView shim in real Objective-C (ADR 0006 preferred path)."
+          	elif [ "${PLAINC_VERDICT}" = "PASS" ]; then
+          		echo "Verdict: Objective-C textual include does not work; write the same C ABI in plain C over objc/runtime.h."
+          	else
+          		echo "Verdict: neither variant worked; inspect the uploaded probe sources and build logs."
+          	fi
+          } | tee -a "${GITHUB_STEP_SUMMARY}" | tee "${SPIKE_DIR}/summary.md"
+          cat "${VERDICT_FILE}" 2>/dev/null || true
+          # Fail the job only when neither variant works, so a red run
+          # unambiguously means the spike found no viable path.
+          if [ "${OBJC_VERDICT}" != "PASS" ] && [ "${PLAINC_VERDICT}" != "PASS" ]; then
+          	echo "Neither probe passed" >&2
+          	exit 1
+          fi
+          exit 0
+
+      - name: Upload probe sources and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-spike-probes
+          path: ${{ runner.temp }}/darwin-spike/
+          if-no-files-found: warn
+          retention-days: 14
