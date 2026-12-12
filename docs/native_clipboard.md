@@ -3,7 +3,7 @@
 The trusted host can write and read UTF-8 plain text using the system
 clipboard:
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {

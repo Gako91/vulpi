@@ -5,12 +5,13 @@
 #include <string.h>
 
 static char *vulpi_clipboard_copy(const char *text, int limit, int *status) {
-    if (!text) return NULL;
-    size_t len = strlen(text);
-    if (len > (size_t)limit) return NULL;
-    char *out = (char *)malloc(len + 1);
+    if (!text || limit < 0) return NULL;
+    size_t max_len = (size_t)limit;
+    size_t len = strnlen(text, max_len + 1);
+    if (len > max_len) return NULL;
+    char *out = (char *)calloc(len + 1, 1);
     if (out) {
-        memcpy(out, text, len + 1);
+        for (size_t i = 0; i <= len; ++i) out[i] = text[i];
         *status = 1;
     }
     return out;
@@ -40,7 +41,7 @@ static char *vulpi_clipboard_read(int limit, int *status) {
                 int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
                     wide, -1, NULL, 0, NULL, NULL);
                 if (n > 0 && n - 1 <= limit) {
-                    out = (char *)malloc((size_t)n);
+                    out = (char *)calloc((size_t)n, 1);
                     if (out && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
                         wide, -1, out, n, NULL, NULL)) {
                         free(out); out = NULL;
