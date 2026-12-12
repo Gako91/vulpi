@@ -333,11 +333,13 @@ struct FsReadBytesInput {
 }
 
 struct FsWriteBytesV2Input {
-	root       string
-	path       string
-	data_b64   string
-	binary_url string
-	binary_id  string
+mut:
+	root        string
+	path        string
+	data_b64    string
+	binary_url  string
+	binary_id   string
+	total_bytes int = -1
 }
 
 struct BinaryUrlPayload {
@@ -756,11 +758,89 @@ fn (a Adapters) handle_fs_read_bytes_v2(msg ipc.Message) !string {
 	})
 }
 
-// handle_fs_write_bytes_v2 supports multi-root JSON, Base64, and `BinaryStore` (`vulpi://ipc-bin/`).
-fn (a Adapters) handle_fs_write_bytes_v2(msg ipc.Message) !string {
-	inp := json2.decode[FsWriteBytesV2Input](msg.payload) or {
+// merge_fs_write_meta_map merges optional metadata fields (`root`, `path`,
+// `data_b64`, `binary_url`, `binary_id`) from a map into `inp` without
+// overwriting already-populated values.
+fn merge_fs_write_meta_map(mut inp FsWriteBytesV2Input, m map[string]json2.Any) {
+	if inp.root == '' {
+		if v := m['root'] {
+			if v is string {
+				inp.root = v
+			}
+		}
+	}
+	if inp.path == '' {
+		if v := m['path'] {
+			if v is string {
+				inp.path = v
+			}
+		}
+	}
+	if inp.data_b64 == '' {
+		if v := m['data_b64'] {
+			if v is string {
+				inp.data_b64 = v
+			}
+		}
+	}
+	if inp.binary_url == '' {
+		if v := m['binary_url'] {
+			if v is string {
+				inp.binary_url = v
+			}
+		}
+	}
+	if inp.binary_id == '' {
+		if v := m['binary_id'] {
+			if v is string {
+				inp.binary_id = v
+			}
+		}
+	}
+}
+
+// decode_fs_write_bytes_v2_input decodes both flat `fs.write_bytes` JSON payloads
+// (`{ root, path, data_b64 | binary_url }`) and `invokeBinary` `BinaryEnvelope`
+// payloads carrying metadata in top-level fields or nested `args` / `meta` / `metadata`.
+fn decode_fs_write_bytes_v2_input(payload string) !FsWriteBytesV2Input {
+	any_val := json2.decode[json2.Any](payload) or {
 		return error('vulpi.plugins.adapters: invalid fs.write_bytes JSON: ${err.msg()}')
 	}
+	if any_val !is map[string]json2.Any {
+		return error('vulpi.plugins.adapters: invalid fs.write_bytes JSON: expected object')
+	}
+	obj := any_val.as_map()
+	mut inp := FsWriteBytesV2Input{}
+	merge_fs_write_meta_map(mut inp, obj)
+	if tb := obj['total_bytes'] {
+		if tb is int {
+			inp.total_bytes = tb
+		} else if tb is i64 {
+			inp.total_bytes = int(tb)
+		}
+	}
+	for meta_key in ['args', 'meta', 'metadata'] {
+		if meta_val := obj[meta_key] {
+			if meta_val is map[string]json2.Any {
+				merge_fs_write_meta_map(mut inp, meta_val.as_map())
+			} else if meta_val is string {
+				trimmed := meta_val.trim_space()
+				if trimmed.starts_with('{') {
+					nested := json2.decode[json2.Any](trimmed) or { continue }
+					if nested is map[string]json2.Any {
+						merge_fs_write_meta_map(mut inp, nested.as_map())
+					}
+				}
+			}
+		}
+	}
+	return inp
+}
+
+// handle_fs_write_bytes_v2 supports multi-root JSON, `invokeBinary` metadata
+// (`args` / `meta` / top-level `BinaryEnvelope`), Base64, and `BinaryStore` (`vulpi://ipc-bin/`).
+fn (a Adapters) handle_fs_write_bytes_v2(msg ipc.Message) !string {
+	inp := decode_fs_write_bytes_v2_input(msg.payload)!
 	if inp.path.trim_space() == '' {
 		return error('vulpi.plugins.adapters: fs.write_bytes path must not be empty')
 	}
@@ -783,6 +863,9 @@ fn (a Adapters) handle_fs_write_bytes_v2(msg ipc.Message) !string {
 	} else if inp.data_b64 != '' {
 		raw = base64.decode_strict(inp.data_b64) or {
 			return error('vulpi.plugins.adapters: invalid base64 in fs.write_bytes: ${err.msg()}')
+		}
+		if inp.total_bytes >= 0 && raw.len != inp.total_bytes {
+			return error('vulpi.plugins.adapters: fs.write_bytes byte length mismatch (${raw.len} != ${inp.total_bytes})')
 		}
 	}
 	scoped.write_bytes_atomic(rel, raw, 0o600)!
