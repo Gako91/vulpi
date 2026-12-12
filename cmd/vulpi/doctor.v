@@ -1,7 +1,6 @@
 module main
 
 import os
-import vulpi.webview
 
 // Check is one doctor check result.
 pub struct Check {
@@ -68,10 +67,39 @@ fn check_tool(name string, tool string, version_args []string, optional bool) Ch
 	}
 }
 
+// resolve_linux_display_backend resolves the effective Linux display backend
+// from `XDG_SESSION_TYPE`, `GDK_BACKEND`, `WAYLAND_DISPLAY`, and `DISPLAY`
+// without pulling GTK/WebKitGTK C headers into the standalone CLI binary.
+fn resolve_linux_display_backend(session_type string, gdk_backend string, wayland_display string, display string) string {
+	st := session_type.trim_space().to_lower()
+	gdk := gdk_backend.trim_space().to_lower()
+	has_wayland := wayland_display.trim_space() != ''
+	has_x11 := display.trim_space() != ''
+	if gdk == 'x11' && has_x11 {
+		if has_wayland || st == 'wayland' {
+			return 'xwayland'
+		}
+		return 'x11'
+	}
+	if gdk == 'wayland' && has_wayland {
+		return 'wayland'
+	}
+	if has_wayland {
+		return 'wayland'
+	}
+	if has_x11 {
+		if st == 'wayland' {
+			return 'xwayland'
+		}
+		return 'x11'
+	}
+	return 'unknown'
+}
+
 // linux_display_check_from_env evaluates Wayland and X11 display availability
 // from explicit session environment values.
 pub fn linux_display_check_from_env(session_type string, gdk_backend string, wayland_display string, display string) Check {
-	backend := webview.resolve_linux_display_backend(session_type, gdk_backend, wayland_display,
+	backend := resolve_linux_display_backend(session_type, gdk_backend, wayland_display,
 		display)
 	has_wl := wayland_display.trim_space() != ''
 	has_x11 := display.trim_space() != ''
@@ -133,13 +161,16 @@ pub fn run_doctor() []Check {
 				'webkit2gtk-4.1 not found by pkg-config'
 			}
 		}
-		session := webview.detect_linux_session()
-		checks << linux_display_check_from_env(session.session_type, session.gdk_backend,
-			session.wayland_display, session.display)
+		session_type := os.getenv('XDG_SESSION_TYPE').trim_space().to_lower()
+		gdk_backend := os.getenv('GDK_BACKEND').trim_space().to_lower()
+		wayland_display := os.getenv('WAYLAND_DISPLAY').trim_space()
+		display := os.getenv('DISPLAY').trim_space()
+		checks << linux_display_check_from_env(session_type, gdk_backend, wayland_display,
+			display)
 		checks << Check{
 			name:     'session_env'
 			ok:       true
-			detail:   'XDG_SESSION_TYPE=${session.session_type} GDK_BACKEND=${session.gdk_backend}'
+			detail:   'XDG_SESSION_TYPE=${session_type} GDK_BACKEND=${gdk_backend}'
 			optional: true
 		}
 		checks << check_tool('dpkg_deb', 'dpkg-deb', ['--version'], true)

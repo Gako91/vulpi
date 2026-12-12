@@ -4,7 +4,6 @@
 module main
 
 import os
-import vulpi.webview
 
 // default_dist_candidates returns conventional frontend build directories.
 pub fn default_dist_candidates() []string {
@@ -218,7 +217,26 @@ pub fn dev_url_from_project(project_dir string, cfg VulpiProjectConfig) string {
 	return ''
 }
 
-// mime_hint_for_asset exposes `webview.mime_type_for_path` for asset diagnostics.
+// mime_hint_for_asset infers a Content-Type string from `path`'s extension.
 pub fn mime_hint_for_asset(path string) string {
-	return webview.mime_type_for_path(path)
+	lower := path.to_lower()
+	if lower.ends_with('.html') || lower.ends_with('.htm') {
+		return 'text/html; charset=utf-8'
+	}
+	if lower.ends_with('.js') || lower.ends_with('.mjs') {
+		return 'application/javascript; charset=utf-8'
+	}
+	if lower.ends_with('.css') {
+		return 'text/css; charset=utf-8'
+	}
+	if lower.ends_with('.json') || lower.ends_with('.map') {
+		return 'application/json; charset=utf-8'
+	}
+	if lower.ends_with('.svg') {
+		return 'image/svg+xml'
+	}
+	if lower.ends_with('.png') {
+		return 'image/png'
+	}
+	return 'application/octet-stream'
 }

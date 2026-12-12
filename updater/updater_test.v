@@ -422,3 +422,10 @@ fn test_generate_keypair_and_json_sign_verify() {
 	trusted := trusted_keys_from_json('{"${kp.key_id}":"${kp.public_key_hex}"}')!
 	assert verify_manifest_json('1.9.0', signed_json, trusted, 'stable')!
 }
+
+fn test_parse_http_response_headers() {
+	code, hdrs := parse_http_response_headers('HTTP/1.1 200 OK\r\nContent-Length: 42\r\nTransfer-Encoding: chunked')!
+	assert code == 200
+	assert hdrs['content-length'] == '42'
+	assert hdrs['transfer-encoding'] == 'chunked'
+}

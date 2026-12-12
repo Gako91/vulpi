@@ -7,7 +7,6 @@ import time
 import vulpi.bundler
 import vulpi.capabilities
 import vulpi.ipc
-import vulpi.plugins.adapters
 import vulpi.updater
 import x.json2
 
@@ -1153,9 +1152,9 @@ pub fn handle_clean(parsed ParsedArgs) int {
 }
 
 // generate_codegen_output generates TypeScript bindings, `.d.ts` declarations,
-// or JSON Schema from `adapters.command_specs()`.
+// or JSON Schema via `vulpi.ipc` from `core_command_specs()`.
 pub fn generate_codegen_output(mode string) string {
-	specs := adapters.command_specs()
+	specs := core_command_specs()
 	return match mode {
 		'dts' { ipc.generate_typescript_dts(specs) }
 		'schema' { ipc.export_json_schema(specs) }
