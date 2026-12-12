@@ -1,9 +1,9 @@
 // Module vulpi.bundler provides bundle planning and Linux,
 // Windows, and macOS bundle materialization for Vulpi. It
 // validates a package description, renders a Linux desktop
-// entry and a macOS Info.plist, returns the relative files a
-// bundle contains, and can copy those files into an output
-// directory. It never executes an installer.
+// entry, a Debian control file, and a macOS Info.plist, returns
+// the relative files a bundle contains, and can copy those files
+// into an output directory. It never executes an installer.
 module bundler
 
 import os
@@ -37,6 +37,16 @@ pub:
 	// by the Windows bundle, where it is copied as
 	// `WebView2Loader.dll` beside the executable.
 	webview2_loader string
+	// architecture is the optional Debian architecture for the
+	// package, such as `amd64` or `arm64`. When empty, the Debian
+	// control file defaults it to `amd64`. It must be a single
+	// token with no whitespace.
+	architecture string
+	// maintainer is the optional Debian maintainer for the
+	// package, such as `Jane Doe <jane@example.com>`. When set,
+	// it is rendered in the Debian control file; it must be a
+	// single line.
+	maintainer string
 }
 
 // validate reports whether the package configuration is well formed.
@@ -66,6 +76,12 @@ pub fn (c PackageConfig) validate() ! {
 	}
 	if c.webview2_loader != '' {
 		validate_relative_path('webview2_loader', c.webview2_loader)!
+	}
+	if c.architecture != '' && !is_valid_architecture(c.architecture) {
+		return error('package architecture "${c.architecture}" is invalid (want a single token of lowercase letters, digits, and hyphens)')
+	}
+	if c.maintainer.contains('\n') || c.maintainer.contains('\r') {
+		return error('package maintainer must be a single line')
 	}
 }
 
@@ -133,6 +149,93 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 			os.chmod(dest, 0o755)!
 		} else if rel.ends_with('.desktop') {
 			os.write_file(dest, entry)!
+		} else {
+			os.cp(icon_src, dest)!
+		}
+		written << rel
+	}
+	return written
+}
+
+// deb_control returns the text of a Debian `DEBIAN/control`
+// file for the package. It renders `Package`, `Version`,
+// `Architecture`, `Maintainer`, and `Description` in that
+// order. `Architecture` is the configured architecture, or
+// `amd64` when none is configured. `Maintainer` is rendered
+// only when a maintainer is configured. The configuration is
+// validated first, so an invalid configuration never produces
+// a control file.
+pub fn (c PackageConfig) deb_control() !string {
+	c.validate()!
+	arch := if c.architecture != '' { c.architecture } else { 'amd64' }
+	mut lines := []string{}
+	lines << 'Package: ${c.name}'
+	lines << 'Version: ${c.version}'
+	lines << 'Architecture: ${arch}'
+	if c.maintainer != '' {
+		lines << 'Maintainer: ${c.maintainer}'
+	}
+	lines << 'Description: ${c.description}'
+	return lines.join('\n') + '\n'
+}
+
+// deb_stage_plan returns the relative destination files a
+// Debian staging tree for the package would contain, in install
+// order. It always contains the binary as `usr/bin/<name>`,
+// the desktop entry as `usr/share/applications/<name>.desktop`,
+// and the control file as `DEBIAN/control`, and it contains
+// the icon as `usr/share/icons/hicolor/256x256/apps/<iconbase>`
+// only when an icon is configured, where `<name>` is the
+// package name and `<iconbase>` is the icon basename. The
+// configuration is validated first. No files are created.
+pub fn (c PackageConfig) deb_stage_plan() ![]string {
+	c.validate()!
+	mut plan := []string{}
+	plan << 'usr/bin/${c.name}'
+	plan << 'usr/share/applications/${c.name}.desktop'
+	if c.icon != '' {
+		plan << 'usr/share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
+	}
+	plan << 'DEBIAN/control'
+	return plan
+}
+
+// materialize_deb_staging writes a Debian staging tree into
+// `out_dir`, copying the binary and, when configured, the icon
+// from `source_dir` and writing the desktop entry and the
+// `DEBIAN/control` file. It returns the written relative paths
+// in Debian stage plan order. The binary and icon sources must
+// exist before any file is written, and the desktop entry and
+// control file are rendered before any write, so a missing
+// source never leaves a partial staging tree that looks
+// complete. The copied binary is made executable. Destination
+// paths come only from the validated configuration, so they
+// cannot escape `out_dir`.
+//
+// This stages a `.deb` layout only: it does NOT invoke
+// `dpkg-deb` and does NOT produce or claim a built `.deb`
+// file. Building a `.deb` from this staging tree is a separate
+// step that this function never performs.
+pub fn (c PackageConfig) materialize_deb_staging(source_dir string, out_dir string) ![]string {
+	plan := c.deb_stage_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	entry := c.desktop_entry()!
+	control := c.deb_control()!
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel == 'DEBIAN/control' {
+			os.write_file(dest, control)!
+		} else if rel.ends_with('.desktop') {
+			os.write_file(dest, entry)!
+		} else if rel.starts_with('usr/bin/') {
+			os.cp(bin_src, dest)!
+			os.chmod(dest, 0o755)!
 		} else {
 			os.cp(icon_src, dest)!
 		}
@@ -338,6 +441,23 @@ fn is_valid_name(name string) bool {
 				return false
 			}
 		} else if !is_lower && !is_digit && ch != `-` && ch != `_` {
+			return false
+		}
+	}
+	return true
+}
+
+// is_valid_architecture reports whether `architecture` is a
+// single Debian architecture token: lowercase letters, digits,
+// and hyphens, starting with a lowercase letter or digit.
+fn is_valid_architecture(architecture string) bool {
+	if architecture == '' {
+		return false
+	}
+	for ch in architecture {
+		is_digit := ch >= `0` && ch <= `9`
+		is_lower := ch >= `a` && ch <= `z`
+		if !is_lower && !is_digit && ch != `-` {
 			return false
 		}
 	}
