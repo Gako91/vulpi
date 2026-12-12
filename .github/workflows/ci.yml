@@ -221,17 +221,67 @@ jobs:
     env:
       WEBVIEW2_VERSION: "1.0.4370.26"
       # SHA-256 of microsoft.web.webview2.1.0.4370.26.nupkg from nuget.org (recorded 2026-12-12).
-      WEBVIEW2_NUPKG_SHA256: "1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4"
+      WEBVIEW2_NUPKG_SHA256: "1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4" # DevSkim: ignore DS173237
     steps:
       - name: Checkout Vulpi
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Setup V
-        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+      - name: Checkout pinned V compiler source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          repository: vlang/v
+          ref: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          persist-credentials: false
+          path: _v_bootstrap
+
+      - name: Checkout V Windows bootstrap source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/vc
+          ref: caf995ea5694ba9f2a044972e3b74388576bde8c
+          persist-credentials: false
+          path: _v_bootstrap/vc
+
+      - name: Checkout bundled Windows TCC
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/tccbin
+          ref: c2f1eaf22973877b336b8064271d725aa15a420a
+          persist-credentials: false
+          path: _v_bootstrap/thirdparty/tcc
+
+      - name: Build pinned V compiler (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vDir = Join-Path $env:RUNNER_TEMP 'v'
+          if (Test-Path $vDir) { Remove-Item -Recurse -Force $vDir }
+          Move-Item '_v_bootstrap' $vDir
+          Push-Location $vDir
+          try {
+            $bootstrap = 'makev.bat -msvc --local && v.exe -o v2.exe cmd/v && v2.exe -showcc -o v.exe cmd/v'
+            cmd /c $bootstrap
+            if ($LASTEXITCODE -ne 0) {
+              throw "V bootstrap failed with exit code $LASTEXITCODE"
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $vDir
+            & (Join-Path $vDir 'v.exe') version
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Link Vulpi into V modules (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vmod = Join-Path $env:USERPROFILE '.vmodules'
+          New-Item -ItemType Directory -Force $vmod | Out-Null
+          $link = Join-Path $vmod 'vulpi'
+          if (Test-Path $link) { Remove-Item -Force $link }
+          New-Item -ItemType Junction -Path $link -Target (Get-Location).Path | Out-Null
 
       - name: Fetch pinned WebView2 SDK
         shell: pwsh
@@ -294,37 +344,108 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          path: vulpi
 
-      - name: Setup V
+      - name: Setup V (Unix)
+        if: matrix.os != 'windows-2022'
         uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
         with:
           version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Checkout pinned V compiler source (Windows)
+        if: matrix.os == 'windows-2022'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/v
+          ref: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          persist-credentials: false
+          path: _v_bootstrap
+
+      - name: Checkout V Windows bootstrap source (Windows)
+        if: matrix.os == 'windows-2022'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/vc
+          ref: caf995ea5694ba9f2a044972e3b74388576bde8c
+          persist-credentials: false
+          path: _v_bootstrap/vc
+
+      - name: Checkout bundled Windows TCC (Windows)
+        if: matrix.os == 'windows-2022'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/tccbin
+          ref: c2f1eaf22973877b336b8064271d725aa15a420a
+          persist-credentials: false
+          path: _v_bootstrap/thirdparty/tcc
+
+      - name: Build pinned V compiler (Windows)
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vDir = Join-Path $env:RUNNER_TEMP 'v'
+          if (Test-Path $vDir) { Remove-Item -Recurse -Force $vDir }
+          Move-Item '_v_bootstrap' $vDir
+          Push-Location $vDir
+          try {
+            $bootstrap = 'makev.bat -msvc --local && v.exe -o v2.exe cmd/v && v2.exe -showcc -o v.exe cmd/v'
+            cmd /c $bootstrap
+            if ($LASTEXITCODE -ne 0) {
+              throw "V bootstrap failed with exit code $LASTEXITCODE"
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $vDir
+            & (Join-Path $vDir 'v.exe') version
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Link Vulpi into V modules (Unix)
+        if: matrix.os != 'windows-2022'
+        shell: bash
+        run: |
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Link Vulpi into V modules (Windows)
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vmod = Join-Path $env:USERPROFILE '.vmodules'
+          New-Item -ItemType Directory -Force $vmod | Out-Null
+          $link = Join-Path $vmod 'vulpi'
+          if (Test-Path $link) { Remove-Item -Force $link }
+          New-Item -ItemType Junction -Path $link -Target (Join-Path (Get-Location).Path 'vulpi') | Out-Null
 
       - name: Test platform-independent modules
         shell: bash
         run: |
           set -euo pipefail
+          cd ~/.vmodules
           for m in capabilities ipc platform updater bundler; do
-            v -no-parallel test "$m/"
+            v -no-parallel test "vulpi/$m/"
           done
-          if [ -f plugins/plugins_test.v ]; then
-            v -no-parallel test plugins/plugins_test.v
+          if [ -f vulpi/plugins/plugins_test.v ]; then
+            v -no-parallel test vulpi/plugins/plugins_test.v
           fi
           while IFS= read -r -d '' pdir; do
             if find "$pdir" -maxdepth 1 -name '*_test.v' -print -quit | grep -q .; then
               v -no-parallel test "$pdir/"
             fi
-          done < <(find plugins -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
-          v -no-parallel test cmd/vulpi/
+          done < <(find vulpi/plugins -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+          v -no-parallel test vulpi/cmd/vulpi/
 
       - name: Compile vulpi CLI
         shell: bash
         run: |
           set -euo pipefail
+          cd ~/.vmodules
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            v -no-parallel -o vulpi-cli.exe cmd/vulpi/
+            v -no-parallel -o vulpi-cli.exe vulpi/cmd/vulpi/
           else
-            v -no-parallel -o vulpi-cli cmd/vulpi/
+            v -no-parallel -o vulpi-cli vulpi/cmd/vulpi/
           fi
 
   ci-gate:

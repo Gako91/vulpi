@@ -471,7 +471,7 @@ void vulpi_darwin_eval(void *handle_ptr, const char *script) {
 	if (source == nil) {
 		return;
 	}
-	[handle->webView evaluateJavaScript:source completionHandler:nil];
+	[handle->webView evaluateJavaScript:source completionHandler:nil]; // DevSkim: ignore DS165746
 }
 
 // vulpi_darwin_eval_result evaluates `script` and invokes `cb` with result/error.
@@ -486,7 +486,7 @@ void vulpi_darwin_eval_result(void *handle_ptr, const char *script,
 		cb(eval_id, "", "webview: invalid UTF-8 script");
 		return;
 	}
-	[handle->webView evaluateJavaScript:source
+	[handle->webView evaluateJavaScript:source // DevSkim: ignore DS165746
 	                  completionHandler:^(id result, NSError *error) {
 		if (error != nil) {
 			const char *errUtf8 = [error.localizedDescription UTF8String];

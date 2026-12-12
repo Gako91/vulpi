@@ -92,7 +92,7 @@ $if windows {
 			}
 			ctx := &BridgeContext(user_data)
 			target := c_url.vstring().clone()
-			mut reg := unsafe { g_windows_registry }
+			mut reg := g_windows_registry
 			reg.mu.lock()
 			guard := reg.guards[ctx.view_id] or {
 				reg.mu.unlock()
@@ -129,7 +129,7 @@ $if windows {
 				eval_script_fn:         windows_eval_script_raw
 			}
 			retain_bridge_context(view_id, bridge_ctx)
-			mut reg := unsafe { g_windows_registry }
+			mut reg := g_windows_registry
 			reg.mu.lock()
 			reg.guards[view_id] = &WindowsNavGuard{
 				cfg: cfg

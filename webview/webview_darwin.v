@@ -90,7 +90,7 @@ $if darwin {
 			}
 			ctx := &BridgeContext(user_data)
 			target := c_url.vstring().clone()
-			mut reg := unsafe { g_darwin_registry }
+			mut reg := g_darwin_registry
 			reg.mu.lock()
 			guard := reg.guards[ctx.view_id] or {
 				reg.mu.unlock()
@@ -131,7 +131,7 @@ $if darwin {
 				eval_script_fn:         darwin_eval_script_raw
 			}
 			retain_bridge_context(view_id, bridge_ctx)
-			mut reg := unsafe { g_darwin_registry }
+			mut reg := g_darwin_registry
 			reg.mu.lock()
 			reg.guards[view_id] = &DarwinNavGuard{
 				cfg: cfg

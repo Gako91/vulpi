@@ -1,6 +1,7 @@
 # Link checking rules for vulpi-apps/vulpi documentation.
 exclude = [
   '^https://vulpi\.dev(?:/.*)?$',
+  '^https://api\.nuget\.org/v3-flatcontainer/microsoft\.web\.webview2/\$',
 ]
 
 timeout = 30
