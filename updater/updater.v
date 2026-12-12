@@ -3,9 +3,18 @@
 // download URL uses HTTPS, it carries a SHA-256 digest, and its
 // version is newer than the running version, so a downgrade can
 // never be installed by accident or by a hostile manifest.
+// `check` is the legacy unsigned path. `check_signed` (backed by
+// `verify_signed`) is the fail-closed signed path from ADR 0008: it
+// additionally requires a known `key_id`, a valid Ed25519 signature
+// over `canonical_payload`, and an exact channel match, in that
+// order, before the anti-rollback comparison. Private keys are
+// never stored here; `sign_manifest` takes one in, for offline
+// release tooling and tests only.
 module updater
 
+import crypto.ed25519
 import crypto.sha256
+import encoding.base64
 import encoding.hex
 
 // UpdateManifest describes one available update.
@@ -22,8 +31,17 @@ pub:
 	// against it before installation.
 	sha256 string
 	// channel names the release channel, for example `stable` or
-	// `beta`. It is descriptive only and is not validated.
+	// `beta`. The unsigned `check` does not validate it; the signed
+	// path requires it to equal the expected channel and binds it
+	// into the signed payload.
 	channel string
+	// key_id names the trusted public key that signed this
+	// manifest: hex of the first 8 bytes of the SHA-256 of the raw
+	// public key. Empty on unsigned manifests.
+	key_id string
+	// signature is the base64 Ed25519 signature over
+	// `canonical_payload(manifest)`. Empty on unsigned manifests.
+	signature string
 }
 
 // check reports whether `manifest` offers an update over `current`.
@@ -42,6 +60,108 @@ pub fn check(current string, manifest UpdateManifest) !bool {
 		return error('downgrade denied: update version ${manifest.version} is older than current version ${current}')
 	}
 	return cmp > 0
+}
+
+// canonical_payload returns the exact ADR 0008 signed byte string
+// for `manifest`, as UTF-8 text with a trailing newline. The digest
+// is lowercased so manifest casing cannot split the signed form.
+pub fn canonical_payload(manifest UpdateManifest) string {
+	return 'vulpi-update-manifest-v1\nversion=${manifest.version}\nsha256=${manifest.sha256.trim_space().to_lower()}\nchannel=${manifest.channel}\n'
+}
+
+// key_id_for_public_key derives the `key_id` for a hex-encoded raw
+// Ed25519 public key: hex of the first 8 bytes of its SHA-256.
+pub fn key_id_for_public_key(public_key_hex string) !string {
+	raw := hex.decode(public_key_hex.trim_space()) or {
+		return error('public key is not valid hex')
+	}
+	if raw.len != ed25519.public_key_size {
+		return error('public key must be ${ed25519.public_key_size} bytes, got ${raw.len}')
+	}
+	digest := sha256.sum(raw)
+	return hex.encode(digest[..8])
+}
+
+// sign_manifest returns a copy of `manifest` with `key_id` and
+// `signature` set, signed with `private_key_hex`. The key is a hex
+// 32-byte Ed25519 seed or a hex 64-byte private key, passed in by
+// offline release tooling; it is never stored by this module.
+pub fn sign_manifest(manifest UpdateManifest, private_key_hex string) !UpdateManifest {
+	manifest.validate()!
+	raw := hex.decode(private_key_hex.trim_space()) or {
+		return error('private key is not valid hex')
+	}
+	priv := if raw.len == ed25519.seed_size {
+		ed25519.new_key_from_seed(raw)
+	} else if raw.len == ed25519.private_key_size {
+		ed25519.PrivateKey(raw)
+	} else {
+		return error('private key must be a ${ed25519.seed_size}-byte seed or ${ed25519.private_key_size}-byte key, got ${raw.len} bytes')
+	}
+	public_key_hex := hex.encode(priv.public_key())
+	sig := ed25519.sign(priv, canonical_payload(manifest).bytes())!
+	return UpdateManifest{
+		version:   manifest.version
+		url:       manifest.url
+		sha256:    manifest.sha256
+		channel:   manifest.channel
+		key_id:    key_id_for_public_key(public_key_hex)!
+		signature: base64.encode(sig)
+	}
+}
+
+// verify_signed is the fail-closed signed check from ADR 0008, in
+// ADR order: validate, non-empty key_id/signature, channel equality,
+// known key, Ed25519 verification, then anti-rollback. It returns
+// true for a newer version and false for an equal version, like
+// `check`. `trusted` maps key_id to hex-encoded raw public keys and
+// must come from the shipped app, never from the update server.
+pub fn verify_signed(current string, manifest UpdateManifest, trusted map[string]string, expected_channel string) !bool {
+	if !is_semver(current) {
+		return error('current version "${current}" is not semver-ish (want MAJOR.MINOR.PATCH)')
+	}
+	manifest.validate()!
+	if manifest.key_id.trim_space() == '' {
+		return error('update key_id must not be empty')
+	}
+	if manifest.signature.trim_space() == '' {
+		return error('update signature must not be empty')
+	}
+	if manifest.channel != expected_channel {
+		return error('update channel "${manifest.channel}" does not match expected channel "${expected_channel}"')
+	}
+	public_key_hex := trusted[manifest.key_id] or {
+		return error('unknown key_id "${manifest.key_id}"')
+	}
+	derived := key_id_for_public_key(public_key_hex) or {
+		return error('trusted public key for key_id "${manifest.key_id}" is invalid: ${err.msg()}')
+	}
+	if derived != manifest.key_id {
+		return error('unknown key_id "${manifest.key_id}": trusted key derives "${derived}"')
+	}
+	public_raw := hex.decode(public_key_hex.trim_space()) or {
+		return error('trusted public key for key_id "${manifest.key_id}" is not valid hex')
+	}
+	sig := base64.decode_strict(manifest.signature.trim_space()) or {
+		return error('update signature is not valid base64')
+	}
+	ok := ed25519.verify(ed25519.PublicKey(public_raw), canonical_payload(manifest).bytes(),
+		sig) or { return error('signature verification failed: ${err.msg()}') }
+	if !ok {
+		return error('signature verification failed for key_id "${manifest.key_id}"')
+	}
+	cmp := compare_versions(manifest.version, current)!
+	if cmp < 0 {
+		return error('downgrade denied: update version ${manifest.version} is older than current version ${current}')
+	}
+	return cmp > 0
+}
+
+// check_signed is the fail-closed signed entry point: an alias of
+// `verify_signed`, kept so call sites read as signed-vs-unsigned
+// against the legacy unsigned `check`. Prefer this for releases.
+pub fn check_signed(current string, manifest UpdateManifest, trusted map[string]string, expected_channel string) !bool {
+	return verify_signed(current, manifest, trusted, expected_channel)
 }
 
 // validate reports whether the manifest itself is well formed.

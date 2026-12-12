@@ -1,6 +1,6 @@
 # ADR 0008: Signed updater with Ed25519 manifest signing
 
-Status: Designed (level 2), not implemented
+Status: Signed verification implemented (level 4, unit tested); signing custody/release step still external
 
 ## Context
 
@@ -30,7 +30,7 @@ release step produces a signature. The bundler work on this branch
 (Windows and macOS bundle plans and materializers, Debian staging) is
 level 4 (unit tested) only and also ships no signing step.
 
-## Decision (designed, not implemented)
+## Decision
 
 Add Ed25519 signatures over the update manifest, verified before any
 artifact is downloaded or installed.
@@ -154,16 +154,11 @@ rejects a channel the build does not expect.
 
 ## What remains unimplemented
 
-Everything in the Decision section. As of this ADR:
-
-- `UpdateManifest` has no `key_id` or `signature` field and
-  `channel` is still unvalidated.
-- There is no canonical payload builder, no Ed25519 verification, no
-  trusted key set, and no key generation or signing tooling.
-- There are no signature test vectors, no rotation or revocation
-  mechanism, and no release step signs a manifest.
-- The current guarantees remain exactly HTTPS transport, SHA-256
-  integrity against the manifest digest, and anti-rollback. Docs and
-  release notes must keep calling the updater unsigned until code,
-  tests, and a signing step land and raise this area on the maturity
-  scale in `STATUS.md`.
+- Signing custody and the audited release signing step: `sign_manifest`
+  takes a private key passed in by offline tooling and never stores it,
+  but key generation custody, rotation/revocation shipping, and a
+  release pipeline that signs real manifests are still external.
+- No shipped trusted key set or production release key exists yet, so
+  no real manifest is signed until that external step lands.
+- The legacy unsigned `check()` still exists for compatibility; only
+  `check_signed`/`verify_signed` fail closed on missing signatures.
