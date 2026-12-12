@@ -1,6 +1,10 @@
 # ADR 0007: Windows WebView2 backend plan
 
-Status: Implemented in code (Windows backend + C++ shim + windows-2022 CI build/test job); pending Windows CI platform verification (no local Windows host). SDK pinned 1.0.4370.26, nupkg SHA-256 `1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4`, fetched in CI (never vendored)
+Status: Implemented in code (Windows backend + C++ shim + windows-2022 CI
+build/test job); pending Windows CI platform verification (no local Windows
+host). SDK pinned 1.0.4370.26, nupkg SHA-256
+`1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4`, fetched in
+CI (never vendored).
 
 Step 0 spike resolved on 2026-12-12: the manual `windows-spike.yml`
 workflow (run 48925800358, windows-2022, V 0.5.3) reported
@@ -71,24 +75,34 @@ it under Vulpi's MIT license.
 ## File layout
 
 - `vulpi/webview/webview_windows.c.v` — `$if windows` flags, shim header, `fn C.vulpi_wv2_*`
-- `vulpi/webview/webview_windows_shim.h` and `.cpp` — all COM, WRL, Win32 window proc, nested pump, UTF conversion; the only C++ in the repo
-- `vulpi/webview/webview_windows.v` — `WindowsWebView` with `create_backend`, `attach_bridge`, and the same methods as `LinuxWebView`
+- `vulpi/webview/webview_windows_shim.h` and `.cpp` — all COM, WRL, Win32
+  window proc, nested pump, UTF conversion; the only C++ in the repo
+- `vulpi/webview/webview_windows.v` — `WindowsWebView` with `create_backend`,
+  `attach_bridge`, and the same methods as `LinuxWebView`
 - `vulpi/webview/webview_unsupported.v` — guard becomes `$if !linux && !windows`
 - `examples/bridge-probe/main.v` — accept `WindowsWebView` too
 
 ## CI (windows-2022, headless)
 
-1. Compile gate: add `vulpi/webview` to the Windows matrix after extracting the pinned NuGet package.
+1. Compile gate: add `vulpi/webview` to the Windows matrix after extracting the
+   pinned NuGet package.
 2. Unit tests: `v test vulpi/webview/` (pure tests already pass headless).
-3. Runtime smoke: hidden HWND, `about:blank`, one bridge round-trip, exit 0 under a 60 second timeout. Fail loudly; never silently skip.
+3. Runtime smoke: hidden HWND, `about:blank`, one bridge round-trip, exit 0
+   under a 60 second timeout. Fail loudly; never silently skip.
 
 ## Top risks
 
-1. Async creation deadlock against the synchronous contract — nested pump plus timeout and a CI smoke probe.
-2. V's Windows C++ support excludes `tinyc` and `msvc` in its own cpp test — standardize on one compiler, forbid `tcc` here, spike this first.
-3. Evergreen Runtime missing on older Windows — typed `BackendError` with the `HRESULT`; bootstrapper is an installer follow-up.
-4. UTF-16 ownership bugs (the Windows twin of the Linux `g_free` clone bug) — the shim converts to owning UTF-8, V clones before the shim frees; one documented owner per buffer.
-5. STA threading and bounds/DPI — V entry points stay main-thread-only; the shim maps `WM_SIZE` to `put_Bounds` and `WM_DESTROY` to `PostQuitMessage`.
+1. Async creation deadlock against the synchronous contract — nested pump plus
+   timeout and a CI smoke probe.
+2. V's Windows C++ support excludes `tinyc` and `msvc` in its own cpp test —
+   standardize on one compiler, forbid `tcc` here, spike this first.
+3. Evergreen Runtime missing on older Windows — typed `BackendError` with the
+   `HRESULT`; bootstrapper is an installer follow-up.
+4. UTF-16 ownership bugs (the Windows twin of the Linux `g_free` clone bug) —
+   the shim converts to owning UTF-8, V clones before the shim frees; one
+   documented owner per buffer.
+5. STA threading and bounds/DPI — V entry points stay main-thread-only; the
+   shim maps `WM_SIZE` to `put_Bounds` and `WM_DESTROY` to `PostQuitMessage`.
 
 ## Order
 

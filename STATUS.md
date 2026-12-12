@@ -1,5 +1,7 @@
 # STATUS
-Maturity scale: 1 Not started 2 Designed 3 Implemented 4 Unit tested 5 Integration tested 6 Platform verified 7 Security reviewed 8 Documented 9 Released 10 Production validated.
+Maturity scale: 1 Not started 2 Designed 3 Implemented 4 Unit tested
+5 Integration tested 6 Platform verified 7 Security reviewed 8 Documented
+9 Released 10 Production validated.
 
 | Area | Level | Evidence |
 |---|---|---|
@@ -8,6 +10,7 @@ Maturity scale: 1 Not started 2 Designed 3 Implemented 4 Unit tested 5 Integrati
 | macOS webview | 6 | Darwin WKWebView backend; macos-15 CI compiles/links/unit-tests and the manual darwin runtime smoke live-verified bridge dispatch (run 48929252294: granted command returned real data, ungranted denied) |
 | Windows webview | 6 | WebView2 backend (C++ shim, dynamic WebView2Loader.dll); windows-2022 CI compiles/links/unit tests green (run 48927197871) and manual windows-smoke run 48928178604 live-verified bridge dispatch: granted os.info returned real Windows data, fs.read denied by capability. Physical Windows hardware not yet verified; apps must ship WebView2Loader.dll beside the exe |
 | plugins/updater/bundler | 4 | v test per module (bin/test); fs/log/osinfo/storage/i18n/http + IPC adapters capability-checked; fs/storage resolved-path containment at level 4 (unit tested: symlink inside root pointing outside rejected for read/write/list and storage get/set/delete, outside file unchanged; check-then-open is not atomic, so a concurrent symlink-swap TOCTOU race remains and no higher claim is made); bundler materializes a Linux bundle (binary + desktop entry + icon) from a validated config, plus Windows/macOS bundle plans and materializers and DEB staging at level 4 and a built .deb via `build_deb_package` (Linux + `dpkg-deb` present, validated by `dpkg-deb --info`/`--contents`) at level 4 only for that tested path; install/launch/uninstall of the .deb still unverified; signed updater Ed25519 verification implemented in ADR 0008 at level 4 (unit tested: RFC 8032 known-answer, sign/verify round trip, tamper/unknown-key/wrong-channel/downgrade rejection); signing custody and release signing step still external, not in this repo |
+| Desktop system tray | 3 | Opt-in XEmbed (Linux X11), D-Bus StatusNotifierItem/dbusmenu (Linux Wayland), NSStatusItem (macOS), Shell_NotifyIconW (Windows). Configuration and closed-view tests cover desktop backends; compilation and live GUI verification of the new backends pending. Linux requires compatible tray host. |
 | Module layout | 5 | Root v.mod `vulpi`; modules at repo root; `v install --git` + scratch consumer verified locally and in PR #1 verification |
 | CLI doctor/info/capabilities/build/dev/check/bundle | 4 | unit tests + doctor --json run; shipped in release tarballs |
 | CLI shell completions (`completion bash`/`completion zsh`) | 4 | unit tested: deterministic bash and zsh scripts generated from the actual command and flag list in cli.v (including `bundle --format` values bundle/deb), contain every top-level command, no project required; unknown shell rejected with an actionable message |
