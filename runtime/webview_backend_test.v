@@ -151,5 +151,22 @@ fn test_webview_backend_track_a_config_and_emit_channel_validation() {
 	wb.emit_channel_data(0, 'stream-1', '{"chunk":"hi"}') or { no_win_failed = true }
 	assert no_win_failed
 
+	// Regression check: ChannelFrame JS script avoids double-encoded JSON strings.
+	frame_json := format_channel_frame_json('stream-1', .data, 1, '{"kind":"chunk","data_b64":"aGk=","bytes":2}')
+	assert frame_json == '{"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"bytes":2,"data_b64":"aGk=","kind":"chunk"},"seq":1}'
+	emitted_js := webview.bridge_emit_script('channel:stream-1:data', frame_json)
+	assert emitted_js == 'window.__vulpi__ && window.__vulpi__.emit("channel:stream-1:data", {"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"bytes":2,"data_b64":"aGk=","kind":"chunk"},"seq":1});'
+
+	// Pre-wrapped ipc.ChannelFrame with JSON object string payload unwraps inner payload cleanly.
+	wrapped := ipc.encode_channel_frame(ipc.ChannelFrame{
+		channel_id: 'stream-2'
+		event:      'channel:stream-2:data'
+		kind:       .data
+		seq:        4
+		payload:    '{"ok":true}'
+	})
+	unwrapped := format_channel_frame_json('stream-2', .data, 4, wrapped)
+	assert unwrapped == '{"channel_id":"stream-2","credits":0,"event":"channel:stream-2:data","kind":"data","payload":{"ok":true},"seq":4}'
+
 	assert wb.gdk_backend(0) != ''
 }

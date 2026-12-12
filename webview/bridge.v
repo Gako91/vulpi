@@ -237,11 +237,27 @@ pub fn handle_bridge_context_message(ctx &BridgeContext, raw string, sender_orig
 	})
 }
 
+// serialize_emit_payload_js formats `payload` for `window.__vulpi__.emit(event, payload)`.
+// When `payload` is valid structured JSON (`{...}`, `[...]`, JSON string, number,
+// boolean, or `null`) with no trailing code, it is emitted as a validated JS
+// JSON literal so JS listeners receive objects directly (avoiding double-encoded
+// JSON strings). Plain non-JSON strings fall back to JSON-quoted string literals.
+fn serialize_emit_payload_js(payload string) string {
+	trimmed := payload.trim_space()
+	if trimmed == '' {
+		return json2.encode(payload)
+	}
+	parsed := json2.decode[json2.Any](trimmed) or { return json2.encode(payload) }
+	encoded := parsed.json_str()
+	return encoded.replace('\u2028', '\\u2028').replace('\u2029', '\\u2029').replace('</', '<\\/')
+}
+
 // bridge_emit_script builds the JavaScript that delivers a native-to-JS
-// event through `window.__vulpi__.emit(JSON.stringify(event), JSON.stringify(payload))`,
-// matching the convention used by PR #8 (`menu:action`) and `ipc.Channel`.
+// event through `window.__vulpi__.emit(event, payload)`, delivering
+// structured JSON payloads (`ChannelFrame`, `window:moved`, etc.) as JS objects
+// rather than double-encoded JSON strings.
 pub fn bridge_emit_script(event string, payload string) string {
-	return 'window.__vulpi__ && window.__vulpi__.emit(${json2.encode(event)}, ${json2.encode(payload)});'
+	return 'window.__vulpi__ && window.__vulpi__.emit(${json2.encode(event)}, ${serialize_emit_payload_js(payload)});'
 }
 
 // bridge_resolve_script builds the JavaScript that resolves the
