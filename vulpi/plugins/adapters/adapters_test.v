@@ -17,7 +17,8 @@ fn make_test_root(name string) string {
 fn grant_all() capabilities.PermissionSet {
 	mut perms := capabilities.new_permission_set()
 	for command in [command_fs_read, command_fs_write, command_fs_list, command_log_write,
-		command_os_info] {
+		command_os_info, command_storage_get, command_storage_set, command_storage_delete,
+		command_i18n_locale] {
 		perms.grant(capabilities.Capability{
 			window:  'main'
 			command: command
@@ -55,6 +56,14 @@ fn test_granted_dispatch_works() {
 	info := router.dispatch(ipc.new_message('7', command_os_info, ''))!
 	assert info.starts_with('{"os_name":"')
 	assert info.contains('"arch":"')
+	assert router.dispatch(ipc.new_message('8', command_storage_set, 'theme\ndark'))! == 'ok'
+	assert router.dispatch(ipc.new_message('9', command_storage_get, 'theme'))! == 'dark'
+	assert os.exists(os.join_path(root, 'storage/theme.json'))
+	assert router.dispatch(ipc.new_message('10', command_storage_delete, 'theme'))! == 'ok'
+	locale := router.dispatch(ipc.new_message('11', command_i18n_locale, ''))!
+	assert locale.starts_with('{"locale":"')
+	assert locale.contains('"language":"')
+	assert locale.contains('"timezone":"')
 }
 
 // test_denied_by_default_fails covers dispatch with no grants at all.
@@ -63,8 +72,9 @@ fn test_denied_by_default_fails() {
 	defer { os.rmdir_all(root) or {} }
 	mut router, logger := make_router(root, capabilities.new_permission_set())!
 	commands := [command_fs_read, command_fs_write, command_fs_list, command_log_write,
-		command_os_info]
-	payloads := ['a.txt', 'a.txt\nx', '', 'hello', '']
+		command_os_info, command_storage_get, command_storage_set, command_storage_delete,
+		command_i18n_locale]
+	payloads := ['a.txt', 'a.txt\nx', '', 'hello', '', 'theme', 'theme\ndark', 'theme', '']
 	for i, command in commands {
 		payload := payloads[i]
 		router.dispatch(ipc.new_message('1', command, payload)) or {
@@ -129,4 +139,61 @@ fn test_fs_write_requires_path_and_content_line() {
 		return
 	}
 	assert false, 'expected fs.write payload error'
+}
+
+// test_storage_traversal_through_adapter_denied covers traversal via IPC.
+fn test_storage_traversal_through_adapter_denied() {
+	root := make_test_root('storage_traversal')
+	defer { os.rmdir_all(root) or {} }
+	mut router, _ := make_router(root, grant_all())!
+	for payload in ['../escape\nx', 'a/b\nx', '..\nx'] {
+		router.dispatch(ipc.new_message('1', command_storage_set, payload)) or { continue }
+		assert false, 'expected storage key to be denied: ${payload}'
+	}
+	router.dispatch(ipc.new_message('2', command_storage_get, '../escape')) or {
+		assert err.msg().contains('traversal') || err.msg().contains('separator')
+		return
+	}
+	assert false, 'expected storage traversal get to be denied'
+}
+
+// test_storage_partial_grant_denies_other_commands covers per-command gating.
+fn test_storage_partial_grant_denies_other_commands() {
+	root := make_test_root('storage_partial')
+	defer { os.rmdir_all(root) or {} }
+	mut perms := capabilities.new_permission_set()
+	perms.grant(capabilities.Capability{
+		window:  'main'
+		command: command_storage_get
+	})
+	mut router, _ := make_router(root, perms)!
+	router.dispatch(ipc.new_message('1', command_storage_set, 'theme\ndark')) or {
+		assert err.msg().contains('capability denied')
+		router.dispatch(ipc.new_message('2', command_i18n_locale, '')) or {
+			assert err.msg().contains('capability denied')
+			return
+		}
+		assert false, 'expected capability denied for i18n.locale'
+	}
+	assert false, 'expected capability denied for storage.set'
+}
+
+// test_i18n_locale_uses_environment covers locale detection via IPC.
+fn test_i18n_locale_uses_environment() {
+	root := make_test_root('i18n')
+	defer { os.rmdir_all(root) or {} }
+	old_lang := os.getenv('LANG')
+	old_lc_all := os.getenv('LC_ALL')
+	old_tz := os.getenv('TZ')
+	defer {
+		if old_lang == '' { os.unsetenv('LANG') } else { os.setenv('LANG', old_lang, true) }
+		if old_lc_all == '' { os.unsetenv('LC_ALL') } else { os.setenv('LC_ALL', old_lc_all, true) }
+		if old_tz == '' { os.unsetenv('TZ') } else { os.setenv('TZ', old_tz, true) }
+	}
+	os.unsetenv('LC_ALL')
+	os.setenv('LANG', 'en-US', true)
+	os.setenv('TZ', 'Europe/Madrid', true)
+	mut router, _ := make_router(root, grant_all())!
+	got := router.dispatch(ipc.new_message('1', command_i18n_locale, ''))!
+	assert got == '{"locale":"en-US","language":"en","region":"US","encoding":"","timezone":"Europe/Madrid"}'
 }
