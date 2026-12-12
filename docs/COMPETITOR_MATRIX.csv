@@ -1,7 +1,9 @@
+# Canonical machine-readable matrix lives in https://github.com/vulpi-apps/conformance/blob/main/competitive-matrix.json (validated against competitive-matrix.schema.json).
 feature,competitor_support,platform,vulpi_status,priority,owner,acceptance,evidence
-system-webview,Tauri/Wails/Neutralino yes,all,implemented-linux P0 vulpi,webview tests pass,docs/adr/0002
-typed-ipc,Tauri invoke,all,implemented P0 vulpi,ipc tests pass,ipc
-capabilities-deny-default,Tauri v2,all,implemented P0 vulpi,capabilities tests pass,capabilities
-signed-updater,Tauri plugin,all,not-started P0 updater,verify signature before install,
-bundler,Tauri/Electron,all,not-started P0 bundler,real installer install/launch test,
-js-sdk,Tauri/Electron,web,not-started P0 js,typed invoke in browser test,
+system-webview,Tauri/Wails/Neutralinojs/Electrobun native,linux/macos/windows,implemented-level-6,P0,vulpi,WebKitGTK/WKWebView/WebView2 pass unit tests and bridge-probe smoke,STATUS.md + docs/adr/0002-0007
+typed-ipc,Tauri/Electron/Wails/Electrobun native,all,implemented-level-6,P0,vulpi,ipc router + window.__vulpi__ bridge dispatch verified on L/M/W,ipc/ipc_test.v + webview/bridge_test.v
+capabilities-deny-default,Tauri v2 ACL,all,implemented-level-4,P0,vulpi,empty PermissionSet denies all commands and deny overrides allow,capabilities/capabilities_test.v + docs/adr/0004
+signed-updater,Tauri plugin / Electrobun bsdiff,linux/macos/windows,partial-level-4,P0,vulpi,Ed25519 signature + downgrade rejection verified; HTTPS fetch/apply pending,updater/updater_test.v + docs/adr/0008
+bundler,Tauri/Electron/Wails/Electrobun native,linux/macos/windows,partial-level-4,P0,vulpi,Linux .deb + macOS .app + Windows bundle materializers unit tested; install/launch pending,bundler/bundler_test.v + cmd/vulpi/bundle.v
+js-sdk,Tauri/Electron/Wails/Neutralinojs/Electrobun npm,web,partial-level-4,P0,js,@vulpi-apps/sdk typed clients + Channel unit tested; @vulpi-apps/cli & npm publish pending,vulpi-apps/js + conformance/competitive-matrix.json
+native-reserved-capabilities,Tauri/Electron/Wails/Neutralinojs/Electrobun,linux/macos/windows,reserved-external,P0,medvednikov_reserved,14 native capabilities + PR #6 (tray) + PR #8 (menus) owned by @medvednikov,docs/OWNERSHIP_MATRIX.md
