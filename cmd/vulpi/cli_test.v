@@ -344,6 +344,63 @@ fn test_deb_package_linux() {
 	}
 }
 
+fn test_parse_args_completion() {
+	b := parse_args(['completion', 'bash'])!
+	assert b.command == 'completion' && b.shell == 'bash'
+	z := parse_args(['completion', 'zsh'])!
+	assert z.command == 'completion' && z.shell == 'zsh'
+	assert help_text().contains('completion <bash|zsh>')
+}
+
+fn test_parse_args_completion_missing_shell() {
+	parse_args(['completion']) or {
+		assert err.msg().contains('completion requires a shell')
+		assert err.msg().contains('bash')
+		assert err.msg().contains('zsh')
+		return
+	}
+	assert false, 'expected missing shell error'
+}
+
+fn test_completion_bash_contains_every_command() {
+	out := completion_script('bash')!
+	for cmd in cli_commands() {
+		assert out.contains(cmd), 'bash completion missing ${cmd}'
+	}
+	assert out.contains('complete -F _vulpi vulpi')
+	assert out.contains('--json')
+	assert out.contains('--format')
+	assert out.contains('bundle deb')
+	assert out.contains('bash zsh')
+	assert completion_script('bash')! == out
+}
+
+fn test_completion_zsh_contains_every_command() {
+	out := completion_script('zsh')!
+	for cmd in cli_commands() {
+		assert out.contains(cmd), 'zsh completion missing ${cmd}'
+	}
+	assert out.contains('#compdef vulpi')
+	assert out.contains('--json')
+	assert out.contains('--format')
+	assert out.contains('bundle deb')
+	assert out.contains('bash zsh')
+	assert completion_script('zsh')! == out
+}
+
+fn test_completion_unknown_shell_rejected() {
+	completion_script('fish') or {
+		assert err.msg().contains('unknown shell: fish')
+		assert err.msg().contains('bash or zsh')
+		parse_args(['completion', 'fish']) or {
+			assert err.msg().contains('unknown shell: fish')
+			return
+		}
+		assert false, 'expected parse unknown shell error'
+	}
+	assert false, 'expected unknown shell error'
+}
+
 fn test_text_outputs_cover_policy() {
 	assert help_text().contains('doctor')
 	assert info_text().contains('WebKitGTK 4.1')

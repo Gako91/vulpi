@@ -7,7 +7,7 @@ import os
 pub struct ParsedArgs {
 pub:
 	// command is the subcommand name: doctor, info, capabilities, build,
-	// dev, check, bundle, or help.
+	// dev, check, bundle, completion, or help.
 	command string
 	// json requests machine-readable output where the subcommand supports it.
 	json bool
@@ -18,6 +18,9 @@ pub:
 	// default bundle, or 'deb' for a Debian package. It is only valid
 	// with the bundle command.
 	format string
+	// shell is the shell for completion: 'bash' or 'zsh'. It is only
+	// valid with the completion command.
+	shell string
 }
 
 // parse_args parses arguments after the program name into a ParsedArgs.
@@ -25,6 +28,7 @@ pub:
 // It accepts no arguments (help), a subcommand, and the --json flag in any
 // position. Build, dev, check, and bundle also accept one optional project path.
 // Bundle also accepts --format <bundle|deb> (or --format=<bundle|deb>).
+// Completion accepts one shell argument: bash or zsh.
 // Unknown commands and unknown flags are errors.
 pub fn parse_args(args []string) !ParsedArgs {
 	mut command := ''
@@ -32,6 +36,7 @@ pub fn parse_args(args []string) !ParsedArgs {
 	mut path := '.'
 	mut has_path := false
 	mut format := ''
+	mut shell := ''
 	mut i := 0
 	for i < args.len {
 		arg := args[i]
@@ -69,7 +74,8 @@ pub fn parse_args(args []string) !ParsedArgs {
 				}
 				command = 'help'
 			}
-			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check', 'bundle' {
+			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check', 'bundle',
+			'completion' {
 				if command != '' {
 					return error('unexpected argument: ${arg}')
 				}
@@ -82,6 +88,13 @@ pub fn parse_args(args []string) !ParsedArgs {
 				if command in ['build', 'dev', 'check', 'bundle'] && !has_path {
 					path = arg
 					has_path = true
+					continue
+				}
+				if command == 'completion' && shell == '' {
+					if arg !in ['bash', 'zsh'] {
+						return error('unknown shell: ${arg} (want bash or zsh: vulpi completion bash or vulpi completion zsh)')
+					}
+					shell = arg
 					continue
 				}
 				if command == '' {
@@ -97,11 +110,15 @@ pub fn parse_args(args []string) !ParsedArgs {
 	if format != '' && command != 'bundle' {
 		return error('--format is only valid with bundle')
 	}
+	if command == 'completion' && shell == '' {
+		return error('completion requires a shell (bash or zsh: vulpi completion bash or vulpi completion zsh)')
+	}
 	return ParsedArgs{
 		command: command
 		json:    json
 		path:    path
 		format:  format
+		shell:   shell
 	}
 }
 
@@ -118,6 +135,7 @@ pub fn help_text() string {
 		'  check [path]  Verify formatting and run project tests\n' +
 		'  bundle [path] Bundle a built project into target/bundle (run build first)\n' +
 		'  bundle --format deb [path]  Build a .deb into target/package (Linux, run build first)\n' +
+		'  completion <bash|zsh>  Print a shell completion script (no project required)\n' +
 		'  help          Print this help text\n' +
 		'\nFlags:\n' +
 		'  --format <bundle|deb>  Bundle format for bundle (default bundle)\n' +
@@ -161,6 +179,14 @@ pub fn run_cli(argv []string) int {
 		return 2
 	}
 	match parsed.command {
+		'completion' {
+			script := completion_script(parsed.shell) or {
+				eprintln('error: ${err.msg()}')
+				return 2
+			}
+			print(script)
+			return 0
+		}
 		'help' {
 			print(help_text())
 			return 0
