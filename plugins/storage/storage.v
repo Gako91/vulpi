@@ -94,14 +94,15 @@ pub fn (s Store) set(key string, value string) ! {
 	s.scoped.write(file_name(key)!, encode_json_string(value))!
 }
 
-// delete removes the entry stored under `key`.
-// It returns an error when the key is invalid or no entry exists.
+// delete removes the entry stored under `key` via descriptor-relative
+// removal. It returns an error when the key is invalid or no entry
+// exists.
 pub fn (s Store) delete(key string) ! {
 	name := file_name(key)!
 	if !s.scoped.exists(name) {
 		return error('vulpi.plugins.storage: key not found: "${key}"')
 	}
-	os.rm(s.scoped.resolve(name)!)!
+	s.scoped.remove(name)!
 }
 
 // has reports whether an entry exists under `key`.

@@ -1,5 +1,8 @@
 module ipc
 
+import time
+import x.json2
+
 // echo_handler returns the payload prefixed with `echo:`.
 fn echo_handler(msg Message) !string {
 	return 'echo:${msg.payload}'
@@ -8,6 +11,12 @@ fn echo_handler(msg Message) !string {
 // fail_handler always returns an error.
 fn fail_handler(_msg Message) !string {
 	return error('handler failed')
+}
+
+// slow_handler sleeps briefly before returning.
+fn slow_handler(msg Message) !string {
+	time.sleep(80 * time.millisecond)
+	return 'slow:${msg.payload}'
 }
 
 // test_dispatch_registered_command covers routing to a known handler.
@@ -106,4 +115,254 @@ fn test_track_rejects_duplicate_and_empty_id() {
 		return
 	}
 	assert false, 'expected empty request id error'
+}
+
+// test_router_concurrent_dispatch_and_tracking covers thread-safety across workers.
+fn test_router_concurrent_dispatch_and_tracking() {
+	mut router := new_router()
+	router.register('echo', echo_handler)
+	mut threads := []thread bool{}
+	for w in 0 .. 8 {
+		threads << spawn fn (mut r Router, worker int) bool {
+			for i in 0 .. 25 {
+				id := 'w-${worker}-${i}'
+				res := r.send(new_message(id, 'echo', '${i}')) or { return false }
+				if res != 'echo:${i}' {
+					return false
+				}
+				r.complete(new_message(id, 'echo', 'ok')) or { return false }
+			}
+			return true
+		}(mut router, w)
+	}
+	for t in threads {
+		ok := t.wait()
+		assert ok
+	}
+	assert router.pending_count() == 0
+}
+
+// test_timeout_and_pending_eviction covers timeout dispatch and leak-free eviction.
+fn test_timeout_and_pending_eviction() {
+	mut router := new_router()
+	router.register('slow', slow_handler)
+	router.register('echo', echo_handler)
+	assert router.dispatch_with_timeout(new_message('fast-1', 'echo', 'ok'), 200)! == 'echo:ok'
+
+	mut got_timeout := false
+	router.send_with_timeout(new_message('slow-1', 'slow', 'x'), 15) or {
+		got_timeout = err.msg().contains('timed out')
+	}
+	assert got_timeout
+	assert !router.is_pending('slow-1')
+	assert router.pending_count() == 0
+
+	// Deterministic sweep_expired via explicit timestamps.
+	router.track_with_timeout_at(new_message('t1', 'echo', ''), 100, 1000)!
+	router.track_with_timeout_at(new_message('t2', 'echo', ''), 500, 1000)!
+	evicted_early := router.evict_expired(1100)
+	assert evicted_early == ['t1']
+	assert !router.is_pending('t1')
+	assert router.is_pending('t2')
+	evicted_later := router.evict_expired(1600)
+	assert evicted_later == ['t2']
+	assert router.pending_count() == 0
+}
+
+// test_cancellation_evicts_pending_and_stops_dispatch covers ipc.cancel semantics.
+fn test_cancellation_evicts_pending_and_stops_dispatch() {
+	mut router := new_router()
+	router.register('echo', echo_handler)
+	router.track(new_message('c-1', 'echo', 'hi'))!
+	assert router.cancel('c-1')
+	assert !router.is_pending('c-1')
+	assert router.is_cancelled('c-1')
+	mut denied := false
+	router.dispatch(new_message('c-1', 'echo', 'hi')) or {
+		denied = err.msg().contains('cancelled')
+	}
+	assert denied
+	router.clear_cancelled('c-1')
+	assert !router.is_cancelled('c-1')
+	assert router.dispatch(new_message('c-1', 'echo', 'hi'))! == 'echo:hi'
+}
+
+// test_async_dispatch_queue covers bounded worker pool execution and close.
+fn test_async_dispatch_queue() {
+	mut router := new_router()
+	router.register('echo', echo_handler)
+	mut queue := new_dispatch_queue(router, 2, 16)!
+	done := chan string{cap: 4}
+	// Exercise dispatch_async directly first.
+	router.dispatch_async(new_message('a-0', 'echo', 'direct'), 200, fn [done] (id string, res string, err_msg string) {
+		done <- '${id}:${res}:${err_msg}'
+	})
+	got_direct := <-done
+	assert got_direct == 'a-0:echo:direct:'
+
+	mut results := []string{}
+	for i in 0 .. 4 {
+		queue.submit(new_message('q-${i}', 'echo', '${i}'), 200, fn [done] (id string, res string, err_msg string) {
+			done <- '${id}=${res}:${err_msg}'
+		})!
+	}
+	for _ in 0 .. 4 {
+		entry := <-done
+		assert entry.ends_with(':')
+		results << entry
+	}
+	queue.close()
+	assert results.len == 4
+}
+
+// test_streaming_channel_backpressure_and_cancel covers Channel frames, acks, and cancel.
+fn test_streaming_channel_backpressure_and_cancel() {
+	mut router := new_router()
+	mut ch := router.open_channel('stream-1', 2)!
+	assert router.channel_count() == 1
+	f1 := ch.send_data('chunk-1')!
+	assert f1.event == 'channel:stream-1:data'
+	assert f1.seq == 1
+	assert ch.available_credits() == 1
+	f2 := ch.send_data('chunk-2')!
+	assert f2.seq == 2
+	assert ch.available_credits() == 0
+
+	mut blocked := false
+	ch.send_data('chunk-3') or { blocked = err.msg().contains('backpressure') }
+	assert blocked
+
+	ack := router.ack_channel('stream-1', 2)!
+	assert ack.event == 'channel:stream-1:ack'
+	assert ch.available_credits() == 2
+	f3 := ch.send_data('chunk-3')!
+	assert f3.payload == 'chunk-3'
+
+	end_frame := router.close_channel('stream-1')!
+	assert end_frame.event == 'channel:stream-1:end'
+	assert ch.is_closed()
+	assert router.channel_count() == 0
+
+	// Cancellation closes channel and prevents further sends.
+	mut ch2 := router.open_channel('stream-2', 4)!
+	assert router.cancel('stream-2')
+	assert ch2.is_cancelled()
+	assert ch2.is_closed()
+	assert router.channel_count() == 0
+
+	// Fail emits channel:<id>:error.
+	mut ch3 := new_channel('stream-3', 4)!
+	err_frame := ch3.fail('boom')!
+	assert err_frame.event == 'channel:stream-3:error'
+	assert err_frame.payload == 'boom'
+	encoded := encode_channel_frame(err_frame)
+	decoded := decode_channel_frame(encoded, 4096)!
+	assert decoded.channel_id == 'stream-3'
+	assert decoded.payload == 'boom'
+}
+
+// test_binary_envelope_chunking_and_store covers binary IPC transport.
+fn test_binary_envelope_chunking_and_store() {
+	raw_bytes := [u8(0), 1, 2, 255, 128, 64, 32, 16, 8, 4]
+	payload := BinaryPayload{
+		id:        'bin-1'
+		mime_type: 'application/octet-stream'
+		data:      raw_bytes
+	}
+	wire := encode_binary_envelope(payload)!
+	decoded := decode_binary_envelope(wire, 1024)!
+	assert decoded.id == 'bin-1'
+	assert decoded.data == raw_bytes
+
+	// Oversized envelope is rejected before base64 decode.
+	mut oversize := false
+	decode_binary_envelope(wire, 4) or { oversize = err.msg().contains('exceeds') }
+	assert oversize
+
+	// Chunk and reassemble out-of-order.
+	chunks := chunk_binary_payload(payload, 3)!
+	assert chunks.len == 4
+	mut assembler := new_binary_assembler(1024)
+	step1 := assembler.add_chunk(chunks[2])!
+	assert !step1.complete
+	step2 := assembler.add_chunk(chunks[0])!
+	assert !step2.complete
+	step3 := assembler.add_chunk(chunks[3])!
+	assert !step3.complete
+	step4 := assembler.add_chunk(chunks[1])!
+	assert step4.complete
+	assert step4.payload.data == raw_bytes
+	assert assembler.pending_count() == 0
+
+	// BinaryStore tracks capacity and cleans up on take().
+	mut store := new_binary_store(16)
+	uri := store.put(payload)!
+	assert uri == 'vulpi://ipc-bin/bin-1'
+	assert store.total_bytes_used() == 10
+	mut full := false
+	store.put(BinaryPayload{ id: 'bin-2', data: [u8(1), 2, 3, 4, 5, 6, 7] }) or {
+		full = err.msg().contains('capacity')
+	}
+	assert full
+	taken := store.take('bin-1')!
+	assert taken.data == raw_bytes
+	assert store.total_bytes_used() == 0
+}
+
+// test_schema_and_typescript_codegen covers CommandSpec, JSON Schema, and TS generation.
+fn test_schema_and_typescript_codegen() {
+	mut router := new_router()
+	spec_read := CommandSpec{
+		command:         'fs.read'
+		description:     'Read a scoped text file.'
+		capability:      'fs.read'
+		payload_format:  'text'
+		input_type_name: 'FsReadInput'
+		input_fields:    [
+			FieldSpec{
+				name: 'path'
+				kind: .string_type
+			},
+		]
+		output_kind:     .string_type
+	}
+	spec_os := CommandSpec{
+		command:          'os.info'
+		description:      'Return host operating system info.'
+		capability:       'os.info'
+		payload_format:   'empty'
+		output_type_name: 'OsInfo'
+		output_fields:    [
+			FieldSpec{
+				name: 'os_name'
+				kind: .string_type
+			},
+			FieldSpec{
+				name: 'arch'
+				kind: .string_type
+			},
+		]
+	}
+	router.register_spec(spec_os)!
+	router.register_spec(spec_read)!
+	// Specs must be returned deterministically sorted by command.
+	specs := router.specs()
+	assert specs.len == 2
+	assert specs[0].command == 'fs.read'
+	assert specs[1].command == 'os.info'
+
+	schema_json := export_json_schema(specs)
+	decoded := json2.decode[json2.Any](schema_json)!
+	assert decoded.as_map()['title']!.str() == 'Vulpi IPC Command Schema'
+
+	ts_a := generate_typescript_bindings(specs)
+	ts_b := generate_typescript_bindings([spec_read, spec_os])
+	assert ts_a == ts_b
+	assert ts_a.contains('export interface OsInfo')
+	assert ts_a.contains("'fs.read': { input: FsReadInput; output: string };")
+	assert ts_a.contains('async fsRead(input: FsReadInput): Promise<string>')
+	assert ts_a.contains('async osInfo(): Promise<OsInfo>')
+
+	dts := generate_typescript_dts(specs)
+	assert dts.contains('export declare function createTypedClient(invoker: VulpiInvoker): VulpiTypedClient;')
 }

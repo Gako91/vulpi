@@ -68,13 +68,20 @@ fn test_is_path_allowed_inside_scope() {
 	assert !is_path_allowed([], 'data/file.txt')
 }
 
-// test_is_path_allowed_denies_traversal covers traversal denial.
+// test_is_path_allowed_denies_traversal covers traversal denial including
+// backslashes, null bytes, and URI-encoded / double-encoded traversal.
 fn test_is_path_allowed_denies_traversal() {
 	assert !is_path_allowed(['data'], '../secret.txt')
 	assert !is_path_allowed(['data'], 'data/../secret.txt')
 	assert !is_path_allowed(['data'], 'data/../../secret.txt')
 	assert !is_path_allowed(['data'], '..\\secret.txt')
 	assert !is_path_allowed(['..'], 'data/file.txt')
+	assert !is_path_allowed(['data'], 'data/%2e%2e/secret.txt')
+	assert !is_path_allowed(['data'], 'data/%2E%2E%5Csecret.txt')
+	assert !is_path_allowed(['data'], 'data/..%2fsecret.txt')
+	assert !is_path_allowed(['data'], 'data/%252e%252e%252fsecret.txt')
+	assert !is_path_allowed(['data'], 'data/file\x00.txt')
+	assert !is_path_allowed(['data'], 'data/file%00.txt')
 }
 
 // test_check_path_scoped covers the combined command and path check.
@@ -91,12 +98,107 @@ fn test_check_path_scoped() {
 	assert !set.check_path_at('fs.write', 'main', 'data', 'data/file.txt', 100)
 }
 
-// test_clean_path covers pure string path cleaning.
+// test_clean_path covers pure string path cleaning and adversarial encodings.
 fn test_clean_path() {
 	assert clean_path('data//a/./b.txt')! == 'data/a/b.txt'
-	clean_path('../secret.txt') or {
-		assert err.msg().contains('traversal')
-		return
+	assert clean_path('data/hello%20world.txt')! == 'data/hello%20world.txt'
+	for bad in ['../secret.txt', '%2e%2e/secret', 'a\\..\\b', 'a\x00b', 'a%00b', '%252e%252e'] {
+		mut failed := false
+		clean_path(bad) or {
+			failed = err.msg().contains('traversal')
+		}
+		assert failed, 'expected traversal error for ${bad}'
 	}
-	assert false, 'expected traversal error'
+}
+
+// test_load_manifest_json_vulpi_config covers parsing vulpi.config.json
+// with per-window, per-origin, path-scope, HTTP host, and navigation rules.
+fn test_load_manifest_json_vulpi_config() {
+	raw := '{
+		"id": "dev.vulpi.notes",
+		"name": "Vulpi Notes",
+		"version": "1.0.0",
+		"entry": "main.v",
+		"allowed_origins": ["vulpi://app"],
+		"windows": [
+			{
+				"id": "main",
+				"title": "Notes",
+				"width": 900,
+				"height": 700,
+				"allow": [
+					{"command": "fs.read", "paths": ["notes", "notes/public"]},
+					{"commands": ["storage.get", "storage.set"]}
+				],
+				"deny": [
+					{"command": "fs.write"}
+				]
+			}
+		],
+		"capabilities": {
+			"allow": [
+				{"window": "*", "command": "os.info"}
+			],
+			"deny": [
+				{"window": "secondary", "command": "os.info"}
+			],
+			"http": {
+				"allowed_hosts": ["api.example.com", "localhost"]
+			},
+			"remote": {
+				"allow_remote": true,
+				"navigation_allowlist": ["https://docs.example.com"]
+			}
+		}
+	}'
+	cfg := load_manifest_json(raw)!
+	assert cfg.app_id == 'dev.vulpi.notes'
+	assert cfg.name == 'Vulpi Notes'
+	assert cfg.entry == 'main.v'
+	assert cfg.is_http_host_allowed('API.EXAMPLE.COM:443')
+	assert !cfg.is_http_host_allowed('evil.example.com')
+
+	perms := cfg.to_permission_set()
+	assert perms.check('os.info', 'main', 'vulpi://app')
+	assert !perms.check('os.info', 'secondary', 'vulpi://app')
+	assert perms.check('storage.get', 'main', 'vulpi://app')
+	assert !perms.check('storage.get', 'other', 'vulpi://app')
+	assert !perms.check('fs.write', 'main', 'vulpi://app')
+	assert perms.check_path('fs.read', 'main', 'notes', 'notes/a.txt')
+	assert !perms.check_path('fs.read', 'main', 'notes', '../secret.txt')
+
+	assert cfg.is_navigation_allowed('vulpi://app/index.html')
+	assert cfg.is_navigation_allowed('https://docs.example.com/guide')
+	assert !cfg.is_navigation_allowed('https://evil.example.com/')
+	assert !cfg.is_navigation_allowed('http://docs.example.com/')
+	assert !cfg.is_navigation_allowed('javascript:alert(1)')
+	assert !cfg.is_navigation_allowed('https://user:pass@docs.example.com/')
+}
+
+// test_load_manifest_json_empty_denies_all covers deny-by-default manifest.
+fn test_load_manifest_json_empty_denies_all() {
+	cfg := load_manifest_json('{}')!
+	perms := cfg.to_permission_set()
+	assert !perms.check('os.info', 'main', '')
+	assert !cfg.is_http_host_allowed('example.com')
+	assert !cfg.is_navigation_allowed('https://example.com/')
+	assert cfg.is_navigation_allowed('vulpi://app/')
+}
+
+// test_load_manifest_json_rejects_invalid_inputs covers manifest validation errors.
+fn test_load_manifest_json_rejects_invalid_inputs() {
+	bad := [
+		'',
+		'[]',
+		'{broken',
+		'{"allow":[{"command":""}]}',
+		'{"allow":[{"command":"fs.read","paths":["../escape"]}]}',
+		'{"http_allowed_hosts":["*.example.com"]}',
+		'{"navigation_allowlist":["javascript:alert(1)"]}',
+	]
+	for item in bad {
+		mut failed := false
+		load_manifest_json(item) or { failed = true }
+		assert failed, 'expected invalid manifest to fail: ${item}'
+	}
 }
