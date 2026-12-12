@@ -946,3 +946,61 @@ fn test_macos_entitlements_and_windows_dpi_nsis_wix_and_sbom() {
 	assert spdx.contains('"spdxVersion": "SPDX-2.3"')
 	assert spdx.contains(h_exe)
 }
+
+fn test_media_framework_assets_car_external_bins_and_dmg_layout() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-dez-ext')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'bin'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'app-bin')!
+	os.write_file(os.join_path(src, 'bin', 'helper-aarch64-apple-darwin'), 'sidecar-bin')!
+	os.write_file(os.join_path(src, 'assets', 'Assets.car'), 'car-bytes')!
+	os.write_file(os.join_path(src, 'assets', 'AppIcon.icns'), 'icns-bytes')!
+	os.write_file(os.join_path(src, 'assets', 'dmg-bg.png'), 'bg-bytes')!
+
+	cfg := PackageConfig{
+		name:                   'my-app'
+		version:                '2.0.0'
+		binary:                 'build/my-app'
+		icns:                   'assets/AppIcon.icns'
+		assets_car:             'assets/Assets.car'
+		external_bins:          ['bin/helper-aarch64-apple-darwin']
+		bundle_media_framework: true
+		dmg_background:         'assets/dmg-bg.png'
+		dmg_window_width:       720
+		dmg_window_height:      480
+		dmg_icon_size:          128
+	}
+
+	apprun := cfg.appimage_apprun()!
+	assert apprun.contains('GST_PLUGIN_PATH')
+	assert apprun.contains('LD_LIBRARY_PATH')
+	assert build_linux_patchelf_args('patchelf', '/tmp/bin', '\$ORIGIN/../lib') == [
+		'patchelf',
+		'--set-rpath',
+		'\$ORIGIN/../lib',
+		'/tmp/bin',
+	]
+
+	appdir := os.join_path(root, 'AppDir')
+	appdir_files := cfg.materialize_appdir(src, appdir)!
+	assert appdir_files.contains('usr/bin/helper-aarch64-apple-darwin')
+	assert os.is_file(os.join_path(appdir, 'usr', 'bin', 'helper-aarch64-apple-darwin'))
+
+	mac_out := os.join_path(root, 'mac')
+	mac_files := cfg.materialize_macos_bundle(src, mac_out)!
+	assert mac_files.contains('My-app.app/Contents/Resources/Assets.car')
+	assert mac_files.contains('My-app.app/Contents/MacOS/helper')
+	assert os.read_file(os.join_path(mac_out, 'My-app.app', 'Contents', 'Resources', 'Assets.car'))! == 'car-bytes'
+	assert os.read_file(os.join_path(mac_out, 'My-app.app', 'Contents', 'MacOS', 'helper'))! == 'sidecar-bin'
+
+	layout := cfg.macos_dmg_layout_script('MyApp')!
+	assert layout.contains('{100, 100, 820, 580}')
+	assert layout.contains('set icon size of viewOptions to 128')
+	assert layout.contains('.background:dmg-bg.png')
+}

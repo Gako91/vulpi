@@ -1,6 +1,7 @@
 module fs
 
 import os
+import vulpi.capabilities
 
 // make_test_root returns a unique temporary root and ensures it is empty.
 fn make_test_root(name string) string {
@@ -149,4 +150,118 @@ fn test_new_scoped_fs_denies_empty_root() {
 		return
 	}
 	assert false, 'expected empty root to be denied'
+}
+
+// test_atomic_move_tree_canonical_and_export covers Track B hardened fs operations.
+fn test_atomic_move_tree_canonical_and_export() {
+	root := make_test_root('trackb')
+	export_dir := make_test_root('export')
+	defer { os.rmdir_all(root) or {} }
+	defer { os.rmdir_all(export_dir) or {} }
+
+	scoped := new_scoped_fs(root)!
+	scoped.write_bytes_atomic('cfg/secret.json', '{"k":"v"}'.bytes(), 0o600)!
+	assert scoped.read('cfg/secret.json')! == '{"k":"v"}'
+
+	$if !windows {
+		st := scoped.stat('cfg/secret.json')!
+		assert st.mode == 0o600
+	}
+
+	assert !(scoped.has_link_below('cfg/secret.json')!)
+	$if !windows {
+		os.symlink(os.join_path(root, 'cfg/secret.json'), os.join_path(root, 'cfg/alias.json'))!
+		assert scoped.has_link_below('cfg/alias.json')!
+		scoped.remove('cfg/alias.json')!
+	}
+
+	// Move file into another subdir
+	scoped.move('cfg/secret.json', 'archive/secret.json')!
+	assert !scoped.exists('cfg/secret.json')
+	assert scoped.read('archive/secret.json')! == '{"k":"v"}'
+
+	// Canonical path stays inside real_path(root)
+	canon := scoped.canonical_path('archive/secret.json')!
+	assert canon.starts_with(os.real_path(root))
+	assert canon.ends_with('/archive/secret.json') || canon.ends_with('\\archive\\secret.json')
+
+	// Tree with depth and max_entries
+	scoped.write('archive/nested/deep.txt', '1234')!
+	shallow := scoped.tree('', TreeOptions{ depth: 1, max_entries: 100 })!
+	assert shallow.any(it.path == 'archive' && it.is_dir)
+	assert !shallow.any(it.path == 'archive/secret.json')
+
+	deep := scoped.tree('', TreeOptions{ depth: 4, max_entries: 100 })!
+	assert deep.any(it.path == 'archive/nested/deep.txt' && !it.is_dir && it.size == 4
+		&& it.modified_ms > 0)
+
+	capped := scoped.tree('', TreeOptions{ depth: 4, max_entries: 2 })!
+	assert capped.len == 2
+
+	// Export file respects overwrite=false and overwrite=true
+	dst_file := os.join_path(export_dir, 'out.json')
+	exported := scoped.export_file('archive/secret.json', dst_file, ExportOptions{})!
+	assert os.read_file(exported)! == '{"k":"v"}'
+	mut second_denied := false
+	scoped.export_file('archive/secret.json', dst_file, ExportOptions{ overwrite: false }) or {
+		second_denied = true
+	}
+	assert second_denied
+	scoped.export_file('archive/nested/deep.txt', dst_file, ExportOptions{ overwrite: true })!
+	assert os.read_file(dst_file)! == '1234'
+}
+
+// test_multi_root_and_dynamic_grants verifies named roots and GrantRegistry checks.
+fn test_multi_root_and_dynamic_grants() {
+	base := make_test_root('multiroot')
+	granted_dir := make_test_root('granted')
+	defer { os.rmdir_all(base) or {} }
+	defer { os.rmdir_all(granted_dir) or {} }
+	os.mkdir_all(granted_dir)!
+
+	cfg := RootConfig{
+		app_id:         'demo'
+		app_dir:        os.join_path(base, 'app')
+		app_data_dir:   os.join_path(base, 'appdata')
+		app_config_dir: os.join_path(base, 'appconfig')
+		app_cache_dir:  os.join_path(base, 'appcache')
+		app_log_dir:    os.join_path(base, 'applog')
+		cache_dir:      os.join_path(base, 'cache')
+		config_dir:     os.join_path(base, 'config')
+		data_dir:       os.join_path(base, 'data')
+		resource_dir:   os.join_path(base, 'resource')
+		home_dir:       os.join_path(base, 'home')
+		temp_dir:       os.join_path(base, 'temp')
+	}
+	mut grants := capabilities.new_grant_registry()
+	mut mr := new_multi_root_fs(cfg)
+	mr.attach_grants(grants)
+
+	app_data := mr.fs_for('AppData')!
+	app_data.write('note.txt', 'hello-root')!
+	mr.copy_between('AppData', 'note.txt', 'AppCache', 'cached.txt', 'wv-1')!
+	assert mr.fs_for('AppCache')!.read('cached.txt')! == 'hello-root'
+	mr.move_between('AppCache', 'cached.txt', 'Temp', 'moved.txt', 'wv-1')!
+	assert mr.fs_for('Temp')!.read('moved.txt')! == 'hello-root'
+	assert mr.temp_folders().len >= 1
+
+	// Absolute path without grant must fail closed
+	ext_file := os.join_path(granted_dir, 'ext.txt')
+	os.write_file(ext_file, 'secret')!
+	mut denied := false
+	mr.resolve_access('', ext_file, .read, 'wv-1') or { denied = true }
+	assert denied
+
+	// Grant dir access for wv-1 -> succeeds for wv-1 on child files, denied for wv-2
+	_ = grants.grant(capabilities.GrantRequest{
+		path:       granted_dir
+		mode:       .dir
+		webview_id: 'wv-1'
+	})!
+	ext_fs, ext_rel := mr.resolve_access('', ext_file, .read, 'wv-1')!
+	assert ext_fs.read(ext_rel)! == 'secret'
+
+	mut wrong_wv := false
+	mr.resolve_access('', ext_file, .read, 'wv-2') or { wrong_wv = true }
+	assert wrong_wv
 }

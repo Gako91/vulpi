@@ -43,6 +43,14 @@ pub:
 	wix_upgrade_code string
 	// formats lists preferred bundle/package formats.
 	formats []string
+	// bundle_media_framework opts Linux AppImage into GStreamer + patchelf RPATH bundling.
+	bundle_media_framework bool
+	// assets_car specifies a compiled macOS `Assets.car` path.
+	assets_car string
+	// external_bins lists auxiliary external/sidecar binary paths.
+	external_bins []string
+	// dmg_background specifies a custom macOS DMG background image.
+	dmg_background string
 }
 
 // VulpiProjectConfig holds parsed `vulpi.config.json` and `v.mod` fields.
@@ -217,23 +225,27 @@ pub fn parse_vulpi_config_json(raw string, vmod_content string, vmod_caps []stri
 		bundle_id = app_id
 	}
 	bundle_cfg := VulpiBundleConfig{
-		bundle_id:             bundle_id
-		icon:                  cfg_str(b_map, 'icon')
-		icns:                  cfg_str(b_map, 'icns')
-		ico:                   cfg_str(b_map, 'ico')
-		architecture:          cfg_str(b_map, 'architecture')
-		maintainer:            cfg_str(b_map, 'maintainer')
-		category:              cfg_str(b_map, 'category')
-		mime_types:            cfg_str_list(b_map, 'mime_types')
-		license:               cfg_str(b_map, 'license')
-		homepage:              cfg_str(b_map, 'homepage')
-		webview2_loader:       cfg_str(b_map, 'webview2_loader')
-		webview2_bootstrapper: cfg_str(b_map, 'webview2_bootstrapper')
-		entitlements:          cfg_str(b_map, 'entitlements')
-		codesign_identity:     cfg_str(b_map, 'codesign_identity')
-		notarize_profile:      cfg_str(b_map, 'notarize_profile')
-		wix_upgrade_code:      cfg_str(b_map, 'wix_upgrade_code')
-		formats:               cfg_str_list(b_map, 'formats')
+		bundle_id:              bundle_id
+		icon:                   cfg_str(b_map, 'icon')
+		icns:                   cfg_str(b_map, 'icns')
+		ico:                    cfg_str(b_map, 'ico')
+		architecture:           cfg_str(b_map, 'architecture')
+		maintainer:             cfg_str(b_map, 'maintainer')
+		category:               cfg_str(b_map, 'category')
+		mime_types:             cfg_str_list(b_map, 'mime_types')
+		license:                cfg_str(b_map, 'license')
+		homepage:               cfg_str(b_map, 'homepage')
+		webview2_loader:        cfg_str(b_map, 'webview2_loader')
+		webview2_bootstrapper:  cfg_str(b_map, 'webview2_bootstrapper')
+		entitlements:           cfg_str(b_map, 'entitlements')
+		codesign_identity:      cfg_str(b_map, 'codesign_identity')
+		notarize_profile:       cfg_str(b_map, 'notarize_profile')
+		wix_upgrade_code:       cfg_str(b_map, 'wix_upgrade_code')
+		formats:                cfg_str_list(b_map, 'formats')
+		bundle_media_framework: cfg_bool(b_map, 'bundle_media_framework')
+		assets_car:             cfg_str(b_map, 'assets_car')
+		external_bins:          cfg_str_list(b_map, 'external_bins')
+		dmg_background:         cfg_str(b_map, 'dmg_background')
 	}
 
 	return VulpiProjectConfig{
@@ -278,6 +290,14 @@ fn cfg_str(m map[string]json2.Any, key string) string {
 	return match v {
 		string { v }
 		else { '' }
+	}
+}
+
+fn cfg_bool(m map[string]json2.Any, key string) bool {
+	v := m[key] or { return false }
+	return match v {
+		bool { v }
+		else { false }
 	}
 }
 

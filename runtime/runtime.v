@@ -36,6 +36,9 @@ pub type EventHandler = fn (Event) !
 // and returns its textual result.
 pub type CommandHandler = fn (string) !string
 
+// CleanupHook is invoked during `App.shutdown` to release runtime resources.
+pub type CleanupHook = fn ()
+
 // Backend supplies native window operations for the runtime. The
 // runtime owns no native window; it drives this interface instead.
 pub interface Backend {
@@ -149,6 +152,12 @@ mut:
 	commands         map[string]bool
 	command_handlers map[string]CommandHandler
 	handlers         map[string][]EventHandler
+	cleanup_hooks    []CleanupHook
+}
+
+// on_shutdown registers a unified cleanup hook executed during `finish_shutdown`.
+pub fn (mut a App) on_shutdown(hook CleanupHook) {
+	a.cleanup_hooks << hook
 }
 
 // new_app creates an application in the `.init` state that will create
@@ -280,6 +289,11 @@ pub fn (mut a App) finish_shutdown() ! {
 		return error('vulpi.runtime: finish_shutdown from ${a.state} is invalid')
 	}
 	a.backend.destroy_window(a.window_id)!
+	for i := a.cleanup_hooks.len - 1; i >= 0; i-- {
+		hook := a.cleanup_hooks[i]
+		hook()
+	}
+	a.cleanup_hooks.clear()
 	a.emit('stopped', a.config.name) or {}
 	a.state = .stopped
 }

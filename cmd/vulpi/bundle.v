@@ -2,6 +2,7 @@ module main
 
 import os
 import vulpi.bundler
+import x.json2
 
 // supported_bundle_formats lists every `--format` accepted by `bundle`/`package`.
 pub const supported_bundle_formats = ['bundle', 'deb', 'appimage', 'rpm', 'tar.gz', 'app', 'dmg',
@@ -70,6 +71,14 @@ pub:
 	homepage string
 	// resources_dir is the optional frontend `dist/` directory relative to project_dir.
 	resources_dir string
+	// bundle_media_framework opts Linux AppImage into GStreamer + patchelf RPATH bundling.
+	bundle_media_framework bool
+	// assets_car is the optional macOS `Assets.car` relative path.
+	assets_car string
+	// external_bins lists auxiliary external/sidecar binaries.
+	external_bins []string
+	// dmg_background is the optional custom DMG background image path.
+	dmg_background string
 }
 
 // parse_vmod_field extracts a quoted or bare field value from v.mod content.
@@ -150,26 +159,30 @@ pub fn make_bundle_plan_with_config(project_dir string, project_name string, vmo
 	dist_rel := resolve_dist_dir(project_dir, proj_cfg)
 
 	cfg := bundler.PackageConfig{
-		name:                  project_name.to_lower()
-		version:               version
-		binary:                binary_rel
-		icon:                  resolved_icon
-		description:           desc
-		bundle_id:             proj_cfg.bundle.bundle_id
-		app_category:          proj_cfg.bundle.category
-		mime_types:            proj_cfg.bundle.mime_types
-		icns:                  proj_cfg.bundle.icns
-		ico:                   proj_cfg.bundle.ico
-		webview2_loader:       wv2_loader
-		webview2_bootstrapper: proj_cfg.bundle.webview2_bootstrapper
-		entitlements:          proj_cfg.bundle.entitlements
-		codesign_identity:     proj_cfg.bundle.codesign_identity
-		notarize_profile:      proj_cfg.bundle.notarize_profile
-		architecture:          proj_cfg.bundle.architecture
-		maintainer:            proj_cfg.bundle.maintainer
-		license:               proj_cfg.bundle.license
-		homepage:              proj_cfg.bundle.homepage
-		resources_dir:         dist_rel
+		name:                   project_name.to_lower()
+		version:                version
+		binary:                 binary_rel
+		icon:                   resolved_icon
+		description:            desc
+		bundle_id:              proj_cfg.bundle.bundle_id
+		app_category:           proj_cfg.bundle.category
+		mime_types:             proj_cfg.bundle.mime_types
+		icns:                   proj_cfg.bundle.icns
+		ico:                    proj_cfg.bundle.ico
+		webview2_loader:        wv2_loader
+		webview2_bootstrapper:  proj_cfg.bundle.webview2_bootstrapper
+		entitlements:           proj_cfg.bundle.entitlements
+		codesign_identity:      proj_cfg.bundle.codesign_identity
+		notarize_profile:       proj_cfg.bundle.notarize_profile
+		architecture:           proj_cfg.bundle.architecture
+		maintainer:             proj_cfg.bundle.maintainer
+		license:                proj_cfg.bundle.license
+		homepage:               proj_cfg.bundle.homepage
+		resources_dir:          dist_rel
+		bundle_media_framework: proj_cfg.bundle.bundle_media_framework
+		assets_car:             proj_cfg.bundle.assets_car
+		external_bins:          proj_cfg.bundle.external_bins
+		dmg_background:         proj_cfg.bundle.dmg_background
 	}
 
 	mut output := 'target/bundle'
@@ -223,61 +236,69 @@ pub fn make_bundle_plan_with_config(project_dir string, project_name string, vmo
 	}
 
 	return BundlePlan{
-		project_dir:           project_dir
-		project_name:          project_name
-		package_name:          cfg.name
-		version:               cfg.version
-		binary:                cfg.binary
-		icon:                  cfg.icon
-		description:           cfg.description
-		output:                output
-		files:                 files
-		format:                format
-		deb_file:              deb_file
-		package_output:        package_output
-		staging:               staging
-		bundle_id:             cfg.bundle_id
-		architecture:          cfg.architecture
-		maintainer:            cfg.maintainer
-		category:              cfg.app_category
-		mime_types:            cfg.mime_types
-		icns:                  cfg.icns
-		ico:                   cfg.ico
-		webview2_loader:       cfg.webview2_loader
-		webview2_bootstrapper: cfg.webview2_bootstrapper
-		entitlements:          cfg.entitlements
-		codesign_identity:     cfg.codesign_identity
-		notarize_profile:      cfg.notarize_profile
-		wix_upgrade_code:      proj_cfg.bundle.wix_upgrade_code
-		license:               cfg.license
-		homepage:              cfg.homepage
-		resources_dir:         cfg.resources_dir
+		project_dir:            project_dir
+		project_name:           project_name
+		package_name:           cfg.name
+		version:                cfg.version
+		binary:                 cfg.binary
+		icon:                   cfg.icon
+		description:            cfg.description
+		output:                 output
+		files:                  files
+		format:                 format
+		deb_file:               deb_file
+		package_output:         package_output
+		staging:                staging
+		bundle_id:              cfg.bundle_id
+		architecture:           cfg.architecture
+		maintainer:             cfg.maintainer
+		category:               cfg.app_category
+		mime_types:             cfg.mime_types
+		icns:                   cfg.icns
+		ico:                    cfg.ico
+		webview2_loader:        cfg.webview2_loader
+		webview2_bootstrapper:  cfg.webview2_bootstrapper
+		entitlements:           cfg.entitlements
+		codesign_identity:      cfg.codesign_identity
+		notarize_profile:       cfg.notarize_profile
+		wix_upgrade_code:       proj_cfg.bundle.wix_upgrade_code
+		license:                cfg.license
+		homepage:               cfg.homepage
+		resources_dir:          cfg.resources_dir
+		bundle_media_framework: proj_cfg.bundle.bundle_media_framework
+		assets_car:             proj_cfg.bundle.assets_car
+		external_bins:          proj_cfg.bundle.external_bins
+		dmg_background:         proj_cfg.bundle.dmg_background
 	}
 }
 
 // bundle_config maps a BundlePlan to a bundler PackageConfig.
 pub fn bundle_config(plan BundlePlan) bundler.PackageConfig {
 	return bundler.PackageConfig{
-		name:                  plan.package_name
-		version:               plan.version
-		binary:                plan.binary
-		icon:                  plan.icon
-		description:           plan.description
-		bundle_id:             plan.bundle_id
-		app_category:          plan.category
-		mime_types:            plan.mime_types
-		icns:                  plan.icns
-		ico:                   plan.ico
-		webview2_loader:       plan.webview2_loader
-		webview2_bootstrapper: plan.webview2_bootstrapper
-		entitlements:          plan.entitlements
-		codesign_identity:     plan.codesign_identity
-		notarize_profile:      plan.notarize_profile
-		architecture:          plan.architecture
-		maintainer:            plan.maintainer
-		license:               plan.license
-		homepage:              plan.homepage
-		resources_dir:         plan.resources_dir
+		name:                   plan.package_name
+		version:                plan.version
+		binary:                 plan.binary
+		icon:                   plan.icon
+		description:            plan.description
+		bundle_id:              plan.bundle_id
+		app_category:           plan.category
+		mime_types:             plan.mime_types
+		icns:                   plan.icns
+		ico:                    plan.ico
+		webview2_loader:        plan.webview2_loader
+		webview2_bootstrapper:  plan.webview2_bootstrapper
+		entitlements:           plan.entitlements
+		codesign_identity:      plan.codesign_identity
+		notarize_profile:       plan.notarize_profile
+		architecture:           plan.architecture
+		maintainer:             plan.maintainer
+		license:                plan.license
+		homepage:               plan.homepage
+		resources_dir:          plan.resources_dir
+		bundle_media_framework: plan.bundle_media_framework
+		assets_car:             plan.assets_car
+		external_bins:          plan.external_bins
+		dmg_background:         plan.dmg_background
 	}
 }
 
@@ -309,8 +330,71 @@ pub fn bundle_plan_json(plan BundlePlan) string {
 	return '{"command":"bundle","format":"${json_escape(plan.format)}","project_dir":"${json_escape(plan.project_dir)}","project_name":"${json_escape(plan.project_name)}","package_name":"${json_escape(plan.package_name)}","version":"${json_escape(plan.version)}","binary":"${json_escape(plan.binary)}","icon":"${json_escape(plan.icon)}","description":"${json_escape(plan.description)}","output":"${json_escape(plan.output)}","files":${json_string_array(plan.files)},"plan_only":true}'
 }
 
+// verify_bundle_manifest verifies SHA-256 checksums and exact byte sizes in
+// `<project_dir>/<manifest_rel>` (default `manifest.json`) before bundling.
+pub fn verify_bundle_manifest(project_dir string, manifest_rel string) !int {
+	rel := if manifest_rel.trim_space() == '' { 'manifest.json' } else { manifest_rel.trim_space() }
+	mpath := os.join_path(project_dir, rel)
+	if !os.is_file(mpath) {
+		return 0
+	}
+	raw := os.read_file(mpath)!
+	root_any := json2.decode[json2.Any](raw) or {
+		return error('vulpi.bundle: invalid ${rel} JSON: ${err.msg()}')
+	}
+	root_map := root_any.as_map()
+	files_any := root_map['files'] or { return 0 }
+	mut checked := 0
+	match files_any {
+		[]json2.Any {
+			for item in files_any {
+				fm := item.as_map()
+				f_path := cfg_str(fm, 'path')
+				want_sha := cfg_str(fm, 'sha256').to_lower()
+				want_size := if sz := fm['size'] { sz.i64() } else { i64(-1) }
+				verify_manifest_entry(project_dir, f_path, want_sha, want_size)!
+				checked++
+			}
+		}
+		map[string]json2.Any {
+			for f_path, item in files_any {
+				fm := item.as_map()
+				want_sha := cfg_str(fm, 'sha256').to_lower()
+				want_size := if sz := fm['size'] { sz.i64() } else { i64(-1) }
+				verify_manifest_entry(project_dir, f_path, want_sha, want_size)!
+				checked++
+			}
+		}
+		else {}
+	}
+	return checked
+}
+
+fn verify_manifest_entry(project_dir string, rel string, want_sha string, want_size i64) ! {
+	if rel.trim_space() == '' || rel.contains('..') || rel.starts_with('/') || rel.contains('\0') {
+		return error('vulpi.bundle: unsafe manifest entry path "${rel}"')
+	}
+	full := os.join_path(project_dir, rel)
+	if !os.is_file(full) {
+		return error('vulpi.bundle: manifest entry missing file "${rel}"')
+	}
+	if want_size >= 0 {
+		actual_size := i64(os.file_size(full))
+		if actual_size != want_size {
+			return error('vulpi.bundle: manifest size mismatch for "${rel}" (got ${actual_size}, want ${want_size})')
+		}
+	}
+	if want_sha != '' {
+		actual_sha := bundler.compute_sha256_file(full)!
+		if actual_sha.to_lower() != want_sha {
+			return error('vulpi.bundle: manifest SHA-256 mismatch for "${rel}" (got ${actual_sha}, want ${want_sha})')
+		}
+	}
+}
+
 // run_bundle_plan materializes a BundlePlan into <project>/target/bundle.
 pub fn run_bundle_plan(plan BundlePlan) ![]string {
+	verify_bundle_manifest(plan.project_dir, 'manifest.json')!
 	bin_abs := os.join_path(plan.project_dir, plan.binary)
 	if !os.is_file(bin_abs) {
 		return error('built binary not found: ${bin_abs} (run `vulpi build ${plan.project_dir}` first)')
@@ -356,6 +440,7 @@ pub fn run_deb_package_plan(plan BundlePlan) !string {
 
 // run_bundle_plan_format dispatches on plan.format and returns created artifact paths.
 pub fn run_bundle_plan_format(plan BundlePlan) ![]string {
+	verify_bundle_manifest(plan.project_dir, 'manifest.json')!
 	bin_abs := os.join_path(plan.project_dir, plan.binary)
 	if !os.is_file(bin_abs) {
 		return error('built binary not found: ${bin_abs} (run `vulpi build ${plan.project_dir}` first)')

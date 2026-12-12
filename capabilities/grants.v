@@ -1,0 +1,362 @@
+// Dynamic filesystem grants (`GrantRegistry`) supporting temporary and
+// persistent read/write/dir grants, expiration, revocation, and
+// per-webview ownership. Integrated with `AssetRegistry`, dialogs,
+// file drops, HTTP downloads, and scoped filesystem access.
+module capabilities
+
+import os
+import sync
+import time
+import x.json2
+
+// GrantMode enumerates the access modes permitted by a `DynamicGrant`.
+pub enum GrantMode {
+	read
+	write
+	read_write
+	dir
+}
+
+// grant_mode_name returns the canonical wire string (`read`, `write`, `read_write`, `dir`).
+pub fn grant_mode_name(mode GrantMode) string {
+	return match mode {
+		.read { 'read' }
+		.write { 'write' }
+		.read_write { 'read_write' }
+		.dir { 'dir' }
+	}
+}
+
+// parse_grant_mode parses a case-insensitive grant mode string.
+pub fn parse_grant_mode(raw string) !GrantMode {
+	return match raw.trim_space().to_lower() {
+		'read' { GrantMode.read }
+		'write' { GrantMode.write }
+		'read_write', 'readwrite', 'rw' { GrantMode.read_write }
+		'dir', 'directory' { GrantMode.dir }
+		else { error('capabilities.grants: invalid grant mode "${raw}"') }
+	}
+}
+
+// GrantRequest configures a new dynamic filesystem grant.
+pub struct GrantRequest {
+pub:
+	// path is the target file or directory path to grant.
+	path string
+	// mode specifies the requested access level.
+	mode GrantMode = .read
+	// persistent marks whether the grant should survive across restarts.
+	persistent bool
+	// webview_id scopes the grant to one webview when non-empty (`*` or `''` = any).
+	webview_id string
+	// expires_at is the Unix expiry timestamp in seconds (`0` = never expires).
+	expires_at i64
+}
+
+// DynamicGrant represents an active dynamic filesystem grant.
+pub struct DynamicGrant {
+pub:
+	// id is the unique grant identifier.
+	id string
+	// path is the canonicalized granted file or directory path.
+	path string
+	// mode is the canonical mode name (`read`, `write`, `read_write`, `dir`).
+	mode string
+	// persistent reports whether this grant is persisted across restarts.
+	persistent bool
+	// webview_id is the owning webview identifier (`''` = any webview).
+	webview_id string
+	// expires_at is the Unix expiry timestamp in seconds (`0` = no expiry).
+	expires_at i64
+	// created_at is the Unix creation timestamp in seconds.
+	created_at i64
+}
+
+// clean_grant_path normalizes separators to `/`, removes redundant `/` and `.`
+// segments, preserves leading `/` or Windows drive letter, and rejects `\0`,
+// `..` traversal, and percent-encoded traversal.
+pub fn clean_grant_path(raw string) !string {
+	trimmed := raw.trim_space()
+	if trimmed == '' {
+		return error('capabilities.grants: grant path must not be empty')
+	}
+	check_decoded_traversal(trimmed)!
+	norm := trimmed.replace('\\', '/')
+	is_abs_posix := norm.starts_with('/')
+	mut drive := ''
+	mut rest := norm
+	if norm.len >= 2 && ((norm[0] >= `a` && norm[0] <= `z`) || (norm[0] >= `A` && norm[0] <= `Z`))
+		&& norm[1] == `:` {
+		drive = norm[..2].to_upper()
+		rest = norm[2..]
+	}
+	mut parts := []string{}
+	for seg in rest.split('/') {
+		if seg == '' || seg == '.' {
+			continue
+		}
+		if seg == '..' {
+			return error('capabilities.grants: path traversal denied in "${raw}"')
+		}
+		parts << seg
+	}
+	if drive != '' {
+		if parts.len == 0 {
+			return '${drive}/'
+		}
+		return '${drive}/${parts.join('/')}'
+	}
+	if is_abs_posix {
+		return '/${parts.join('/')}'
+	}
+	if parts.len == 0 {
+		return error('capabilities.grants: grant path must not be empty')
+	}
+	return parts.join('/')
+}
+
+// GrantRegistry manages dynamic filesystem grants with thread-safe lookup,
+// expiration, revocation, per-webview scoping, and optional persistence.
+@[heap]
+pub struct GrantRegistry {
+mut:
+	mu      &sync.RwMutex = sync.new_rwmutex()
+	grants  []DynamicGrant
+	next_id u64 = 1
+}
+
+// new_grant_registry allocates an empty `GrantRegistry`.
+pub fn new_grant_registry() &GrantRegistry {
+	return &GrantRegistry{
+		mu: sync.new_rwmutex()
+	}
+}
+
+// grant validates `req`, records a `DynamicGrant`, and returns it.
+pub fn (mut r GrantRegistry) grant(req GrantRequest) !DynamicGrant {
+	return r.grant_at(req, time.now().unix())
+}
+
+// grant_at validates `req` and records a `DynamicGrant` at Unix time `now_unix`.
+pub fn (mut r GrantRegistry) grant_at(req GrantRequest, now_unix i64) !DynamicGrant {
+	cleaned := clean_grant_path(req.path)!
+	mode_str := grant_mode_name(req.mode)
+	r.mu.lock()
+	defer { r.mu.unlock() }
+	id := 'grant-${r.next_id}'
+	r.next_id++
+	entry := DynamicGrant{
+		id:         id
+		path:       cleaned
+		mode:       mode_str
+		persistent: req.persistent
+		webview_id: req.webview_id.trim_space()
+		expires_at: req.expires_at
+		created_at: now_unix
+	}
+	r.grants << entry
+	return entry
+}
+
+// check reports whether `path` is covered by an active grant for `mode` and `webview_id`.
+pub fn (mut r GrantRegistry) check(path string, mode GrantMode, webview_id string) bool {
+	return r.check_at(path, mode, webview_id, time.now().unix())
+}
+
+// check_at reports whether `path` is covered at Unix time `now_unix`.
+pub fn (mut r GrantRegistry) check_at(path string, mode GrantMode, webview_id string, now_unix i64) bool {
+	cleaned := clean_grant_path(path) or { return false }
+	wv := webview_id.trim_space()
+	r.mu.rlock()
+	defer { r.mu.runlock() }
+	for g in r.grants {
+		if g.expires_at > 0 && now_unix >= g.expires_at {
+			continue
+		}
+		if g.webview_id != '' && g.webview_id != '*' && wv != '' && g.webview_id != wv {
+			continue
+		}
+		if g.webview_id != '' && g.webview_id != '*' && wv == '' {
+			continue
+		}
+		g_mode := parse_grant_mode(g.mode) or { continue }
+		if !grant_mode_satisfies(g_mode, mode) {
+			continue
+		}
+		if g_mode == .dir {
+			if grant_path_within_dir(cleaned, g.path) {
+				return true
+			}
+		} else if cleaned == g.path {
+			return true
+		}
+	}
+	return false
+}
+
+// list returns all currently registered grants (including unexpired entries).
+pub fn (mut r GrantRegistry) list() []DynamicGrant {
+	r.mu.rlock()
+	defer { r.mu.runlock() }
+	return r.grants.clone()
+}
+
+// list_active returns all grants not expired at `now_unix`.
+pub fn (mut r GrantRegistry) list_active(now_unix i64) []DynamicGrant {
+	r.mu.rlock()
+	defer { r.mu.runlock() }
+	mut out := []DynamicGrant{}
+	for g in r.grants {
+		if g.expires_at > 0 && now_unix >= g.expires_at {
+			continue
+		}
+		out << g
+	}
+	return out
+}
+
+// revoke removes any grant matching `id_or_path` (by grant ID or cleaned path)
+// and reports whether at least one grant was removed.
+pub fn (mut r GrantRegistry) revoke(id_or_path string) bool {
+	target := id_or_path.trim_space()
+	if target == '' {
+		return false
+	}
+	cleaned := clean_grant_path(target) or { '' }
+	r.mu.lock()
+	defer { r.mu.unlock() }
+	mut kept := []DynamicGrant{cap: r.grants.len}
+	mut removed := false
+	for g in r.grants {
+		if g.id == target || (cleaned != '' && g.path == cleaned) {
+			removed = true
+			continue
+		}
+		kept << g
+	}
+	r.grants = kept
+	return removed
+}
+
+// revoke_webview removes all grants owned by `webview_id` and returns how many
+// grants were revoked.
+pub fn (mut r GrantRegistry) revoke_webview(webview_id string) int {
+	wv := webview_id.trim_space()
+	if wv == '' {
+		return 0
+	}
+	r.mu.lock()
+	defer { r.mu.unlock() }
+	mut kept := []DynamicGrant{cap: r.grants.len}
+	mut count := 0
+	for g in r.grants {
+		if g.webview_id == wv {
+			count++
+			continue
+		}
+		kept << g
+	}
+	r.grants = kept
+	return count
+}
+
+// prune_expired removes grants expired at `now_unix` and returns the count removed.
+pub fn (mut r GrantRegistry) prune_expired(now_unix i64) int {
+	r.mu.lock()
+	defer { r.mu.unlock() }
+	mut kept := []DynamicGrant{cap: r.grants.len}
+	mut count := 0
+	for g in r.grants {
+		if g.expires_at > 0 && now_unix >= g.expires_at {
+			count++
+			continue
+		}
+		kept << g
+	}
+	r.grants = kept
+	return count
+}
+
+// save_persistent serializes persistent unexpired grants to `file_path` atomically.
+pub fn (mut r GrantRegistry) save_persistent(file_path string) ! {
+	now := time.now().unix()
+	r.mu.rlock()
+	mut persist := []DynamicGrant{}
+	for g in r.grants {
+		if !g.persistent {
+			continue
+		}
+		if g.expires_at > 0 && now >= g.expires_at {
+			continue
+		}
+		persist << g
+	}
+	r.mu.runlock()
+	parent := os.dir(file_path)
+	if parent != '' && parent != '.' && !os.is_dir(parent) {
+		os.mkdir_all(parent)!
+	}
+	tmp := '${file_path}.tmp.${os.getpid()}'
+	os.write_file(tmp, json2.encode(persist))!
+	$if !windows {
+		os.chmod(tmp, 0o600) or {}
+	}
+	os.mv(tmp, file_path)!
+}
+
+// load_persistent loads persistent grants from `file_path`, skipping expired entries.
+pub fn (mut r GrantRegistry) load_persistent(file_path string) !int {
+	if !os.is_file(file_path) {
+		return 0
+	}
+	raw := os.read_file(file_path)!
+	if raw.trim_space() == '' {
+		return 0
+	}
+	entries := json2.decode[[]DynamicGrant](raw) or {
+		return error('capabilities.grants: invalid persistent grants JSON: ${err.msg()}')
+	}
+	now := time.now().unix()
+	r.mu.lock()
+	defer { r.mu.unlock() }
+	mut loaded := 0
+	for g in entries {
+		if !g.persistent {
+			continue
+		}
+		if g.expires_at > 0 && now >= g.expires_at {
+			continue
+		}
+		cleaned := clean_grant_path(g.path) or { continue }
+		_ := parse_grant_mode(g.mode) or { continue }
+		r.grants << DynamicGrant{
+			id:         if g.id != '' { g.id } else { 'grant-${r.next_id}' }
+			path:       cleaned
+			mode:       g.mode
+			persistent: true
+			webview_id: g.webview_id
+			expires_at: g.expires_at
+			created_at: g.created_at
+		}
+		r.next_id++
+		loaded++
+	}
+	return loaded
+}
+
+fn grant_mode_satisfies(held GrantMode, requested GrantMode) bool {
+	return match held {
+		.read { requested == .read }
+		.write { requested == .write }
+		.read_write { requested == .read || requested == .write || requested == .read_write }
+		.dir { true }
+	}
+}
+
+fn grant_path_within_dir(candidate string, dir_path string) bool {
+	norm_dir := dir_path.trim_right('/')
+	if norm_dir == '' {
+		return candidate.starts_with('/')
+	}
+	return candidate == norm_dir || candidate.starts_with('${norm_dir}/')
+}

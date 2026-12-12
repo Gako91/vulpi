@@ -13,23 +13,26 @@
 // valid JSON.
 module adapters
 
-import encoding.base64
 import os
 import sync
+import time
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.connectivity
 import vulpi.plugins.fs
 import vulpi.plugins.http
 import vulpi.plugins.i18n
+import vulpi.plugins.idle
 import vulpi.plugins.localhost
 import vulpi.plugins.log
 import vulpi.plugins.oauth
+import vulpi.plugins.opener
 import vulpi.plugins.osinfo
 import vulpi.plugins.power
 import vulpi.plugins.printing
 import vulpi.plugins.process_info
 import vulpi.plugins.storage
+import vulpi.webview
 import x.json2
 
 // command_fs_read is the capability and IPC command name for reading a file.
@@ -244,8 +247,18 @@ mut:
 	localhost_server &localhost.Server = unsafe { nil }
 	oauth_flows      map[string]oauth.OAuthFlow
 	print_manager    printing.PrintManager
-	process_tracker  process_info.Tracker = process_info.new_tracker()
-	window_host      WindowHost           = UnboundWindowHost{}
+	process_tracker  process_info.Tracker        = process_info.new_tracker()
+	window_host      WindowHost                  = UnboundWindowHost{}
+	grants           &capabilities.GrantRegistry = capabilities.new_grant_registry()
+	assets           &webview.AssetRegistry      = webview.new_asset_registry()
+	root_config      fs.RootConfig
+	stream_mgr       &http.StreamManager = http.new_stream_manager()
+	binary_store     &ipc.BinaryStore    = unsafe { nil }
+	channel_emit     ChannelEmitFn       = noop_channel_emit
+	opener_dispatch  ?opener.OpenerDispatchFn
+	idle_query       ?idle.IdleQueryFn
+	executable_dir   string
+	next_bin_seq     u64 = 1
 }
 
 // Adapters holds the plugin handles and the capability gate shared by
@@ -292,7 +305,7 @@ pub fn new_adapters_with_store(scoped fs.ScopedFs, store storage.Store, mut logg
 		perms:       perms
 		window:      window
 		origin:      origin
-		state:       &AdaptersState{}
+		state:       new_adapters_state(scoped.root)
 	}
 }
 
@@ -309,7 +322,7 @@ pub fn new_adapters_with_http(scoped fs.ScopedFs, client http.HttpClient, mut lo
 		perms:       perms
 		window:      window
 		origin:      origin
-		state:       &AdaptersState{}
+		state:       new_adapters_state(scoped.root)
 	}
 }
 
@@ -321,15 +334,24 @@ pub fn (a Adapters) set_print_manager(pm printing.PrintManager) {
 	st.print_manager = pm
 }
 
-// close_resources stops any active adapter background servers (such as localhost).
+// close_resources stops any active adapter background servers, cancels
+// streaming HTTP requests, and prunes expired grants.
 pub fn (a Adapters) close_resources() {
 	mut st := a.state
 	st.mu.lock()
 	mut srv := st.localhost_server
 	st.localhost_server = unsafe { nil }
+	mut sm := st.stream_mgr
+	mut gr := st.grants
 	st.mu.unlock()
 	if !isnil(srv) {
 		srv.stop() or {}
+	}
+	if !isnil(sm) {
+		sm.cancel_all()
+	}
+	if !isnil(gr) {
+		gr.prune_expired(time.now().unix())
 	}
 }
 
@@ -387,6 +409,7 @@ pub fn (a Adapters) register(mut router ipc.Router) {
 	register_printing(mut router, a)
 	register_process_info(mut router, a)
 	register_window(mut router, a)
+	register_dez_plugins(mut router, a)
 }
 
 // register_with_specs registers every non-reserved plugin command and its
@@ -497,97 +520,131 @@ pub fn register_process_info(mut router ipc.Router, a Adapters) {
 	})
 }
 
-// handle_fs_read handles `fs.read`: the payload is the relative path and
-// the result is the file contents.
+// handle_fs_read handles `fs.read`: accepts a relative path or JSON `{"root","path"}`.
 pub fn (a Adapters) handle_fs_read(msg ipc.Message) !string {
 	a.require_capability(command_fs_read)!
-	return a.scoped.read(msg.payload.trim_space())!
+	trimmed := msg.payload.trim_space()
+	if trimmed.starts_with('{') {
+		inp := json2.decode[FsRootPathInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid fs.read JSON: ${err.msg()}')
+		}
+		scoped, rel := a.resolve_fs_scope(inp.root, inp.path, .read)!
+		return scoped.read(rel)!
+	}
+	scoped, rel := a.resolve_fs_scope('', trimmed, .read)!
+	return scoped.read(rel)!
 }
 
-// handle_fs_write handles `fs.write`: the payload is `<path>\n<content>`
-// and the result is `ok`.
+// handle_fs_write handles `fs.write`: accepts `<path>\n<content>` or JSON
+// `{"root","path","content"}` and writes atomically with `0600`.
 pub fn (a Adapters) handle_fs_write(msg ipc.Message) !string {
 	a.require_capability(command_fs_write)!
+	trimmed := msg.payload.trim_space()
+	if trimmed.starts_with('{') {
+		inp := json2.decode[FsRootWriteInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid fs.write JSON: ${err.msg()}')
+		}
+		scoped, rel := a.resolve_fs_scope(inp.root, inp.path, .write)!
+		scoped.write_bytes_atomic(rel, inp.content.bytes(), 0o600)!
+		return 'ok'
+	}
 	path, content := split_write_payload(msg.payload)!
-	a.scoped.write(path, content)!
+	scoped, rel := a.resolve_fs_scope('', path, .write)!
+	scoped.write(rel, content)!
 	return 'ok'
 }
 
-// handle_fs_list handles `fs.list`: the payload is the relative path (or
-// empty for the root) and the result is the entry names joined by `\n`.
+// handle_fs_list handles `fs.list`: accepts a path or JSON `{"root","path"}`.
 pub fn (a Adapters) handle_fs_list(msg ipc.Message) !string {
 	a.require_capability(command_fs_list)!
-	entries := a.scoped.list(msg.payload.trim_space())!
+	trimmed := msg.payload.trim_space()
+	if trimmed.starts_with('{') {
+		inp := json2.decode[FsRootPathInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid fs.list JSON: ${err.msg()}')
+		}
+		scoped, rel := a.resolve_fs_scope(inp.root, inp.path, .read)!
+		entries := scoped.list(rel)!
+		return entries.join('\n')
+	}
+	scoped, rel := a.resolve_fs_scope('', trimmed, .read)!
+	entries := scoped.list(rel)!
 	return entries.join('\n')
 }
 
 // handle_fs_stat handles `fs.stat`: returns JSON-encoded `fs.FileStat`.
 pub fn (a Adapters) handle_fs_stat(msg ipc.Message) !string {
 	a.require_capability(command_fs_stat)!
-	st := a.scoped.stat(msg.payload.trim_space())!
-	return json2.encode(st)
+	trimmed := msg.payload.trim_space()
+	if trimmed.starts_with('{') {
+		inp := json2.decode[FsRootPathInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid fs.stat JSON: ${err.msg()}')
+		}
+		scoped, rel := a.resolve_fs_scope(inp.root, inp.path, .read)!
+		return json2.encode(scoped.stat(rel)!)
+	}
+	scoped, rel := a.resolve_fs_scope('', trimmed, .read)!
+	return json2.encode(scoped.stat(rel)!)
 }
 
 // handle_fs_mkdir handles `fs.mkdir`: creates a scoped directory and returns `ok`.
 pub fn (a Adapters) handle_fs_mkdir(msg ipc.Message) !string {
 	a.require_capability(command_fs_mkdir)!
-	a.scoped.mkdir(msg.payload.trim_space())!
+	trimmed := msg.payload.trim_space()
+	if trimmed.starts_with('{') {
+		inp := json2.decode[FsRootPathInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid fs.mkdir JSON: ${err.msg()}')
+		}
+		scoped, rel := a.resolve_fs_scope(inp.root, inp.path, .write)!
+		scoped.mkdir(rel)!
+		return 'ok'
+	}
+	scoped, rel := a.resolve_fs_scope('', trimmed, .write)!
+	scoped.mkdir(rel)!
 	return 'ok'
 }
 
 // handle_fs_remove handles `fs.remove`: deletes a scoped file or empty dir.
 pub fn (a Adapters) handle_fs_remove(msg ipc.Message) !string {
 	a.require_capability(command_fs_remove)!
-	a.scoped.remove(msg.payload.trim_space())!
+	trimmed := msg.payload.trim_space()
+	if trimmed.starts_with('{') {
+		inp := json2.decode[FsRootPathInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid fs.remove JSON: ${err.msg()}')
+		}
+		scoped, rel := a.resolve_fs_scope(inp.root, inp.path, .write)!
+		scoped.remove(rel)!
+		return 'ok'
+	}
+	scoped, rel := a.resolve_fs_scope('', trimmed, .write)!
+	scoped.remove(rel)!
 	return 'ok'
 }
 
 // handle_fs_copy handles `fs.copy`: copies `<src>\n<dst>` or JSON
-// `{"src":"...","dst":"..."}` inside the scope root and returns `ok`.
+// `{"root"?,"dst_root"?,"src":"...","dst":"..."}` and returns `ok`.
 pub fn (a Adapters) handle_fs_copy(msg ipc.Message) !string {
 	a.require_capability(command_fs_copy)!
 	trimmed := msg.payload.trim_space()
 	if trimmed.starts_with('{') {
-		inp := json2.decode[FsCopyInput](trimmed) or {
-			return error('vulpi.plugins.adapters: invalid fs.copy JSON: ${err.msg()}')
-		}
-		a.scoped.copy(inp.src, inp.dst)!
-		return 'ok'
+		return a.handle_fs_copy_json(trimmed)
 	}
 	src, dst := split_write_payload(msg.payload)!
 	a.scoped.copy(src, dst.trim_space())!
 	return 'ok'
 }
 
-// handle_fs_read_bytes handles `fs.read_bytes`: returns JSON with base64 bytes.
+// handle_fs_read_bytes handles `fs.read_bytes`: returns base64 JSON or
+// `vulpi://ipc-bin/<id>` when `binary:true` and a `BinaryStore` is attached.
 pub fn (a Adapters) handle_fs_read_bytes(msg ipc.Message) !string {
 	a.require_capability(command_fs_read_bytes)!
-	data := a.scoped.read_bytes(msg.payload.trim_space())!
-	return json2.encode(BinaryReadPayload{
-		data_b64: base64.encode(data)
-		size:     data.len
-	})
+	return a.handle_fs_read_bytes_v2(msg)
 }
 
-// handle_fs_write_bytes handles `fs.write_bytes`: decodes JSON
-// `{"path":"...","data_b64":"..."}` and writes raw bytes safely.
+// handle_fs_write_bytes handles `fs.write_bytes`: writes base64 bytes or
+// consumes a `vulpi://ipc-bin/<id>` payload from the attached `BinaryStore`.
 pub fn (a Adapters) handle_fs_write_bytes(msg ipc.Message) !string {
 	a.require_capability(command_fs_write_bytes)!
-	inp := json2.decode[BinaryWriteInput](msg.payload) or {
-		return error('vulpi.plugins.adapters: invalid fs.write_bytes JSON: ${err.msg()}')
-	}
-	if inp.path.trim_space() == '' {
-		return error('vulpi.plugins.adapters: fs.write_bytes path must not be empty')
-	}
-	raw := if inp.data_b64 == '' {
-		[]u8{}
-	} else {
-		base64.decode_strict(inp.data_b64) or {
-			return error('vulpi.plugins.adapters: invalid base64 in fs.write_bytes: ${err.msg()}')
-		}
-	}
-	a.scoped.write_bytes(inp.path, raw)!
-	return 'ok'
+	return a.handle_fs_write_bytes_v2(msg)
 }
 
 // handle_log_write handles `log.write`: the payload is the message with
@@ -702,23 +759,11 @@ pub fn (a Adapters) handle_http_get(msg ipc.Message) !string {
 	return a.http_client.get(msg.payload.trim_space())!
 }
 
-// handle_http_request handles `http.request`: decodes JSON options and
-// returns a JSON-serialized `http.HttpResponse`.
+// handle_http_request handles `http.request`: decodes JSON options (v1 or v2)
+// and returns a JSON-serialized `http.HttpResponse`.
 pub fn (a Adapters) handle_http_request(msg ipc.Message) !string {
 	a.require_capability(command_http_request)!
-	inp := json2.decode[HttpRequestInput](msg.payload) or {
-		return error('vulpi.plugins.adapters: invalid http.request JSON: ${err.msg()}')
-	}
-	method := http.parse_method(if inp.method == '' { 'GET' } else { inp.method })!
-	resp := a.http_client.request(http.RequestOptions{
-		method:     method
-		url:        inp.url
-		headers:    inp.headers
-		body:       inp.body
-		timeout_ms: inp.timeout_ms
-		max_bytes:  inp.max_bytes
-	})!
-	return json2.encode(resp)
+	return a.execute_http_request_json(msg.payload)
 }
 
 // handle_i18n_locale handles `i18n.locale`: returns properly JSON-escaped
@@ -1346,6 +1391,7 @@ pub fn command_specs() []ipc.CommandSpec {
 		},
 	]
 	specs << window_command_specs()
+	specs << dez_command_specs()
 	return specs
 }
 

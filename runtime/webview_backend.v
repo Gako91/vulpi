@@ -5,6 +5,7 @@ module runtime
 
 import os
 import sync
+import time
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.adapters
@@ -80,17 +81,21 @@ pub:
 @[heap]
 pub struct WebviewBackend {
 mut:
-	mu           &sync.Mutex = sync.new_mutex()
-	cfg          WebviewBackendConfig
-	manifest_cfg capabilities.ManifestConfig
-	has_manifest bool
-	perms        capabilities.PermissionSet
-	router       ipc.Router
-	queue        &ipc.DispatchQueue = unsafe { nil }
-	binary_store ipc.BinaryStore
-	next_id      int = 1
-	views        map[int]webview.WebView
-	windows      map[int]window.Window
+	mu             &sync.Mutex = sync.new_mutex()
+	cfg            WebviewBackendConfig
+	manifest_cfg   capabilities.ManifestConfig
+	has_manifest   bool
+	perms          capabilities.PermissionSet
+	router         ipc.Router
+	queue          &ipc.DispatchQueue = unsafe { nil }
+	binary_store   ipc.BinaryStore
+	grants         &capabilities.GrantRegistry = capabilities.new_grant_registry()
+	asset_registry &webview.AssetRegistry      = webview.new_asset_registry()
+	bound_adapters []adapters.Adapters
+	cleanup_hooks  []CleanupHook
+	next_id        int = 1
+	views          map[int]webview.WebView
+	windows        map[int]window.Window
 }
 
 // new_webview_backend creates a configured `WebviewBackend`, loading any
@@ -121,15 +126,21 @@ pub fn new_webview_backend(cfg WebviewBackendConfig) !&WebviewBackend {
 		}
 	}
 	router := ipc.new_router()
+	mut gr := capabilities.new_grant_registry()
+	mut ar := webview.new_asset_registry()
+	ar.attach_grants(gr, true)
 	mut b := &WebviewBackend{
-		cfg:          cfg
-		manifest_cfg: manifest
-		has_manifest: has_manifest
-		perms:        perms
-		router:       router
-		binary_store: ipc.new_binary_store(ipc.default_max_binary_bytes)
+		cfg:            cfg
+		manifest_cfg:   manifest
+		has_manifest:   has_manifest
+		perms:          perms
+		router:         router
+		binary_store:   ipc.new_binary_store(ipc.default_max_binary_bytes)
+		grants:         gr
+		asset_registry: ar
 	}
 	mut reg := webview.default_protocol_registry()
+	ar.install(mut reg, webview.default_asset_scheme) or {}
 	if cfg.csp.trim_space() != '' {
 		reg.set_csp(cfg.csp)
 	} else if has_manifest && manifest.remote.csp.trim_space() != '' {
@@ -303,9 +314,12 @@ pub fn (mut b WebviewBackend) destroy_window(id int) ! {
 		win.close() or {}
 	}
 	webview.close_view(mut view)!
-	if no_more && b.queue != unsafe { nil } {
-		b.queue.close()
-		b.queue = unsafe { nil }
+	if no_more {
+		if b.queue != unsafe { nil } {
+			b.queue.close()
+			b.queue = unsafe { nil }
+		}
+		b.run_cleanup_hooks()
 	}
 }
 
@@ -714,10 +728,58 @@ pub fn (mut b WebviewBackend) as_window_host() adapters.WindowHost {
 	}
 }
 
-// bind_window_adapters wires `b` into `ads` so `window.*` IPC commands route
-// to live windows managed by this `WebviewBackend`.
+// on_cleanup registers a cleanup hook executed when the backend closes its last window.
+pub fn (mut b WebviewBackend) on_cleanup(hook CleanupHook) {
+	b.mu.lock()
+	defer { b.mu.unlock() }
+	b.cleanup_hooks << hook
+}
+
+// run_cleanup_hooks stops bound adapter background services, prunes grants,
+// revokes scoped assets, and executes registered cleanup callbacks.
+pub fn (mut b WebviewBackend) run_cleanup_hooks() {
+	b.mu.lock()
+	ads_list := b.bound_adapters.clone()
+	hooks := b.cleanup_hooks.clone()
+	b.cleanup_hooks.clear()
+	mut gr := b.grants
+	mut ar := b.asset_registry
+	b.mu.unlock()
+	for ads in ads_list {
+		ads.close_resources()
+	}
+	if !isnil(ar) {
+		ar.revoke_all()
+	}
+	if !isnil(gr) {
+		gr.prune_expired(time.now().unix())
+	}
+	for i := hooks.len - 1; i >= 0; i-- {
+		h := hooks[i]
+		h()
+	}
+}
+
+// bind_window_adapters wires `b` into `ads` so `window.*`, `binary_store`,
+// `channel_emit`, `GrantRegistry`, and `AssetRegistry` are connected cleanly.
 pub fn (mut b WebviewBackend) bind_window_adapters(ads adapters.Adapters) {
 	ads.set_window_host(b.as_window_host())
+	ads.set_binary_store(mut b.binary_store)
+	if !isnil(b.grants) {
+		mut gr := b.grants
+		ads.set_grants(mut gr)
+	}
+	if !isnil(b.asset_registry) {
+		mut ar := b.asset_registry
+		ads.set_assets(mut ar)
+	}
+	mut self_ptr := b
+	ads.set_channel_emitter(fn [mut self_ptr] (channel_id string, kind ipc.ChannelEventKind, payload_json string) {
+		self_ptr.emit_channel(0, channel_id, kind, payload_json) or {}
+	})
+	b.mu.lock()
+	b.bound_adapters << ads
+	b.mu.unlock()
 }
 
 // set_title updates both `window.Window` state and the native window title.

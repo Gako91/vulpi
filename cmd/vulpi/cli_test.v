@@ -1,6 +1,7 @@
 module main
 
 import os
+import vulpi.bundler
 
 fn test_parse_args_defaults_to_help() {
 	parsed := parse_args([]string{})!
@@ -673,4 +674,45 @@ fn test_plugin_permissions_migrate_and_clean_workflows() {
 	cleaned := clean_project(proj)!
 	assert cleaned.contains('target')
 	assert !os.exists(os.join_path(proj, 'target'))
+}
+
+fn test_verify_bundle_manifest_and_tauri_v2_migration() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-dez-verify-${os.getpid()}')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.mkdir_all(os.join_path(root, 'assets'))!
+	asset := os.join_path(root, 'assets', 'app.txt')
+	os.write_file(asset, 'hello-manifest')!
+	sha := bundler.compute_sha256_file(asset)!
+	os.write_file(os.join_path(root, 'manifest.json'),
+		'{"files":[{"path":"assets/app.txt","sha256":"${sha}","size":14}]}')!
+	assert verify_bundle_manifest(root, 'manifest.json')! == 1
+
+	// Tampered file fails closed
+	os.write_file(asset, 'tampered-bytes')!
+	mut failed := false
+	verify_bundle_manifest(root, 'manifest.json') or { failed = true }
+	assert failed
+
+	// Tauri v2 capability + externalBin migration inspection
+	tauri_proj := os.join_path(root, 'tauri-v2')
+	os.mkdir_all(os.join_path(tauri_proj, 'src-tauri', 'capabilities'))!
+	os.write_file(os.join_path(tauri_proj, 'src-tauri', 'tauri.conf.json'),
+		'{"productName":"DeskApp","identifier":"com.example.desk","version":"1.2.3","bundle":{"externalBin":["bin/worker"]},"build":{"frontendDist":"../dist"}}')!
+	os.write_file(os.join_path(tauri_proj, 'src-tauri', 'capabilities', 'default.json'),
+		'{"permissions":["fs:default","http:default","opener:default","shell:allow-execute"]}')!
+	t_rep := analyze_migration(tauri_proj, 'tauri')!
+	assert t_rep.app_id == 'com.example.desk'
+	assert t_rep.vulpi_config_json.contains('fs.read')
+	assert t_rep.vulpi_config_json.contains('http.request')
+	assert t_rep.findings.any(it.message.contains('externalBin'))
+	assert t_rep.findings.any(it.message.contains('Tauri shell capability'))
+
+	// Codegen specs cover Track B+D+F commands
+	ts := generate_codegen_output('ts')
+	assert ts.contains('fsMove') && ts.contains('httpStream') && ts.contains('grantCheck')
+		&& ts.contains('openerOpenUrl') && ts.contains('idleUserIdleMs')
+		&& ts.contains('confinementCapabilities')
 }

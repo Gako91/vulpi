@@ -34,6 +34,37 @@ pub:
 	mode u32
 }
 
+// FileTreeNode describes a single node returned by `ScopedFs.tree`.
+pub struct FileTreeNode {
+pub:
+	// path is the root-relative normalized path of the entry.
+	path string
+	// name is the base filename of the entry.
+	name string
+	// is_dir reports whether the entry is a directory.
+	is_dir bool
+	// size is the byte size for files (0 for directories).
+	size u64
+	// modified_ms is the last modification time in Unix milliseconds.
+	modified_ms i64
+}
+
+// TreeOptions configures recursive directory traversal in `ScopedFs.tree`.
+pub struct TreeOptions {
+pub:
+	// depth caps recursion depth (<= 0 uses default depth 8).
+	depth int = 8
+	// max_entries caps total emitted nodes (<= 0 uses default 10000).
+	max_entries int = 10000
+}
+
+// ExportOptions configures `ScopedFs.export_file`.
+pub struct ExportOptions {
+pub:
+	// overwrite permits replacing an existing destination file.
+	overwrite bool
+}
+
 // ScopedFs is a filesystem handle confined to a single root directory.
 // All paths passed to its methods are relative to `root`.
 pub struct ScopedFs {
@@ -245,4 +276,112 @@ pub fn (s ScopedFs) copy(src string, dst string) ! {
 		return error('vulpi.plugins.fs: copy source and destination must be file paths')
 	}
 	platform_copy(s.root, src_clean, src, dst_clean, dst)!
+}
+
+// has_link_below reports whether any path component along `path` under the
+// scope root is a symbolic link or Windows reparse point.
+pub fn (s ScopedFs) has_link_below(path string) !bool {
+	cleaned := clean_relative(path)!
+	return platform_has_link_below(s.root, cleaned, path)
+}
+
+// write_bytes_atomic writes `data` atomically using an exclusive temporary
+// file, `fchmod(mode)`, `fsync`, and `renameat` inside the scope root.
+pub fn (s ScopedFs) write_bytes_atomic(path string, data []u8, mode u32) ! {
+	cleaned := clean_relative(path)!
+	if cleaned == '' {
+		return error('vulpi.plugins.fs: cannot overwrite scope root')
+	}
+	actual_mode := if mode == 0 { u32(0o600) } else { mode }
+	platform_write_bytes_atomic(s.root, cleaned, path, data, actual_mode)!
+}
+
+// move moves or renames a file or directory from `src` to `dst` inside root.
+pub fn (s ScopedFs) move(src string, dst string) ! {
+	src_clean := clean_relative(src)!
+	dst_clean := clean_relative(dst)!
+	if src_clean == '' || dst_clean == '' {
+		return error('vulpi.plugins.fs: move source and destination must be non-empty paths')
+	}
+	platform_move(s.root, src_clean, src, dst_clean, dst)!
+}
+
+// canonical_path resolves `path` inside the scope root and returns its canonical
+// absolute path verified not to escape the scope root.
+pub fn (s ScopedFs) canonical_path(path string) !string {
+	cleaned := clean_relative(path)!
+	return platform_canonical_path(s.root, cleaned, path)
+}
+
+// tree traverses `path` recursively inside the scope root, bounded by
+// `opts.depth` and `opts.max_entries`, skipping escaping symlinks.
+pub fn (s ScopedFs) tree(path string, opts TreeOptions) ![]FileTreeNode {
+	cleaned := clean_relative(path)!
+	max_depth := if opts.depth <= 0 { 8 } else { opts.depth }
+	max_entries := if opts.max_entries <= 0 { 10000 } else { opts.max_entries }
+	root_stat := s.stat(cleaned)!
+	if !root_stat.is_dir {
+		return error('vulpi.plugins.fs: tree path is not a directory: "${path}"')
+	}
+	mut nodes := []FileTreeNode{cap: 64}
+	s.walk_tree(cleaned, 1, max_depth, max_entries, mut nodes)!
+	return nodes
+}
+
+// walk_tree appends sorted descendants under `dir_rel` up to `max_depth` and `max_entries`.
+fn (s ScopedFs) walk_tree(dir_rel string, cur_depth int, max_depth int, max_entries int, mut nodes []FileTreeNode) ! {
+	if cur_depth > max_depth || nodes.len >= max_entries {
+		return
+	}
+	mut entries := s.list(dir_rel)!
+	entries.sort()
+	for name in entries {
+		if nodes.len >= max_entries {
+			return
+		}
+		if name.starts_with('.vulpi.tmp.') {
+			continue
+		}
+		child_rel := if dir_rel == '' { name } else { '${dir_rel}/${name}' }
+		st := s.stat(child_rel) or { continue }
+		if st.is_link {
+			// Skip symlinks during recursive tree enumeration to prevent cycles/escapes.
+			continue
+		}
+		size_u64 := if st.is_dir || st.size <= 0 { u64(0) } else { u64(st.size) }
+		nodes << FileTreeNode{
+			path:        child_rel
+			name:        name
+			is_dir:      st.is_dir
+			size:        size_u64
+			modified_ms: st.modified_at * 1000
+		}
+		if st.is_dir && cur_depth < max_depth && nodes.len < max_entries {
+			s.walk_tree(child_rel, cur_depth + 1, max_depth, max_entries, mut nodes)!
+		}
+	}
+}
+
+// export_file copies a scoped file at `src` to an external destination path
+// `dst_abs` atomically with mode `0600`, respecting `opts.overwrite`.
+pub fn (s ScopedFs) export_file(src string, dst_abs string, opts ExportOptions) !string {
+	if dst_abs.trim_space() == '' || dst_abs.contains('\0') {
+		return error('vulpi.plugins.fs: invalid export destination path')
+	}
+	if !os.is_abs_path(dst_abs) {
+		return error('vulpi.plugins.fs: export destination must be an absolute path: "${dst_abs}"')
+	}
+	if !opts.overwrite && os.exists(dst_abs) {
+		return error('vulpi.plugins.fs: export destination already exists: "${dst_abs}"')
+	}
+	data := s.read_bytes(src)!
+	parent := os.dir(dst_abs)
+	leaf := os.file_name(dst_abs)
+	if leaf == '' || leaf == '.' || leaf == '..' {
+		return error('vulpi.plugins.fs: invalid export destination filename: "${dst_abs}"')
+	}
+	os.mkdir_all(parent)!
+	dst_scope := new_scoped_fs(parent)!
+	dst_scope.write_bytes_atomic(leaf, data, 0o600)!
+	return dst_scope.canonical_path(leaf) or { dst_abs }
 }

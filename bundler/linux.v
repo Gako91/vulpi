@@ -100,7 +100,11 @@ fn (c PackageConfig) write_deb_extras(source_dir string, staging_root string) ! 
 // appimage_apprun returns the deterministic `AppRun` wrapper script for AppDir.
 pub fn (c PackageConfig) appimage_apprun() !string {
 	c.validate()!
-	return '#!/bin/sh\nset -e\nHERE="\$(dirname "\$(readlink -f "\$0")")"\nexport PATH="\$HERE/usr/bin:\$PATH"\nexport VULPI_RESOURCES_DIR="\$HERE/usr/share/${c.name}/dist"\nexec "\$HERE/usr/bin/${c.name}" "\$@"\n'
+	mut media_exports := ''
+	if c.bundle_media_framework {
+		media_exports = 'export LD_LIBRARY_PATH="\$HERE/usr/lib:\${LD_LIBRARY_PATH:-}"\nexport GST_PLUGIN_PATH="\$HERE/usr/lib/gstreamer-1.0"\nexport GST_PLUGIN_SYSTEM_PATH_1_0="\$HERE/usr/lib/gstreamer-1.0"\n'
+	}
+	return '#!/bin/sh\nset -e\nHERE="\$(dirname "\$(readlink -f "\$0")")"\nexport PATH="\$HERE/usr/bin:\$PATH"\nexport VULPI_RESOURCES_DIR="\$HERE/usr/share/${c.name}/dist"\n${media_exports}exec "\$HERE/usr/bin/${c.name}" "\$@"\n'
 }
 
 // appimage_plan returns the relative paths inside an AppImage AppDir tree.
@@ -111,6 +115,9 @@ pub fn (c PackageConfig) appimage_plan() ![]string {
 	plan << '${c.name}.desktop'
 	plan << 'usr/bin/${c.name}'
 	plan << 'usr/share/applications/${c.name}.desktop'
+	for eb in c.external_bins {
+		plan << 'usr/bin/${base_name(eb)}'
+	}
 	if c.icon != '' {
 		icon_base := base_name(c.icon)
 		plan << icon_base
@@ -118,6 +125,43 @@ pub fn (c PackageConfig) appimage_plan() ![]string {
 		plan << 'usr/share/icons/hicolor/256x256/apps/${icon_base}'
 	}
 	return plan
+}
+
+// build_linux_patchelf_args constructs the `patchelf` invocation used to rewrite
+// `$ORIGIN/../lib` RPATHs inside bundled AppImage binaries.
+pub fn build_linux_patchelf_args(patchelf_bin string, target_bin string, rpath string) []string {
+	return [patchelf_bin, '--set-rpath', rpath, target_bin]
+}
+
+// stage_linux_media_framework stages available GStreamer 1.0 plugins into
+// `out_dir/usr/lib/gstreamer-1.0` and updates ELF RPATHs via `patchelf` when available.
+fn stage_linux_media_framework(app_bin string, out_dir string) []string {
+	mut staged := []string{}
+	gst_lib_dir := os.join_path(out_dir, 'usr', 'lib', 'gstreamer-1.0')
+	os.mkdir_all(gst_lib_dir) or { return staged }
+	for cand in ['/usr/lib/x86_64-linux-gnu/gstreamer-1.0', '/usr/lib/aarch64-linux-gnu/gstreamer-1.0',
+		'/usr/lib/gstreamer-1.0', '/usr/lib64/gstreamer-1.0'] {
+		if !os.is_dir(cand) {
+			continue
+		}
+		entries := os.ls(cand) or { continue }
+		for entry in entries {
+			if !entry.ends_with('.so') {
+				continue
+			}
+			src := os.join_path(cand, entry)
+			dst := os.join_path(gst_lib_dir, entry)
+			if os.is_file(src) {
+				os.cp(src, dst) or { continue }
+				staged << 'usr/lib/gstreamer-1.0/${entry}'
+			}
+		}
+		break
+	}
+	if patchelf := os.find_abs_path_of_executable('patchelf') {
+		_ = os.exec(build_linux_patchelf_args(patchelf, app_bin, '\$ORIGIN/../lib'))
+	}
+	return staged
 }
 
 // materialize_appdir writes a valid AppImage `AppDir` tree into `out_dir`.
@@ -144,8 +188,22 @@ pub fn (c PackageConfig) materialize_appdir(source_dir string, out_dir string) !
 			$if !windows {
 				os.chmod(dest, 0o644) or {}
 			}
-		} else if rel.starts_with('usr/bin/') {
+		} else if rel == 'usr/bin/${c.name}' {
 			os.cp(bin_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		} else if rel.starts_with('usr/bin/') {
+			eb_name := base_name(rel)
+			mut eb_rel := ''
+			for eb in c.external_bins {
+				if base_name(eb) == eb_name {
+					eb_rel = eb
+					break
+				}
+			}
+			eb_src := resolve_bundle_source(source_dir, 'external_bin', eb_rel)!
+			os.cp(eb_src, dest)!
 			$if !windows {
 				os.chmod(dest, 0o755)!
 			}
@@ -160,6 +218,10 @@ pub fn (c PackageConfig) materialize_appdir(source_dir string, out_dir string) !
 	if c.resources_dir != '' {
 		written << copy_resources_tree(source_dir, c.resources_dir, os.join_path(out_dir, 'usr',
 			'share', c.name, 'dist'), 'usr/share/${c.name}/dist')!
+	}
+	if c.bundle_media_framework {
+		written << stage_linux_media_framework(os.join_path(out_dir, 'usr', 'bin', c.name),
+			out_dir)
 	}
 	return written
 }
