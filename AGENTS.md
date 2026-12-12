@@ -52,8 +52,8 @@ native capabilities** and active draft PRs **`vulpi-apps/vulpi#6`**
   `examples`, `ipc`, `platform`, `plugins`, `runtime`, `tools`, `updater`,
   `webview`, `window`.
   Do not add unapproved top-level directories or new nested `*/v.mod` files
-  (only `webview/v.mod` for `@VMODROOT` C shims and `plugins/adapters/v.mod`
-  for V `0.5.3` sibling-module resolution are allowlisted).
+  (only `webview/v.mod` for `@VMODROOT` C shims and `plugins/v.mod` +
+  `plugins/adapters/v.mod` for V `0.5.3` submodule isolation are allowlisted).
 - **Exact Pins:** Pin CI toolchains and actions to exact 40-char commit SHAs
   and exact V commit SHAs (V `0.5.3`: `60dc7622e6bc12996707172281b0e2dc8ee8445a`).
 - **Public Documentation (`missing_public_docs = 0`):** Every public module
