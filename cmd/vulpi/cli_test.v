@@ -1,5 +1,7 @@
 module main
 
+import os
+
 fn test_parse_args_defaults_to_help() {
 	parsed := parse_args([]string{})!
 	assert parsed.command == 'help'
@@ -137,6 +139,105 @@ fn test_check_plan_json() {
 fn test_has_main_entry() {
 	assert has_main_entry(['v.mod', 'main.v'])
 	assert !has_main_entry(['v.mod', 'app.v'])
+}
+
+fn test_parse_args_bundle() {
+	assert parse_args(['bundle'])!.command == 'bundle'
+	assert parse_args(['bundle'])!.path == '.'
+	b := parse_args(['bundle', '/tmp/myapp', '--json'])!
+	assert b.command == 'bundle' && b.json && b.path == '/tmp/myapp'
+	j := parse_args(['--json', 'bundle', 'examples/minimal'])!
+	assert j.command == 'bundle' && j.json && j.path == 'examples/minimal'
+	assert help_text().contains('bundle [path]')
+	assert info_text().contains('version: 0.9.0')
+}
+
+// make_bundle_fixture creates a temp project; with_binary/with_icon toggle sources.
+fn make_bundle_fixture(root string, version string, with_binary bool, with_icon bool) !string {
+	os.rmdir_all(root) or {}
+	proj := os.join_path(root, 'proj')
+	os.mkdir_all(os.join_path(proj, 'target', 'release'))!
+	os.mkdir_all(os.join_path(proj, 'assets'))!
+	os.write_file(os.join_path(proj, 'v.mod'),
+		"Module {\n\tname: 'myapp'\n\tversion: '${version}'\n\tdescription: 'My app'\n}\n")!
+	os.write_file(os.join_path(proj, 'main.v'), 'module main\nfn main() {}\n')!
+	if with_binary {
+		os.write_file(os.join_path(proj, 'target', 'release', 'myapp'), 'binary-bytes')!
+	}
+	if with_icon {
+		os.write_file(os.join_path(proj, 'assets', 'icon.png'), 'icon-bytes')!
+	}
+	return proj
+}
+
+fn test_bundle_json_plan_writes_nothing() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-bundle-json')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.2.3', true, true)!
+	plan := bundle_plan(proj)!
+	assert plan.package_name == 'myapp'
+	assert plan.version == '1.2.3'
+	assert plan.binary == 'target/release/myapp'
+	assert plan.icon == 'assets/icon.png'
+	assert plan.files == ['bin/myapp', 'share/applications/myapp.desktop',
+		'share/icons/hicolor/256x256/apps/icon.png']
+	out := bundle_plan_json(plan)
+	assert out.contains('"command":"bundle"')
+	assert out.contains('"plan_only":true')
+	assert out.contains('"output":"target/bundle"')
+	// JSON plan mode is render-only in run_cli; planning must not write.
+	assert !os.exists(os.join_path(proj, 'target', 'bundle'))
+}
+
+fn test_bundle_invalid_config_writes_nothing() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-bundle-invalid')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, 'not-semver', true, false)!
+	bundle_plan(proj) or {
+		assert err.msg().contains('version')
+		assert !os.exists(os.join_path(proj, 'target', 'bundle'))
+		return
+	}
+	assert false, 'expected invalid version to be denied'
+}
+
+fn test_bundle_missing_binary_writes_nothing() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-bundle-missing')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.0.0', false, false)!
+	plan := bundle_plan(proj)!
+	run_bundle_plan(plan) or {
+		assert err.msg().contains('built binary not found')
+		assert err.msg().contains('vulpi build')
+		assert !os.exists(os.join_path(proj, 'target', 'bundle'))
+		return
+	}
+	assert false, 'expected missing binary to be denied'
+}
+
+fn test_bundle_materialize_happy_path() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-bundle-happy')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.2.3', true, true)!
+	plan := bundle_plan(proj)!
+	written := run_bundle_plan(plan)!
+	assert written == plan.files
+	out := os.join_path(proj, 'target', 'bundle')
+	assert os.read_file(os.join_path(out, 'bin', 'myapp'))! == 'binary-bytes'
+	$if !windows {
+		assert os.is_executable(os.join_path(out, 'bin', 'myapp'))
+	}
+	assert os.read_file(os.join_path(out, 'share', 'applications', 'myapp.desktop'))!.contains('Name=myapp')
+	assert os.read_file(os.join_path(out, 'share', 'icons', 'hicolor', '256x256', 'apps',
+		'icon.png'))! == 'icon-bytes'
 }
 
 fn test_text_outputs_cover_policy() {

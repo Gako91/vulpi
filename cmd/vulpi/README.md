@@ -33,6 +33,12 @@ vulpi dev [path] [--json]
                         Build as above, then run ./target/release/<name>.
                         --json prints the plan only and does not build
                         or run the binary (no GUI is started).
+vulpi bundle [path] [--json]
+                        Bundle a built project into target/bundle/
+                        (binary + desktop entry + optional icon from
+                        assets/icon.*). Requires target/release/<name>
+                        to exist (run `vulpi build` first); it does not
+                        build. --json prints the plan only, writes nothing.
 vulpi check [path] [--json]
                         Run `v fmt -verify .` then `v test .` in the
                         project. --json prints a result object after the run.

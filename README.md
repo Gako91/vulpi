@@ -66,6 +66,8 @@ Breaking change: existing `~/.vmodules/vulpi` links that pointed at the
 old nested `vulpi/` directory inside the checkout must be re-pointed at
 the repository root, or replaced by `v install --git` above.
 
+CLI commands: `doctor`, `info`, `capabilities`, `build`, `dev`, `check`, and `bundle [path]` (bundles a built project into `target/bundle/`; run `build` first, `--json` prints the plan only).
+
 ## Repository layout
 
 The root `v.mod` declares module `vulpi`; each module directory at the
