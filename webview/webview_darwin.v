@@ -399,4 +399,20 @@ $if darwin {
 			C.vulpi_darwin_run(wv.handle)
 		}
 	}
+
+	// run_tray enters the native tray loop; the handle is closed on return.
+	fn (mut wv DarwinWebView) run_tray(cfg TrayConfig) ! {
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: cannot run tray on a closed webview'
+			}
+		}
+		result := unsafe { C.vulpi_darwin_run_tray(wv.handle, cfg.icon_name.str, cfg.tooltip.str) }
+		if result == 0 {
+			return BackendError{
+				message: 'webview: could not create native tray icon'
+			}
+		}
+		wv.close()
+	}
 }

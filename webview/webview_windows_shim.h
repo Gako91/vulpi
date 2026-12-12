@@ -74,6 +74,9 @@ int vulpi_wv2_is_closed(void *handle);
 // vulpi_wv2_run runs the Win32 message loop until WM_QUIT/close.
 void vulpi_wv2_run(void *handle);
 
+// vulpi_wv2_run_tray runs with a notification icon; 0 means setup failure.
+int vulpi_wv2_run_tray(void *handle, const char *icon_name, const char *tooltip);
+
 // vulpi_wv2_dispatch_main posts `fn(data)` to the main-thread message loop.
 void vulpi_wv2_dispatch_main(VulpiWv2DispatchFn fn, void *data);
 

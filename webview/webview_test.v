@@ -104,7 +104,7 @@ fn test_create_without_display_returns_typed_error() {
 		ensure_display() or {
 			assert err is NoDisplayError
 			assert err.msg().contains('no display')
-			mut view := create(Config{}) or {
+			mut view := create() or {
 				$if linux || darwin {
 					assert err is NoDisplayError, 'expected NoDisplayError, got ${err}'
 				} $else $if windows {
@@ -216,6 +216,17 @@ fn test_create_validates_config_before_display_check() {
 		}
 		return error('create should reject invalid config')
 	})!
+}
+
+// test_create_short_syntax_validates_before_native_calls verifies that
+// named trailing arguments are accepted and use the same validation.
+fn test_create_short_syntax_validates_before_native_calls() {
+	create(title: 'Short syntax', url: 'about:blank', width: 0) or {
+		assert err is InvalidConfigError
+		assert err.msg().contains('width')
+		return
+	}
+	assert false, 'expected invalid width before native access'
 }
 
 // test_config_supports_trailing_params checks @[params] compatibility.

@@ -650,3 +650,54 @@ pub fn (wv &LinuxWebView) run() {
 		C.gtk_main()
 	}
 }
+
+// run_tray starts the opt-in tray event loop for an existing webview.
+// The tray owns its resources only while this call blocks; the webview
+// remains owned by V and is closed on successful return.
+fn (mut wv LinuxWebView) run_tray(cfg TrayConfig) ! {
+	if wv.closed || wv.window == nil {
+		return BackendError{
+			message: 'webview: cannot run tray on a closed webview'
+		}
+	}
+	unsafe {
+		if wv.window != nil && wv.delete_handler_id != 0 {
+			C.g_signal_handler_disconnect(wv.window, wv.delete_handler_id)
+			wv.delete_handler_id = 0
+		}
+	}
+	result := unsafe { C.vulpi_linux_run_tray(wv.window, cfg.icon_name.str, cfg.tooltip.str) }
+	if result == 0 {
+		unsafe {
+			if wv.window != nil && wv.delete_handler_id == 0 {
+				wv.delete_handler_id = C.g_signal_connect_data(wv.window, c'delete-event',
+					voidptr(on_linux_delete_event), voidptr(wv.view_id), nil, 0)
+			}
+		}
+		return BackendError{
+			message: 'webview: could not create tray (missing themed icon, session bus setup failure, or active GTK main loop)'
+		}
+	}
+	if result == 2 {
+		// The native window was destroyed during the loop. Do not destroy
+		// its released handle again, but still clean up bridge/window state.
+		wv.closed = true
+		if wv.bridge_ctx != unsafe { nil } {
+			wv.bridge_ctx.enabled = false
+		}
+		mut reg := unsafe { g_linux_registry }
+		reg.mu.lock()
+		reg.guards.delete(wv.view_id)
+		reg.mu.unlock()
+		release_bridge_context(wv.view_id)
+		mark_window_closed(wv.view_id)
+		wv.window = unsafe { nil }
+		wv.view = unsafe { nil }
+		wv.manager = unsafe { nil }
+		wv.signal_handler_id = 0
+		wv.policy_handler_id = 0
+		wv.delete_handler_id = 0
+		return
+	}
+	wv.close()
+}
