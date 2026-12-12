@@ -1,0 +1,38 @@
+<!doctype html>
+<title>Vulpi Notes</title>
+<h1>Vulpi Notes</h1>
+<form id="save-form">
+  <input id="note-text" type="text" placeholder="Write a note">
+  <button type="submit">Save</button>
+</form>
+<ul id="notes"></ul>
+<p id="status"></p>
+<script>
+const notesEl = document.getElementById('notes');
+const statusEl = document.getElementById('status');
+async function refresh() {
+  const listed = await window.__vulpi__.invoke('notes.list', '');
+  notesEl.innerHTML = '';
+  if (listed === '') return;
+  for (const text of listed.split('\n')) {
+    const item = document.createElement('li');
+    item.textContent = text;
+    notesEl.appendChild(item);
+  }
+}
+document.getElementById('save-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = document.getElementById('note-text');
+  try {
+    await window.__vulpi__.invoke('notes.save', input.value);
+    input.value = '';
+    await refresh();
+  } catch (e) {
+    statusEl.textContent = 'Error: ' + e.message;
+  }
+});
+window.addEventListener('load', async () => {
+  try { await refresh(); }
+  catch (e) { statusEl.textContent = 'Error: ' + e.message; }
+});
+</script>
