@@ -7,9 +7,13 @@
 
 static char *vulpi_dialog_copy(const char *text) {
     if (!text || !*text) return NULL;
-    size_t n = strlen(text) + 1;
-    char *out = (char *)malloc(n);
-    if (out) memcpy(out, text, n);
+    size_t len = strnlen(text, 65536);
+    if (len == 65536) return NULL;
+    size_t n = len + 1;
+    char *out = (char *)calloc(n, 1);
+    if (out) {
+        for (size_t i = 0; i < n; ++i) out[i] = text[i];
+    }
     return out;
 }
 static void vulpi_dialog_free(char *text) { free(text); }
@@ -20,7 +24,7 @@ static void vulpi_dialog_free(char *text) { free(text); }
 static wchar_t *vulpi_dialog_wide(const char *text) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
     if (n <= 0) return NULL;
-    wchar_t *out = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    wchar_t *out = (wchar_t *)calloc((size_t)n, sizeof(wchar_t));
     if (out && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out, n)) {
         free(out); out = NULL;
     }
@@ -55,7 +59,7 @@ static char *vulpi_dialog_pick(int kind, const char *title, int *status) {
     if (FAILED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path)) || !path) goto done;
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, NULL, 0, NULL, NULL);
     if (n > 1) {
-        out = (char *)malloc((size_t)n);
+        out = (char *)calloc((size_t)n, 1);
         if (out && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, out, n, NULL, NULL)) {
             free(out); out = NULL;
         }
