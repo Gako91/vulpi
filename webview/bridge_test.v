@@ -189,3 +189,34 @@ fn test_handle_bridge_context_message_enforces_per_message_origin() {
 		'https://trusted-iframe.example')
 	assert subframe_script.contains('_reject("12"') // perms scope only grants vulpi://app unless also scoped
 }
+
+// test_linux_per_frame_token_sealing verifies child frames cannot spoof parent origin.
+fn test_linux_per_frame_token_sealing() {
+	token := 'tok-secret-123'
+	wrapped_js := wrap_linux_bridge_script(bridge_script(), token)
+	assert wrapped_js.contains('__vulpi_t')
+	assert wrapped_js.contains('window === window.top')
+
+	// Legitimate top frame envelope -> resolves top-frame native URI.
+	inner, origin := unwrap_linux_bridge_message('{"__vulpi_t":"tok-secret-123","__vulpi_top":true,"__vulpi_u":"https://spoof.example/","__vulpi_m":"{\\"id\\":\\"1\\",\\"command\\":\\"echo\\",\\"payload\\":\\"ok\\"}"}',
+		token, 'vulpi://app/index.html', [])!
+	assert inner.contains('"command":"echo"')
+	assert origin == 'vulpi://app'
+
+	// Forged raw message from child iframe without token -> rejected!
+	mut missing_tok := false
+	unwrap_linux_bridge_message('{"id":"2","command":"echo","payload":"evil"}', token,
+		'vulpi://app/index.html', []) or { missing_tok = true }
+	assert missing_tok
+
+	// Unauthorized child frame even with token when allow_subframe_origins is empty -> rejected!
+	mut denied_sub := false
+	unwrap_linux_bridge_message('{"__vulpi_t":"tok-secret-123","__vulpi_top":false,"__vulpi_u":"https://child.example/","__vulpi_m":"{}"}',
+		token, 'vulpi://app/index.html', []) or { denied_sub = true }
+	assert denied_sub
+
+	// Opted-in subframe -> preserves child's own origin (never masks as parent vulpi://app).
+	_, sub_origin := unwrap_linux_bridge_message('{"__vulpi_t":"tok-secret-123","__vulpi_top":false,"__vulpi_u":"https://child.example/frame.html","__vulpi_m":"{\\"id\\":\\"3\\",\\"command\\":\\"echo\\",\\"payload\\":\\"ok\\"}"}',
+		token, 'vulpi://app/index.html', ['https://child.example'])!
+	assert sub_origin == 'https://child.example'
+}

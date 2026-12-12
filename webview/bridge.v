@@ -49,6 +49,9 @@ mut:
 	dispatch_queue &ipc.DispatchQueue = unsafe { nil }
 	// eval_script_fn marshals response scripts back to the native view on the main thread.
 	eval_script_fn fn (voidptr, string) = unsafe { nil }
+	// frame_token holds the per-view secret token used on Linux WebKitGTK 4.1
+	// to verify per-frame bridge origin against child-frame spoofing.
+	frame_token string
 }
 
 // parse_bridge_message parses one raw bridge message, enforcing the

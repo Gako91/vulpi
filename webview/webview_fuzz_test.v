@@ -63,4 +63,11 @@ fn test_fuzz_origin_and_bridge_parse_corpus() {
 	for raw in payloads {
 		parse_bridge_message_with_limit(raw, 128) or { continue }
 	}
+	for range_hdr in ['', 'bytes=', 'bytes=-0', 'bytes=5-2', 'bytes=0-1,2-3', 'items=0-5',
+		'bytes=abc-def'] {
+		parse_byte_range(range_hdr, 100) or { continue }
+	}
+	for env_raw in ['', '{}', '{"__vulpi_t":"wrong"}', 'not-json'] {
+		unwrap_linux_bridge_message(env_raw, 'secret', 'vulpi://app/', []) or { continue }
+	}
 }
