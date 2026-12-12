@@ -15,6 +15,15 @@
 // file is vendored into git or relicensed under MIT.
 #include "webview_windows_shim.h"
 
+// The shim uses the wide (W) Win32 APIs explicitly; define UNICODE so
+// generic macros (e.g. IDC_ARROW) resolve to their wide forms too.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
 #include <windows.h>
 #include <objbase.h>
 
