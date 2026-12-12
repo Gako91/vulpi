@@ -21,7 +21,7 @@ fn (route DeepLinkRoute) validate() ! {
 		return error('deep link: invalid scheme')
 	}
 	for ch in route.scheme {
-		if !(ch >= `a` && ch <= `z` || ch >= `0` && ch <= `9` || ch == `+`
+		if !((ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) || ch == `+`
 			|| ch == `-` || ch == `.`) {
 			return error('deep link: invalid scheme')
 		}
@@ -30,7 +30,7 @@ fn (route DeepLinkRoute) validate() ! {
 		return error('deep link: reserved scheme')
 	}
 	for ch in route.authority {
-		if !(ch >= `a` && ch <= `z` || ch >= `0` && ch <= `9` || ch == `-` || ch == `.`) {
+		if !((ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) || ch == `-` || ch == `.`) {
 			return error('deep link: invalid authority')
 		}
 	}
@@ -56,7 +56,7 @@ pub fn (route DeepLinkRoute) accepts(url string) bool {
 	if !url.starts_with(prefix) || url.len <= prefix.len {
 		return false
 	}
-	return url[prefix.len] in [u8(`/`), `?`, `#`]
+	return url[prefix.len] in [`/`, `?`, `#`]
 }
 
 // from_args selects matching URLs from an argument vector. No URL is
