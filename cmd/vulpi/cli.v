@@ -90,13 +90,13 @@ pub fn help_text() string {
 // info_text returns framework information for the info command.
 pub fn info_text() string {
 	return 'name: vulpi\n' +
-		'version: 0.9.0\n' +
+		'version: 0.10.0\n' +
 		'license: MIT\n' +
 		'language: V (no Rust or Go core)\n' +
-		'maturity: pre-1.0; Linux CLI released, desktop backends in progress\n' +
+		'maturity: pre-1.0; Linux CLI released, desktop backends platform-verified on CI runners\n' +
 		'webview.linux: WebKitGTK 4.1 (system)\n' +
-		'webview.macos: WKWebView (implemented, CI-verified compile/tests; GUI unverified)\n' +
-		'webview.windows: WebView2 (planned, ADR 0007)\n' +
+		'webview.macos: WKWebView (platform-verified on macOS CI runner)\n' +
+		'webview.windows: WebView2 (platform-verified on Windows CI runner; ship WebView2Loader.dll beside the exe)\n' +
 		'capabilities: deny-by-default\n' +
 		'ipc: typed\n'
 }
