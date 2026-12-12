@@ -377,7 +377,8 @@ fn canonicalize_grant_path(cleaned string) string {
 	for {
 		parent := os.dir(cur).replace('\\', '/')
 		leaf := os.file_name(cur)
-		if parent == '' || parent == cur || leaf == '' {
+		if parent == '' || parent == '.' || parent == '/' || parent == cur || leaf == ''
+			|| (parent.len <= 3 && parent.contains(':')) {
 			break
 		}
 		suffix << leaf
