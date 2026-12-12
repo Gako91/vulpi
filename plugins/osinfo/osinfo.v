@@ -19,7 +19,7 @@ $if windows {
 		dwPageSize                  u32
 		lpMinimumApplicationAddress voidptr
 		lpMaximumApplicationAddress voidptr
-		dwActiveProcessorMask       usize
+		dwActiveProcessorMask       uint
 		dwNumberOfProcessors        u32
 		dwProcessorType             u32
 		dwAllocationGranularity     u32
@@ -31,12 +31,12 @@ $if windows {
 	struct C.MEMORYSTATUS {
 		dwLength        u32
 		dwMemoryLoad    u32
-		dwTotalPhys     usize
-		dwAvailPhys     usize
-		dwTotalPageFile usize
-		dwAvailPageFile usize
-		dwTotalVirtual  usize
-		dwAvailVirtual  usize
+		dwTotalPhys     uint
+		dwAvailPhys     uint
+		dwTotalPageFile uint
+		dwAvailPageFile uint
+		dwTotalVirtual  uint
+		dwAvailVirtual  uint
 	}
 
 	fn C.GetSystemInfo(&C.SYSTEM_INFO)

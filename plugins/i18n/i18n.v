@@ -15,6 +15,7 @@ module i18n
 import os
 
 $if windows {
+	@[typedef]
 	struct C.TIME_ZONE_INFORMATION {
 		Bias         i32
 		StandardName [32]u16

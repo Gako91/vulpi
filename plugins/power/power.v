@@ -11,6 +11,7 @@ import os
 import time
 
 $if windows {
+	@[typedef]
 	struct C.SYSTEM_POWER_STATUS {
 		ACLineStatus        u8
 		BatteryFlag         u8
