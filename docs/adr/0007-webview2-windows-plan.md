@@ -2,6 +2,17 @@
 
 Status: Proposed (research only, baseline `main@79f9b9f`; not implemented)
 
+Step 0 spike resolved on 2026-12-12: the manual `windows-spike.yml`
+workflow (run 48925800358, windows-2022, V 0.5.3) reported
+`cpp: PASS` and `sdk: PASS`. The working C++ pattern is the one from
+V's own `project_with_cpp_code` test: precompile the shim with a C++
+compiler, link it via `#flag @VMODROOT/<shim>.o`, force `-cc gcc`
+(implicit `tcc` and a plain C compile of the generated file both fail
+to provide the shim symbols), and add `#flag -lstdc++`. Runner
+toolchain: mingw64 gcc/g++ and LLVM clang present, `cl` absent.
+Pin `Microsoft.Web.WebView2` **1.0.4370.26** (latest stable on
+2026-12-12; record the nupkg SHA-256 at vendor time).
+
 ## Context
 
 The Linux backend (`vulpi/webview/webview_linux.v`) owns its GtkWindow,
