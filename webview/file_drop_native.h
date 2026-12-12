@@ -15,11 +15,11 @@ typedef struct {
 
 static int vulpi_drop_push(VulpiDropQueue *queue, const char *path) {
     if (!path || !*path || queue->count >= VULPI_DROP_CAPACITY) return 0;
-    size_t n = strlen(path);
+    size_t n = strnlen(path, VULPI_DROP_PATH_LIMIT + 1);
     if (n > VULPI_DROP_PATH_LIMIT) return 0;
-    char *copy = (char *)malloc(n + 1);
+    char *copy = (char *)calloc(n + 1, 1);
     if (!copy) return 0;
-    memcpy(copy, path, n + 1);
+    for (size_t i = 0; i <= n; ++i) copy[i] = path[i];
     queue->paths[(queue->head + queue->count) % VULPI_DROP_CAPACITY] = copy;
     ++queue->count;
     return 1;
@@ -50,7 +50,7 @@ static void vulpi_drop_windows_files(VulpiDropPanel *panel, HDROP drop) {
     for (UINT i = 0; i < count && panel->queue.count < VULPI_DROP_CAPACITY; ++i) {
         UINT n = DragQueryFileW(drop, i, NULL, 0);
         if (!n || n > VULPI_DROP_PATH_LIMIT) continue;
-        wchar_t *wide = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+        wchar_t *wide = (wchar_t *)calloc((size_t)n + 1, sizeof(wchar_t));
         if (!wide) break;
         if (DragQueryFileW(drop, i, wide, n + 1) == n) {
             // Accept local drive paths only, not UNC or device names.
@@ -59,7 +59,7 @@ static void vulpi_drop_windows_files(VulpiDropPanel *panel, HDROP drop) {
                 int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
                     wide, -1, NULL, 0, NULL, NULL);
                 if (len > 0 && len <= VULPI_DROP_PATH_LIMIT + 1) {
-                    char *utf8 = (char *)malloc((size_t)len);
+                    char *utf8 = (char *)calloc((size_t)len, 1);
                     if (utf8) {
                         if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
                             wide, -1, utf8, len, NULL, NULL)) vulpi_drop_push(&panel->queue, utf8);
@@ -152,7 +152,7 @@ static void vulpi_drop_close(void *handle) {
         NSString *path = url.path;
         if (!path.isAbsolutePath) continue;
         const char *utf8 = path.UTF8String;
-        if (utf8 && strlen(utf8) == [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
+        if (utf8 && strnlen(utf8, VULPI_DROP_PATH_LIMIT + 1) == [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
             vulpi_drop_push(self.queue, utf8)) accepted = YES;
     }
     return accepted;
