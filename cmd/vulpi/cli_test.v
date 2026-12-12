@@ -401,6 +401,92 @@ fn test_completion_unknown_shell_rejected() {
 	assert false, 'expected unknown shell error'
 }
 
+fn test_parse_args_inspect() {
+	assert parse_args(['inspect'])!.command == 'inspect'
+	assert parse_args(['inspect'])!.path == '.'
+	b := parse_args(['inspect', '/tmp/myapp', '--json'])!
+	assert b.command == 'inspect' && b.json && b.path == '/tmp/myapp'
+	j := parse_args(['--json', 'inspect', 'examples/minimal'])!
+	assert j.command == 'inspect' && j.json && j.path == 'examples/minimal'
+	assert help_text().contains('inspect [path]')
+}
+
+fn test_parse_vmod_capabilities() {
+	assert parse_vmod_capabilities("Module {\n\tname: 'myapp'\n}\n") == []string{}
+	assert parse_vmod_capabilities("Module {\n\tcapabilities: ['fs.read', 'net.fetch']\n}\n") == [
+		'fs.read',
+		'net.fetch',
+	]
+	assert parse_vmod_capabilities('Module {\n\tcapabilities: ["fs.read", \'fs.read\']\n}\n') == [
+		'fs.read',
+	]
+}
+
+fn test_inspect_fixture_project() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-inspect')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.2.3', true, true)!
+	plan := inspect_plan(proj)!
+	assert plan.project_name == 'myapp'
+	assert plan.version == '1.2.3'
+	assert plan.capabilities == []string{}
+	assert plan.bundle_package_name == 'myapp'
+	assert plan.bundle_output == 'target/bundle'
+	assert plan.bundle_files.contains('bin/myapp')
+	assert plan.webview_backend == current_webview_backend()
+	$if linux {
+		assert plan.webview_backend == 'WebKitGTK 4.1'
+	}
+	text := inspect_text(plan)
+	assert text.contains('name: myapp')
+	assert text.contains('version: 1.2.3')
+	assert text.contains('capabilities: none')
+	assert text.contains('bundle: package=myapp output=target/bundle')
+	assert text.contains('webview: ${plan.webview_backend}')
+	out := inspect_json(plan)
+	assert out.contains('"command":"inspect"')
+	assert out.contains('"project_name":"myapp"')
+	assert out.contains('"version":"1.2.3"')
+	assert out.contains('"capabilities":[]')
+	assert out.contains('"bundle_output":"target/bundle"')
+	assert out.contains('"webview_backend":"${plan.webview_backend}"')
+	assert inspect_json(plan) == out
+	assert !os.exists(os.join_path(proj, 'target', 'bundle'))
+}
+
+fn test_inspect_configured_capabilities() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-inspect-caps')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.2.3', true, false)!
+	os.write_file(os.join_path(proj, 'v.mod'),
+		"Module {\n\tname: 'myapp'\n\tversion: '1.2.3'\n\tcapabilities: ['fs.read', 'net.fetch']\n}\n")!
+	plan := inspect_plan(proj)!
+	assert plan.capabilities == ['fs.read', 'net.fetch']
+	assert inspect_text(plan).contains('capabilities: fs.read, net.fetch')
+	assert inspect_json(plan).contains('"capabilities":["fs.read","net.fetch"]')
+}
+
+fn test_inspect_outside_project_errors() {
+	inspect_plan('/nonexistent-vulpi-proj') or {
+		assert err.msg().contains('not found') || err.msg().contains('missing v.mod')
+		root := os.join_path(os.temp_dir(), 'vulpi-cli-inspect-empty')
+		defer {
+			os.rmdir_all(root) or {}
+		}
+		os.mkdir_all(root) or { assert false, 'mkdir failed' }
+		inspect_plan(root) or {
+			assert err.msg().contains('missing v.mod')
+			return
+		}
+		assert false, 'expected missing v.mod error'
+	}
+	assert false, 'expected missing project error'
+}
+
 fn test_text_outputs_cover_policy() {
 	assert help_text().contains('doctor')
 	assert info_text().contains('WebKitGTK 4.1')

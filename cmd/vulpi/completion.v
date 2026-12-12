@@ -6,7 +6,7 @@ module main
 // new command added here appears in both shells without duplication.
 pub fn cli_commands() []string {
 	return ['doctor', 'info', 'capabilities', 'build', 'dev', 'check', 'bundle', 'completion',
-		'help']
+		'inspect', 'help']
 }
 
 // cli_flags returns the global flags accepted by the parser in cli.v.
@@ -52,11 +52,11 @@ pub fn bash_completion_script() string {
 		'  case "\${cmd}" in\n' +
 		'    bundle) COMPREPLY=( $(compgen -W "--json --format --help -h bundle deb" -- "\${cur}") ) ;;\n' +
 		'    completion) COMPREPLY=( $(compgen -W "bash zsh" -- "\${cur}") ) ;;\n' +
-		'    doctor|info|capabilities|build|dev|check|help) COMPREPLY=( $(compgen -W "${flags}" -- "\${cur}") ) ;;\n' +
+		'    doctor|info|capabilities|build|dev|check|inspect|help) COMPREPLY=( $(compgen -W "${flags}" -- "\${cur}") ) ;;\n' +
 		'  esac\n' +
 		'  if [ "\${COMP_CWORD}" -ge 2 ]; then\n' +
 		'    case "\${cmd}" in\n' +
-		'      build|dev|check|bundle) COMPREPLY+=( $(compgen -f -- "\${cur}") ) ;;\n' +
+		'      build|dev|check|bundle|inspect) COMPREPLY+=( $(compgen -f -- "\${cur}") ) ;;\n' +
 		'    esac\n' +
 		'  fi\n' +
 		'  return 0\n' +
@@ -92,7 +92,7 @@ pub fn zsh_completion_script() string {
 	lines << "        '(--help -h)--help[Print help text]' \\"
 	lines << "        '1:path:_files -/'"
 	lines << '      ;;'
-	lines << '    build|dev|check)'
+	lines << '    build|dev|check|inspect)'
 	lines << '      _arguments \\'
 	lines << "        '(--json)--json[Print machine-readable JSON]' \\"
 	lines << "        '(--help -h)--help[Print help text]' \\"

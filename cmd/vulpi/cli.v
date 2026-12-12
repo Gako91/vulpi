@@ -7,11 +7,12 @@ import os
 pub struct ParsedArgs {
 pub:
 	// command is the subcommand name: doctor, info, capabilities, build,
-	// dev, check, bundle, completion, or help.
+	// dev, check, bundle, completion, inspect, or help.
 	command string
 	// json requests machine-readable output where the subcommand supports it.
 	json bool
-	// path is the optional project directory for build, dev, check, and bundle.
+	// path is the optional project directory for build, dev, check,
+	// bundle, and inspect.
 	// It defaults to the current directory.
 	path string = '.'
 	// format is the optional bundle format: '' or 'bundle' for the
@@ -75,7 +76,7 @@ pub fn parse_args(args []string) !ParsedArgs {
 				command = 'help'
 			}
 			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check', 'bundle',
-			'completion' {
+			'completion', 'inspect' {
 				if command != '' {
 					return error('unexpected argument: ${arg}')
 				}
@@ -85,7 +86,7 @@ pub fn parse_args(args []string) !ParsedArgs {
 				if arg.starts_with('-') {
 					return error('unknown flag: ${arg}')
 				}
-				if command in ['build', 'dev', 'check', 'bundle'] && !has_path {
+				if command in ['build', 'dev', 'check', 'bundle', 'inspect'] && !has_path {
 					path = arg
 					has_path = true
 					continue
@@ -136,10 +137,11 @@ pub fn help_text() string {
 		'  bundle [path] Bundle a built project into target/bundle (run build first)\n' +
 		'  bundle --format deb [path]  Build a .deb into target/package (Linux, run build first)\n' +
 		'  completion <bash|zsh>  Print a shell completion script (no project required)\n' +
+		'  inspect [path]  Print project name/version, granted capabilities, bundle plan, and webview backend\n' +
 		'  help          Print this help text\n' +
 		'\nFlags:\n' +
 		'  --format <bundle|deb>  Bundle format for bundle (default bundle)\n' +
-		'  --json        Print machine-readable JSON (doctor, build, dev, check, bundle); dev/bundle --json prints the plan only\n' +
+		'  --json        Print machine-readable JSON (doctor, build, dev, check, bundle, inspect); dev/bundle --json prints the plan only\n' +
 		'  -h, --help    Print this help text\n'
 }
 
@@ -279,6 +281,18 @@ pub fn run_cli(argv []string) int {
 				println('{"command":"check","ok":${test_code == 0},"stage":"test","exit_code":${test_code},"project_dir":"${json_escape(plan.project_dir)}","project_name":"${json_escape(plan.project_name)}"}')
 			}
 			return test_code
+		}
+		'inspect' {
+			plan := inspect_plan(parsed.path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.json {
+				println(inspect_json(plan))
+			} else {
+				print(inspect_text(plan))
+			}
+			return 0
 		}
 		'doctor' {
 			checks := run_doctor()
