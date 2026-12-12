@@ -7,4 +7,5 @@ for m in capabilities ipc platform window runtime webview plugins updater bundle
 v test cmd/vulpi/
 v -o /tmp/vulpi-cli-test cmd/vulpi/
 v -o /tmp/vulpi-minimal-test examples/minimal/
+v -o /tmp/vulpi-tray-test examples/tray/
 echo "all gates passed"

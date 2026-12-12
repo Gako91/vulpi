@@ -24,6 +24,7 @@ $if linux {
 	}
 	#include <gtk/gtk.h>
 	#include <webkit2/webkit2.h>
+	#include "@VMODROOT/tray_linux.h"
 }
 
 // C.GtkWidget is an opaque GTK widget handle borrowed from GTK.
@@ -166,3 +167,7 @@ fn C.jsc_value_to_string(value voidptr) &char
 // the string returned by `jsc_value_to_string`.
 // Header evidence: glib-2.0/glib/gmem.h declares `void g_free(gpointer)`.
 fn C.g_free(mem voidptr)
+
+// vulpi_linux_run_tray runs the GTK tray loop for a borrowed window.
+// 0 = setup failed, 1 = quit requested, 2 = window destroyed externally.
+fn C.vulpi_linux_run_tray(window voidptr, icon_name &char, tooltip &char) int

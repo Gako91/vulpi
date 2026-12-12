@@ -276,3 +276,32 @@ pub fn (wv &LinuxWebView) run() {
 		C.gtk_main()
 	}
 }
+
+// run_tray starts the opt-in tray event loop for an existing webview.
+// The tray owns its resources only while this call blocks; the webview
+// remains owned by V and is closed on successful return.
+fn (mut wv LinuxWebView) run_tray(cfg TrayConfig) ! {
+	if wv.closed || wv.window == nil {
+		return BackendError{
+			message: 'webview: cannot run tray on a closed webview'
+		}
+	}
+	result := unsafe { C.vulpi_linux_run_tray(wv.window, cfg.icon_name.str, cfg.tooltip.str) }
+	if result == 0 {
+		return BackendError{
+			message: 'webview: could not create tray (missing themed icon or active GTK main loop)'
+		}
+	}
+	if result == 2 {
+		// The native window was destroyed during the loop. Do not destroy
+		// its released handle again.
+		wv.closed = true
+		if wv.bridge_ctx != unsafe { nil } {
+			wv.bridge_ctx.enabled = false
+		}
+		wv.window = unsafe { nil }
+		wv.view = unsafe { nil }
+		return
+	}
+	wv.close()
+}
