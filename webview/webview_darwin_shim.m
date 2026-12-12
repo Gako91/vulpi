@@ -792,3 +792,42 @@ void vulpi_darwin_dispatch_main(VulpiDarwinDispatchFn fn, void *data) {
 		fn(data);
 	});
 }
+
+int vulpi_darwin_bounds_get(void *ptr, int *x, int *y, int *w, int *h, int *position) {
+    VulpiDarwinHandle *handle = (VulpiDarwinHandle *)ptr;
+    if (!handle || handle->closed || !handle->window) return 0;
+    NSWindow *window = handle->window;
+    if (window.isMiniaturized || window.isZoomed ||
+        (window.styleMask & NSWindowStyleMaskFullScreen)) return 0;
+    NSRect frame = window.frame;
+    *x = (int)frame.origin.x; *y = (int)frame.origin.y;
+    *w = (int)frame.size.width; *h = (int)frame.size.height;
+    *position = 1;
+    return 1;
+}
+int vulpi_darwin_bounds_set(void *ptr, int x, int y, int w, int h, int position) {
+    VulpiDarwinHandle *handle = (VulpiDarwinHandle *)ptr;
+    if (!handle || handle->closed || !handle->window) return 0;
+    NSWindow *window = handle->window;
+    if (window.isMiniaturized || window.isZoomed ||
+        (window.styleMask & NSWindowStyleMaskFullScreen)) return 0;
+    NSScreen *screen = window.screen ?: [NSScreen mainScreen];
+    NSRect desired = NSMakeRect(x, y, w, h);
+    if (position) {
+        CGFloat best = 0;
+        for (NSScreen *candidate in [NSScreen screens]) {
+            NSRect intersection = NSIntersectionRect(candidate.visibleFrame, desired);
+            CGFloat area = intersection.size.width * intersection.size.height;
+            if (area > best) { best = area; screen = candidate; }
+        }
+    }
+    if (!screen) return 0;
+    NSRect work = screen.visibleFrame;
+    desired.size.width = MIN(w, work.size.width);
+    desired.size.height = MIN(h, work.size.height);
+    if (!position) desired.origin = window.frame.origin;
+    desired.origin.x = MAX(work.origin.x, MIN(desired.origin.x, NSMaxX(work) - desired.size.width));
+    desired.origin.y = MAX(work.origin.y, MIN(desired.origin.y, NSMaxY(work) - desired.size.height));
+    [window setFrame:desired display:YES];
+    return 1;
+}
