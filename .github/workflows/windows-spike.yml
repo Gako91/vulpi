@@ -1,0 +1,161 @@
+name: windows WebView2 spike (ADR 0007 step 0)
+
+# Manual-only spike: does NOT run on push/PR. It answers ADR 0007's
+# step-0 questions on a real windows-2022 runner:
+#   cpp:    can V compile and call a textual-include C++ shim
+#           (extern "C" entry point, UTF-16 -> UTF-8 conversion)?
+#   sdk:    is the Microsoft.Web.WebView2 NuGet package fetchable,
+#           and which version would we pin?
+# Verdicts land in the step summary; then ADR 0007 records them.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    name: windows C++/WebView2 spike
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version: 'master'
+          check-latest: true
+          stable: false
+      - name: Record toolchain
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'windows-spike'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          "SPIKE_DIR=$dir" >> $env:GITHUB_ENV
+          $log = @()
+          $log += "v: $(v version)"
+          $log += "cc probes:"
+          foreach ($c in 'gcc','g++','clang','clang++','cl','tcc') {
+            $cmd = Get-Command $c -ErrorAction SilentlyContinue
+            $log += "  $c : $(if ($cmd) { $cmd.Source } else { 'absent' })"
+          }
+          $log | Tee-Object (Join-Path $dir 'toolchain.log')
+      - name: Probe - sibling C++ shim (UTF-16 to UTF-8)
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:SPIKE_DIR 'probe_cpp'
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          # Canonical V C++ pattern (v/tests/project_with_cpp_code):
+          # header included from V, sibling .cpp compiled by V itself.
+          @'
+          #ifndef VULPI_WV2_SPIKE_H
+          #define VULPI_WV2_SPIKE_H
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          int vulpi_spike_len(void);
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          '@ | Set-Content (Join-Path $probe 'spike_shim.h')
+          @'
+          #include "spike_shim.h"
+          #include <string>
+          // Manual UTF-16 -> UTF-8 for the BMP-only spike text.
+          static std::string vulpi_spike_utf8(const std::u16string &in) {
+              std::string out;
+              for (char16_t ch : in) {
+                  unsigned cp = ch;
+                  if (cp < 0x80) out += (char)cp;
+                  else if (cp < 0x800) {
+                      out += (char)(0xC0 | (cp >> 6));
+                      out += (char)(0x80 | (cp & 0x3F));
+                  } else {
+                      out += (char)(0xE0 | (cp >> 12));
+                      out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                      out += (char)(0x80 | (cp & 0x3F));
+                  }
+              }
+              return out;
+          }
+          extern "C" int vulpi_spike_len(void) {
+              // U+00E9 (e-acute) exercises the 2-byte path: "caf\u00e9" is
+              // 4 UTF-16 units, 5 UTF-8 bytes.
+              std::string s = vulpi_spike_utf8(u"caf\u00e9");
+              return (int)s.size();
+          }
+          '@ | Set-Content (Join-Path $probe 'spike_shim.cpp')
+          @'
+          module main
+
+          #include "@VMODROOT/spike_shim.h"
+
+          fn C.vulpi_spike_len() int
+
+          fn main() {
+              n := C.vulpi_spike_len()
+              println('spike_cpp_len=${n}')
+              if n != 5 {
+                  eprintln('FAIL: expected 5, got ${n}')
+                  exit(1)
+              }
+              println('SPIKE_CPP_OK')
+          }
+          '@ | Set-Content (Join-Path $probe 'main.v')
+          '{"name":"spike","version":"0.0.0"}' | Set-Content (Join-Path $probe 'v.mod')
+          Push-Location $probe
+          $buildLog = Join-Path $env:SPIKE_DIR 'probe_cpp_build.log'
+          v -o probe_cpp.exe . 2>&1 | Tee-Object $buildLog
+          $buildRc = $LASTEXITCODE
+          $out = ''
+          $runRc = -1
+          if ($buildRc -eq 0) {
+              $out = & ./probe_cpp.exe 2>&1
+              $runRc = $LASTEXITCODE
+              $out | Write-Host
+          }
+          Pop-Location
+          $verdicts = Join-Path $env:SPIKE_DIR 'verdicts.txt'
+          if ($buildRc -eq 0 -and $runRc -eq 0 -and ($out -match 'SPIKE_CPP_OK') -and ($out -match 'spike_cpp_len=5')) {
+              'cpp: PASS' >> $verdicts
+          } else {
+              "cpp: FAIL (build_rc=$buildRc run_rc=$runRc)" >> $verdicts
+          }
+      - name: Probe - WebView2 NuGet availability
+        shell: pwsh
+        run: |
+          $verdicts = Join-Path $env:SPIKE_DIR 'verdicts.txt'
+          try {
+              $index = Invoke-RestMethod 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/index.json'
+              $latest = $index.versions[-1]
+              "sdk: latest Microsoft.Web.WebView2 = $latest" >> $verdicts
+              $nupkg = Join-Path $env:SPIKE_DIR "webview2.$latest.nupkg"
+              Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$latest/microsoft.web.webview2.$latest.nupkg" -OutFile $nupkg
+              $hash = (Get-FileHash $nupkg -Algorithm SHA256).Hash
+              "sdk: PASS (nupkg sha256=$hash)" >> $verdicts
+          } catch {
+              "sdk: FAIL ($($_.Exception.Message))" >> $verdicts
+          }
+      - name: Verdict (step summary)
+        if: always()
+        shell: pwsh
+        run: |
+          $verdicts = Join-Path $env:SPIKE_DIR 'verdicts.txt'
+          $lines = if (Test-Path $verdicts) { Get-Content $verdicts } else { @('no verdicts recorded') }
+          $cpp = ($lines | Select-String '^cpp:').Line
+          $summary = @('## ADR 0007 Step 0 - Windows spike', '')
+          if ($cpp -match 'PASS') {
+              $summary += 'Verdict: write the WebView2 shim in C++ (textual include works from V).'
+          } else {
+              $summary += 'Verdict: C++ textual-include probe FAILED - inspect probe_cpp_build.log; ADR 0007 needs a new shim strategy.'
+          }
+          $summary += ''
+          $summary += $lines
+          $summary -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          $lines | Write-Host
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-spike
+          path: ${{ env.SPIKE_DIR }}
+          retention-days: 30
