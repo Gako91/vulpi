@@ -771,7 +771,9 @@ fn test_dez_track_bdf_adapters() {
 		'path': 'notes/done.txt'
 	})))!
 	assert canon_res.ends_with('notes/done.txt') || canon_res.ends_with('notes\\done.txt')
-	assert router.dispatch(ipc.new_message('f6', command_fs_temp_folders, ''))!.contains(base)
+	temp_folders := json2.decode[[]string](router.dispatch(ipc.new_message('f6', command_fs_temp_folders,
+		''))!)!
+	assert base.trim_right('/\\') in temp_folders
 
 	// BinaryStore round-trip
 	rb_res := router.dispatch(ipc.new_message('f7', command_fs_read_bytes, json2.encode(FsReadBytesInput{
