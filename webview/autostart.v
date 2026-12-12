@@ -24,7 +24,7 @@ fn (a Autostart) validate() ! {
 			return error('autostart: empty application identifier segment')
 		}
 		for ch in part {
-			if !(ch >= `a` && ch <= `z` || ch >= `0` && ch <= `9` || ch == `_` || ch == `-`) {
+			if !((ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) || ch == `_` || ch == `-`) {
 				return error('autostart: invalid application identifier')
 			}
 		}
