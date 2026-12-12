@@ -552,7 +552,7 @@ jobs:
           cat > "$proj/v.mod" <<'EOF'
           Module {
           	name: 'vulpi_deb_smoke'
-          	version: '0.13.0'
+          	version: '0.14.0'
           	description: 'Vulpi deb smoke fixture'
           	dependencies: []
           }
@@ -561,7 +561,7 @@ jobs:
           {
             "app_id": "dev.vulpi.debsmoke",
             "name": "vulpi_deb_smoke",
-            "version": "0.13.0",
+            "version": "0.14.0",
             "entry": "main.v",
             "bundle": {
               "maintainer": "Vulpi CI <ci@vulpi.invalid>",
