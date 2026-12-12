@@ -107,9 +107,10 @@ pub fn (s PermissionSet) check_path_at(command string, window string, origin str
 }
 
 // is_path_allowed reports whether `path` lies inside one of the path
-// `scopes` using pure string logic. Any `..` segment, in the path or in
-// a scope, denies the path. Both `/` and `\` count as separators, empty
-// and `.` segments are ignored, and an empty scope list denies.
+// `scopes` using pure string logic. Any `..` segment, null byte, or
+// URI-encoded traversal in the path or in a scope denies the path.
+// Both `/` and `\` count as separators, empty and `.` segments are
+// ignored, and an empty scope list denies.
 pub fn is_path_allowed(scopes []string, path string) bool {
 	cleaned := clean_path(path) or { return false }
 	if cleaned == '' {
@@ -127,11 +128,71 @@ pub fn is_path_allowed(scopes []string, path string) bool {
 	return false
 }
 
+// hex_val returns the numeric value of an ASCII hex digit, or -1.
+fn hex_val(ch u8) int {
+	if ch >= `0` && ch <= `9` {
+		return int(ch - `0`)
+	}
+	if ch >= `a` && ch <= `f` {
+		return int(ch - `a`) + 10
+	}
+	if ch >= `A` && ch <= `F` {
+		return int(ch - `A`) + 10
+	}
+	return -1
+}
+
+// percent_decode_once decodes valid `%XX` escapes in `s`.
+fn percent_decode_once(s string) string {
+	if !s.contains('%') {
+		return s
+	}
+	mut out := []u8{cap: s.len}
+	mut i := 0
+	for i < s.len {
+		if s[i] == `%` && i + 2 < s.len {
+			hi := hex_val(s[i + 1])
+			lo := hex_val(s[i + 2])
+			if hi >= 0 && lo >= 0 {
+				out << u8((hi << 4) | lo)
+				i += 3
+				continue
+			}
+		}
+		out << s[i]
+		i++
+	}
+	return out.bytestr()
+}
+
+// check_decoded_traversal inspects `candidate` and up to 3 percent-decoded
+// layers for null bytes or `..` traversal segments.
+fn check_decoded_traversal(original string) ! {
+	mut cur := original
+	for _ in 0 .. 4 {
+		if cur.contains('\0') {
+			return error('path traversal denied: null byte in "${original}"')
+		}
+		norm := cur.replace('\\', '/')
+		for seg in norm.split('/') {
+			if seg == '..' {
+				return error('path traversal denied: .. segment in "${original}"')
+			}
+		}
+		next := percent_decode_once(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+}
+
 // clean_path returns `path` with empty and `.` segments removed and
 // separators normalised to `/`. It returns an error when the path
-// contains a `..` segment, so traversal can never be cleaned into an
-// allowed path.
+// contains a null byte, a `..` segment, or URI-encoded traversal, so
+// traversal can never be cleaned into an allowed path.
 pub fn clean_path(path string) !string {
+	check_decoded_traversal(path)!
 	normalised := path.replace('\\', '/')
 	mut parts := []string{}
 	for part in normalised.split('/') {

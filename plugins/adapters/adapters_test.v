@@ -1,11 +1,15 @@
 module adapters
 
+import encoding.base64
 import os
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.fs
 import vulpi.plugins.http
+import vulpi.plugins.i18n
 import vulpi.plugins.log
+import vulpi.plugins.osinfo
+import x.json2
 
 // make_test_root returns a unique temporary root and ensures it is empty.
 fn make_test_root(name string) string {
@@ -17,9 +21,11 @@ fn make_test_root(name string) string {
 // grant_all returns a permission set granting every adapter command.
 fn grant_all() capabilities.PermissionSet {
 	mut perms := capabilities.new_permission_set()
-	for command in [command_fs_read, command_fs_write, command_fs_list, command_log_write,
-		command_os_info, command_storage_get, command_storage_set, command_storage_delete,
-		command_i18n_locale, command_http_get] {
+	for command in [command_fs_read, command_fs_write, command_fs_list, command_fs_stat,
+		command_fs_mkdir, command_fs_remove, command_fs_copy, command_fs_read_bytes,
+		command_fs_write_bytes, command_log_write, command_os_info, command_storage_get,
+		command_storage_set, command_storage_delete, command_storage_has, command_storage_list,
+		command_i18n_locale, command_http_get, command_http_request] {
 		perms.grant(capabilities.Capability{
 			window:  'main'
 			command: command
@@ -34,7 +40,7 @@ fn make_router(root string, perms capabilities.PermissionSet) !(ipc.Router, &log
 	mut logger := log.new_logger(.debug)
 	adapters := new_adapters(scoped, mut logger, perms, 'main', '')
 	mut router := ipc.new_router()
-	adapters.register(mut router)
+	adapters.register_with_specs(mut router)!
 	return router, &logger
 }
 
@@ -59,12 +65,69 @@ fn test_granted_dispatch_works() {
 	assert info.contains('"arch":"')
 	assert router.dispatch(ipc.new_message('8', command_storage_set, 'theme\ndark'))! == 'ok'
 	assert router.dispatch(ipc.new_message('9', command_storage_get, 'theme'))! == 'dark'
+	assert router.dispatch(ipc.new_message('9b', command_storage_has, 'theme'))! == 'true'
+	assert router.dispatch(ipc.new_message('9c', command_storage_list, ''))! == '["theme"]'
 	assert os.exists(os.join_path(root, 'storage/theme.json'))
 	assert router.dispatch(ipc.new_message('10', command_storage_delete, 'theme'))! == 'ok'
 	locale := router.dispatch(ipc.new_message('11', command_i18n_locale, ''))!
 	assert locale.starts_with('{"locale":"')
 	assert locale.contains('"language":"')
 	assert locale.contains('"timezone":"')
+
+	// Extended fs commands via adapter.
+	assert router.dispatch(ipc.new_message('12', command_fs_mkdir, 'bin'))! == 'ok'
+	b64 := base64.encode([u8(1), 2, 3, 255])
+	assert router.dispatch(ipc.new_message('13', command_fs_write_bytes, '{"path":"bin/a.bin","data_b64":"${b64}"}'))! == 'ok'
+	read_b := router.dispatch(ipc.new_message('14', command_fs_read_bytes, 'bin/a.bin'))!
+	assert read_b.contains(b64)
+	assert router.dispatch(ipc.new_message('15', command_fs_copy, '{"src":"bin/a.bin","dst":"bin/b.bin"}'))! == 'ok'
+	st_json := router.dispatch(ipc.new_message('16', command_fs_stat, 'bin/b.bin'))!
+	st := json2.decode[fs.FileStat](st_json)!
+	assert st.is_file
+	assert st.size == 4
+	assert router.dispatch(ipc.new_message('17', command_fs_remove, 'bin/b.bin'))! == 'ok'
+}
+
+// test_json_escaping_in_os_info_and_i18n_locale verifies quotes,
+// backslashes, control characters, and Unicode are properly escaped.
+fn test_json_escaping_in_os_info_and_i18n_locale() {
+	tricky_os := osinfo.Info{
+		os_name:  'linux'
+		arch:     'amd64'
+		hostname: 'box"quoted\\host\nline'
+		home_dir: 'C:\\Users\\Alice "A"\\ホーム'
+		temp_dir: '/tmp/a\tb'
+	}
+	encoded_os := encode_os_info_json(tricky_os)
+	decoded_os := json2.decode[OsInfoPayload](encoded_os)!
+	assert decoded_os.hostname == tricky_os.hostname
+	assert decoded_os.home_dir == tricky_os.home_dir
+	assert decoded_os.temp_dir == tricky_os.temp_dir
+
+	tricky_i18n := i18n.Info{
+		locale:   i18n.Locale{
+			raw:      'es_AR.UTF-8'
+			language: 'es'
+			region:   'AR'
+			encoding: 'UTF-8'
+		}
+		timezone: 'America/Buenos_"Aires"\\Test\n1'
+	}
+	encoded_i18n := encode_i18n_locale_json(tricky_i18n)
+	decoded_i18n := json2.decode[LocalePayload](encoded_i18n)!
+	assert decoded_i18n.locale == 'es-AR'
+	assert decoded_i18n.timezone == tricky_i18n.timezone
+}
+
+// test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
+fn test_command_specs_covers_all_non_reserved_plugins() {
+	specs := command_specs()
+	assert specs.len == 19
+	ts := ipc.generate_typescript_bindings(specs)
+	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
+		'logWrite', 'osInfo', 'i18nLocale'] {
+		assert ts.contains(expected), 'missing TS binding for ${expected}'
+	}
 }
 
 // test_denied_by_default_fails covers dispatch with no grants at all.
@@ -72,11 +135,14 @@ fn test_denied_by_default_fails() {
 	root := make_test_root('denied')
 	defer { os.rmdir_all(root) or {} }
 	mut router, logger := make_router(root, capabilities.new_permission_set())!
-	commands := [command_fs_read, command_fs_write, command_fs_list, command_log_write,
-		command_os_info, command_storage_get, command_storage_set, command_storage_delete,
-		command_i18n_locale, command_http_get]
-	payloads := ['a.txt', 'a.txt\nx', '', 'hello', '', 'theme', 'theme\ndark', 'theme', '',
-		'https://example.com/']
+	commands := [command_fs_read, command_fs_write, command_fs_list, command_fs_stat, command_fs_mkdir,
+		command_fs_remove, command_fs_copy, command_fs_read_bytes, command_fs_write_bytes,
+		command_log_write, command_os_info, command_storage_get, command_storage_set,
+		command_storage_delete, command_storage_has, command_storage_list, command_i18n_locale,
+		command_http_get, command_http_request]
+	payloads := ['a.txt', 'a.txt\nx', '', 'a.txt', 'd', 'a.txt', 'a.txt\nb.txt', 'a.txt',
+		'{"path":"a.txt","data_b64":""}', 'hello', '', 'theme', 'theme\ndark', 'theme', 'theme',
+		'', '', 'https://example.com/', '{"method":"POST","url":"https://example.com/"}']
 	for i, command in commands {
 		payload := payloads[i]
 		router.dispatch(ipc.new_message('1', command, payload)) or {
@@ -185,6 +251,14 @@ fn fake_http_ok(url string) !string {
 	return 'fetched:${url}'
 }
 
+// fake_http_req echoes method and body without touching the network.
+fn fake_http_req(opts http.RequestOptions, _limit int) !http.HttpResponse {
+	return http.HttpResponse{
+		status_code: 200
+		body:        '${opts.method}:${opts.url}:${opts.body}'
+	}
+}
+
 // make_http_router returns a router wired to a fake-fetcher HTTP client.
 fn make_http_router(root string, perms capabilities.PermissionSet) !(ipc.Router, &log.Logger) {
 	scoped := fs.new_scoped_fs(root)!
@@ -192,6 +266,7 @@ fn make_http_router(root string, perms capabilities.PermissionSet) !(ipc.Router,
 	client := http.HttpClient{
 		allowed_hosts: ['example.com']
 		fetch:         fake_http_ok
+		request_fn:    fake_http_req
 	}
 	adapters := new_adapters_with_http(scoped, client, mut logger, perms, 'main', '')
 	mut router := ipc.new_router()
@@ -199,14 +274,18 @@ fn make_http_router(root string, perms capabilities.PermissionSet) !(ipc.Router,
 	return router, &logger
 }
 
-// test_http_granted_dispatch_works covers granted `http.get` via a fake fetcher.
+// test_http_granted_dispatch_works covers granted `http.get` and `http.request`.
 fn test_http_granted_dispatch_works() {
 	root := make_test_root('http_granted')
 	defer { os.rmdir_all(root) or {} }
 	mut router, _ := make_http_router(root, grant_all())!
 	assert router.has_handler(command_http_get)
 	assert router.dispatch(ipc.new_message('1', command_http_get, 'https://example.com/x'))! == 'fetched:https://example.com/x'
-	// The client allowlist still applies behind a granted capability.
+	resp_raw := router.dispatch(ipc.new_message('1b', command_http_request, '{"method":"POST","url":"https://example.com/p","body":"hi"}'))!
+	resp := json2.decode[http.HttpResponse](resp_raw)!
+	assert resp.status_code == 200
+	assert resp.body == 'post:https://example.com/p:hi'
+
 	router.dispatch(ipc.new_message('2', command_http_get, 'https://other.com/')) or {
 		assert err.msg().contains('host not allowed')
 		return
