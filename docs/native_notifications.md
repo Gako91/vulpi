@@ -3,7 +3,7 @@
 The trusted V host can submit plain-text desktop notifications using
 `vulpi.webview`:
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {

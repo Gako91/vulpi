@@ -5,7 +5,7 @@ $if linux {
 	#include "@VMODROOT/notifications_native.h"
 } $else $if darwin {
 	#flag darwin -framework Cocoa -framework UserNotifications
-	#include "@VMODROOT/notifications_native.h"
+	#include "@VMODROOT/notifications_darwin_shim.m"
 } $else $if windows {
 	#flag windows -lshell32 -luser32
 	#include "@VMODROOT/notifications_native.h"

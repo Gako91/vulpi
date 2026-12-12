@@ -82,68 +82,12 @@ static void vulpi_notification_close(void *handle) {
     vulpi_notification_remove(ticket);
     free(ticket);
 }
-#elif defined(__APPLE__)
-#import <Cocoa/Cocoa.h>
-#import <UserNotifications/UserNotifications.h>
-
-// Copied completion blocks retain the ticket until asynchronous
-// authorization/submission completes, even if the V owner closes it.
-@interface VulpiNotificationJob : NSObject
-@property(atomic, assign) int submissionState;
-@end
-@implementation VulpiNotificationJob
-@end
-
-static void *vulpi_notification_show(const char *title, const char *body) {
-    if (![NSThread isMainThread] || CGMainDisplayID() == 0) return NULL;
-    @autoreleasepool {
-        NSBundle *bundle = [NSBundle mainBundle];
-        // UNUserNotificationCenter needs a real application identity.
-        if (!bundle.bundleIdentifier ||
-            ![bundle.bundlePath.pathExtension isEqualToString:@"app"]) return NULL;
-        NSString *heading = [NSString stringWithUTF8String:title];
-        NSString *message = [NSString stringWithUTF8String:body];
-        if (!heading || !message) return NULL;
-        UNUserNotificationCenter *center = nil;
-        @try {
-            center = [UNUserNotificationCenter currentNotificationCenter];
-        } @catch (NSException *exception) {
-            (void)exception;
-            return NULL;
-        }
-        if (!center) return NULL;
-        VulpiNotificationJob *job = [[VulpiNotificationJob alloc] init];
-        if (!job) return NULL;
-        job.submissionState = 0;
-        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-        content.title = heading;
-        content.body = message;
-        UNNotificationRequest *request = [UNNotificationRequest
-            requestWithIdentifier:[[NSUUID UUID] UUIDString] content:content trigger:nil];
-        [content release];
-        if (!request) { [job release]; return NULL; }
-        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
-            completionHandler:^(BOOL granted, NSError *error) {
-                if (!granted || error) { job.submissionState = -1; return; }
-                [center addNotificationRequest:request withCompletionHandler:^(NSError *submitError) {
-                    job.submissionState = submitError ? -1 : 1;
-                }];
-            }];
-        return (void *)job;
-    }
-}
-static int vulpi_notification_state(void *handle) {
-    return ((VulpiNotificationJob *)handle).submissionState;
-}
-static void vulpi_notification_close(void *handle) {
-    [(VulpiNotificationJob *)handle release];
-}
 #elif defined(__linux__)
 #include <gio/gio.h>
 static void *vulpi_notification_show(const char *title, const char *body) {
     if (!g_utf8_validate(title, -1, NULL) || !g_utf8_validate(body, -1, NULL)) return NULL;
     // Allocate the ticket before asking the desktop service to submit.
-    int *ticket = (int *)malloc(sizeof(int));
+    int *ticket = (int *)calloc(1, sizeof(int));
     if (!ticket) return NULL;
     GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     if (!bus) { free(ticket); return NULL; }
