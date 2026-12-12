@@ -240,6 +240,110 @@ fn test_bundle_materialize_happy_path() {
 		'icon.png'))! == 'icon-bytes'
 }
 
+fn test_parse_args_bundle_format_deb() {
+	assert parse_args(['bundle', '--format', 'deb'])!.format == 'deb'
+	assert parse_args(['bundle', '--format=deb'])!.format == 'deb'
+	b := parse_args(['bundle', '/tmp/myapp', '--format', 'deb', '--json'])!
+	assert b.command == 'bundle' && b.json && b.path == '/tmp/myapp' && b.format == 'deb'
+	j := parse_args(['--json', '--format', 'deb', 'bundle', 'examples/minimal'])!
+	assert j.command == 'bundle' && j.format == 'deb' && j.path == 'examples/minimal'
+	assert parse_args(['bundle'])!.format == ''
+	assert help_text().contains('--format deb')
+}
+
+fn test_parse_args_bundle_format_rejected() {
+	parse_args(['bundle', '--format', 'zip']) or {
+		assert err.msg().contains('unknown format')
+		return
+	}
+	assert false, 'expected unknown format error'
+}
+
+fn test_parse_args_format_requires_value_and_bundle() {
+	parse_args(['bundle', '--format']) or {
+		assert err.msg().contains('--format requires a value')
+		parse_args(['build', '--format', 'deb']) or {
+			assert err.msg().contains('--format is only valid with bundle')
+			return
+		}
+		assert false, 'expected format-only-with-bundle error'
+	}
+	assert false, 'expected missing format value error'
+}
+
+fn test_deb_json_plan_writes_nothing() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-deb-json')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.2.3', true, true)!
+	plan := bundle_plan_format(proj, 'deb')!
+	assert plan.format == 'deb'
+	assert plan.deb_file == 'myapp_1.2.3_amd64.deb'
+	assert plan.deb_file == bundle_config(plan).deb_package_file_name()!
+	assert plan.package_output == 'target/package'
+	assert plan.output == 'target/package'
+	out := bundle_plan_json(plan)
+	assert out.contains('"command":"bundle"')
+	assert out.contains('"format":"deb"')
+	assert out.contains('"deb_file":"myapp_1.2.3_amd64.deb"')
+	assert out.contains('"plan_only":true')
+	assert !os.exists(os.join_path(proj, 'target', 'package'))
+	assert !os.exists(os.join_path(proj, 'target', 'bundle'))
+}
+
+fn test_deb_invalid_project_errors() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-deb-invalid')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, 'not-semver', true, false)!
+	bundle_plan_format(proj, 'deb') or {
+		assert err.msg().contains('version')
+		assert !os.exists(os.join_path(proj, 'target', 'package'))
+		bundle_plan_format('/nonexistent-vulpi-proj', 'deb') or {
+			assert err.msg().contains('not found') || err.msg().contains('missing v.mod')
+			return
+		}
+		assert false, 'expected missing project error'
+	}
+	assert false, 'expected invalid version to be denied'
+}
+
+fn test_deb_missing_binary_writes_no_deb() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-deb-missing')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := make_bundle_fixture(root, '1.0.0', false, false)!
+	plan := bundle_plan_format(proj, 'deb')!
+	run_deb_package_plan(plan) or {
+		assert err.msg().contains('built binary not found')
+		assert !os.exists(os.join_path(proj, 'target', 'package', plan.deb_file))
+		return
+	}
+	assert false, 'expected missing binary to be denied'
+}
+
+fn test_deb_package_linux() {
+	$if linux {
+		if os.find_abs_path_of_executable('dpkg-deb') or { '' } == '' {
+			return
+		}
+		root := os.join_path(os.temp_dir(), 'vulpi-cli-deb-linux')
+		defer {
+			os.rmdir_all(root) or {}
+		}
+		proj := make_bundle_fixture(root, '1.2.3', true, true)!
+		plan := bundle_plan_format(proj, 'deb')!
+		deb_path := run_deb_package_plan(plan)!
+		assert deb_path == os.join_path(proj, 'target', 'package', 'myapp_1.2.3_amd64.deb')
+		assert os.base(deb_path) == bundle_config(plan).deb_package_file_name()!
+		assert os.is_file(deb_path)
+		assert os.file_size(deb_path) > 0
+	}
+}
+
 fn test_text_outputs_cover_policy() {
 	assert help_text().contains('doctor')
 	assert info_text().contains('WebKitGTK 4.1')

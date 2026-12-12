@@ -14,22 +14,54 @@ pub:
 	// path is the optional project directory for build, dev, check, and bundle.
 	// It defaults to the current directory.
 	path string = '.'
+	// format is the optional bundle format: '' or 'bundle' for the
+	// default bundle, or 'deb' for a Debian package. It is only valid
+	// with the bundle command.
+	format string
 }
 
 // parse_args parses arguments after the program name into a ParsedArgs.
 //
 // It accepts no arguments (help), a subcommand, and the --json flag in any
 // position. Build, dev, check, and bundle also accept one optional project path.
+// Bundle also accepts --format <bundle|deb> (or --format=<bundle|deb>).
 // Unknown commands and unknown flags are errors.
 pub fn parse_args(args []string) !ParsedArgs {
 	mut command := ''
 	mut json := false
 	mut path := '.'
 	mut has_path := false
-	for arg in args {
+	mut format := ''
+	mut i := 0
+	for i < args.len {
+		arg := args[i]
+		i++
+		if arg.starts_with('--format=') {
+			if format != '' {
+				return error('unexpected argument: ${arg}')
+			}
+			format = arg['--format='.len..]
+			if format !in ['bundle', 'deb'] {
+				return error('unknown format: ${format} (want bundle or deb)')
+			}
+			continue
+		}
 		match arg {
 			'--json' {
 				json = true
+			}
+			'--format' {
+				if format != '' {
+					return error('unexpected argument: ${arg}')
+				}
+				if i >= args.len {
+					return error('--format requires a value (bundle or deb)')
+				}
+				format = args[i]
+				i++
+				if format !in ['bundle', 'deb'] {
+					return error('unknown format: ${format} (want bundle or deb)')
+				}
 			}
 			'--help', '-h' {
 				if command != '' {
@@ -62,10 +94,14 @@ pub fn parse_args(args []string) !ParsedArgs {
 	if command == '' {
 		command = 'help'
 	}
+	if format != '' && command != 'bundle' {
+		return error('--format is only valid with bundle')
+	}
 	return ParsedArgs{
 		command: command
 		json:    json
 		path:    path
+		format:  format
 	}
 }
 
@@ -81,8 +117,10 @@ pub fn help_text() string {
 		'  dev [path]    Build a project, then run its binary\n' +
 		'  check [path]  Verify formatting and run project tests\n' +
 		'  bundle [path] Bundle a built project into target/bundle (run build first)\n' +
+		'  bundle --format deb [path]  Build a .deb into target/package (Linux, run build first)\n' +
 		'  help          Print this help text\n' +
 		'\nFlags:\n' +
+		'  --format <bundle|deb>  Bundle format for bundle (default bundle)\n' +
 		'  --json        Print machine-readable JSON (doctor, build, dev, check, bundle); dev/bundle --json prints the plan only\n' +
 		'  -h, --help    Print this help text\n'
 }
@@ -168,12 +206,21 @@ pub fn run_cli(argv []string) int {
 			return run_exec_in(plan.project_dir, plan.run_cmd)
 		}
 		'bundle' {
-			plan := bundle_plan(parsed.path) or {
+			format := if parsed.format == '' { 'bundle' } else { parsed.format }
+			plan := bundle_plan_format(parsed.path, format) or {
 				eprintln('error: ${err.msg()}')
 				return 1
 			}
 			if parsed.json {
 				println(bundle_plan_json(plan))
+				return 0
+			}
+			if plan.format == 'deb' {
+				deb_path := run_deb_package_plan(plan) or {
+					eprintln('error: ${err.msg()}')
+					return 1
+				}
+				println(deb_path)
 				return 0
 			}
 			written := run_bundle_plan(plan) or {
