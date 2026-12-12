@@ -2,6 +2,7 @@
 #ifndef VULPI_WEBVIEW_LINUX_NATIVE_H
 #define VULPI_WEBVIEW_LINUX_NATIVE_H
 
+#include <dlfcn.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
 #include <string.h>
@@ -127,28 +128,47 @@ static void vulpi_gtk_set_automation_allowed(void *ctx, int allowed) {
 
 static void vulpi_gtk_settings_harden(void *settings_ptr, int disable_preconnect, int disable_webrtc) {
     if (settings_ptr == NULL) return;
-    WebKitSettings *settings = WEBKIT_SETTINGS(settings_ptr);
+    typedef void (*SetEnableWebrtcFn)(void *, gboolean);
+    typedef void *(*GetAllFeaturesFn)(void);
+    typedef void *(*FeatureListFindFn)(void *, const gchar *);
+    typedef void (*FeatureListUnrefFn)(void *);
+    typedef void (*SetFeatureEnabledFn)(void *, void *, gboolean);
+    void *wk = dlopen(NULL, RTLD_LAZY);
+    if (wk == NULL) {
+        wk = dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (wk == NULL) return;
     if (disable_webrtc) {
-#if WEBKIT_CHECK_VERSION(2, 38, 0)
-        webkit_settings_set_enable_webrtc(settings, FALSE);
-#endif
-    }
-#if WEBKIT_CHECK_VERSION(2, 42, 0)
-    WebKitFeatureList *all = webkit_settings_get_all_features();
-    if (all != NULL) {
-        if (disable_preconnect) {
-            WebKitFeature *f1 = webkit_feature_list_find(all, "LinkPreconnect");
-            if (f1 != NULL) webkit_settings_set_feature_enabled(settings, f1, FALSE);
-            WebKitFeature *f2 = webkit_feature_list_find(all, "LinkPreconnectEarlyHintsEnabled");
-            if (f2 != NULL) webkit_settings_set_feature_enabled(settings, f2, FALSE);
+        SetEnableWebrtcFn set_webrtc = NULL;
+        *(void **)(&set_webrtc) = dlsym(wk, "webkit_settings_set_enable_webrtc");
+        if (set_webrtc != NULL) {
+            set_webrtc(settings_ptr, FALSE);
         }
-        if (disable_webrtc) {
-            WebKitFeature *fw = webkit_feature_list_find(all, "PeerConnectionEnabled");
-            if (fw != NULL) webkit_settings_set_feature_enabled(settings, fw, FALSE);
-        }
-        webkit_feature_list_unref(all);
     }
-#endif
+    GetAllFeaturesFn get_all = NULL;
+    FeatureListFindFn list_find = NULL;
+    FeatureListUnrefFn list_unref = NULL;
+    SetFeatureEnabledFn set_feat = NULL;
+    *(void **)(&get_all) = dlsym(wk, "webkit_settings_get_all_features");
+    *(void **)(&list_find) = dlsym(wk, "webkit_feature_list_find");
+    *(void **)(&list_unref) = dlsym(wk, "webkit_feature_list_unref");
+    *(void **)(&set_feat) = dlsym(wk, "webkit_settings_set_feature_enabled");
+    if (get_all != NULL && list_find != NULL && list_unref != NULL && set_feat != NULL) {
+        void *all = get_all();
+        if (all != NULL) {
+            if (disable_preconnect) {
+                void *f1 = list_find(all, "LinkPreconnect");
+                if (f1 != NULL) set_feat(settings_ptr, f1, FALSE);
+                void *f2 = list_find(all, "LinkPreconnectEarlyHintsEnabled");
+                if (f2 != NULL) set_feat(settings_ptr, f2, FALSE);
+            }
+            if (disable_webrtc) {
+                void *fw = list_find(all, "PeerConnectionEnabled");
+                if (fw != NULL) set_feat(settings_ptr, fw, FALSE);
+            }
+            list_unref(all);
+        }
+    }
 }
 
 static void vulpi_gtk_open_devtools(void *view_ptr) {
@@ -241,7 +261,7 @@ static void vulpi_gtk_install_content_rules(void *manager_ptr, const char *store
         if (ready_cb != NULL) ready_cb(user_data, 0);
         return;
     }
-    GBytes *bytes = g_bytes_new(rules_json, strlen(rules_json));
+    GBytes *bytes = g_bytes_new(rules_json, strnlen(rules_json, 4194304));
     VulpiFilterSaveCtx *fctx = g_new0(VulpiFilterSaveCtx, 1);
     fctx->manager = (WebKitUserContentManager *)g_object_ref(manager);
     fctx->store = store;

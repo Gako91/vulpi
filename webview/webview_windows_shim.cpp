@@ -22,6 +22,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include <utility>
@@ -60,7 +61,8 @@ LPWSTR dup_cotask_wstr(const std::wstring &src) {
     size_t bytes = (src.size() + 1) * sizeof(wchar_t);
     auto *out = static_cast<LPWSTR>(CoTaskMemAlloc(bytes));
     if (out != nullptr) {
-        std::wmemcpy(out, src.c_str(), src.size() + 1);
+        std::copy(src.begin(), src.end(), out);
+        out[src.size()] = L'\0';
     }
     return out;
 }
