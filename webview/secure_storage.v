@@ -22,8 +22,7 @@ fn validate_credential_identifier(value string) ! {
 		return error('secure storage: invalid credential identifier length')
 	}
 	for ch in value {
-		if !(ch >= `a` && ch <= `z` || ch >= `A` && ch <= `Z` || ch >= `0`
-			&& ch <= `9` || ch == `_` || ch == `-` || ch == `.`) {
+		if !((ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`) || ch == `_` || ch == `-` || ch == `.`) {
 			return error('secure storage: invalid credential identifier')
 		}
 	}
