@@ -148,7 +148,7 @@ static void vulpi_drop_close(void *handle) {
     BOOL accepted = NO;
     for (NSURL *url in urls) {
         if (self.queue->count >= VULPI_DROP_CAPACITY) break;
-        if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) continue;
+        if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) continue; // DevSkim: ignore DS162092 (file://localhost URI host check)
         NSString *path = url.path;
         if (!path.isAbsolutePath) continue;
         const char *utf8 = path.UTF8String;
@@ -225,7 +225,7 @@ static void vulpi_drop_received(GtkWidget *widget, GdkDragContext *context,
         for (unsigned i = 0; uris[i] && panel->queue.count < VULPI_DROP_CAPACITY; ++i) {
             gchar *host = NULL;
             gchar *path = g_filename_from_uri(uris[i], &host, NULL);
-            if (path && (!host || !*host || !g_ascii_strcasecmp(host, "localhost")) &&
+            if (path && (!host || !*host || !g_ascii_strcasecmp(host, "localhost")) && // DevSkim: ignore DS162092 (file://localhost URI host check)
                 g_path_is_absolute(path)) {
                 gchar *utf8 = g_filename_to_utf8(path, -1, NULL, NULL, NULL);
                 if (utf8 && vulpi_drop_push(&panel->queue, utf8)) accepted = TRUE;
