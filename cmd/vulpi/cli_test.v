@@ -151,7 +151,7 @@ fn test_parse_args_bundle() {
 	j := parse_args(['--json', 'bundle', 'examples/minimal'])!
 	assert j.command == 'bundle' && j.json && j.path == 'examples/minimal'
 	assert help_text().contains('bundle [path]')
-	assert info_text().contains('version: 0.13.0')
+	assert info_text().contains('version: ${cli_version}')
 }
 
 // make_bundle_fixture creates a temp project; with_binary/with_icon toggle sources.

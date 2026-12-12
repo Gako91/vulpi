@@ -1,0 +1,657 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (e.g. v0.14.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  VJOBS: "1"
+  V_PIN: "60dc7622e6bc12996707172281b0e2dc8ee8445a"
+  VC_PIN: "caf995ea5694ba9f2a044972e3b74388576bde8c"
+  TCC_WIN_PIN: "c2f1eaf22973877b336b8064271d725aa15a420a"
+
+jobs:
+  verify:
+    name: Verify tag and version alignment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+          else
+            echo "::error::Unsupported trigger context ($EVENT_NAME / $REF_TYPE)" >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Tag '$TAG' does not match SemVer vX.Y.Z" >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify v.mod and cmd/vulpi/version.v match tag
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          expected = sys.argv[1]
+          vmod = Path("v.mod").read_text(encoding="utf-8")
+          m_vmod = re.search(r"^\s*version\s*:\s*'([^']+)'", vmod, re.M)
+          if not m_vmod:
+              raise SystemExit("version not found in v.mod")
+          if m_vmod.group(1) != expected:
+              raise SystemExit(f"v.mod version {m_vmod.group(1)!r} != tag version {expected!r}")
+
+          ver_v = Path("cmd/vulpi/version.v").read_text(encoding="utf-8")
+          m_ver = re.search(r"pub\s+const\s+vulpi_version\s*=\s*'([^']+)'", ver_v)
+          if not m_ver:
+              raise SystemExit("vulpi_version not found in cmd/vulpi/version.v")
+          if m_ver.group(1) != expected:
+              raise SystemExit(f"cmd/vulpi/version.v {m_ver.group(1)!r} != tag version {expected!r}")
+
+          print(f"Version alignment verified: {expected}")
+          PY
+
+  build:
+    name: Build & smoke (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            kind: linux-glibc
+            arch: x86_64
+            v_arch: amd64
+            ext: .tar.gz
+            optional: false
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            kind: linux-glibc
+            arch: aarch64
+            v_arch: arm64
+            ext: .tar.gz
+            optional: false
+          - target: linux-x86_64-musl
+            runner: ubuntu-24.04
+            kind: linux-musl
+            arch: x86_64
+            v_arch: amd64
+            ext: .tar.gz
+            optional: false
+          - target: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            kind: linux-musl
+            arch: aarch64
+            v_arch: arm64
+            ext: .tar.gz
+            optional: true
+          - target: darwin-arm64
+            runner: macos-15
+            kind: darwin
+            arch: arm64
+            v_arch: arm64
+            ext: .tar.gz
+            optional: false
+          - target: darwin-x86_64
+            runner: macos-15-intel
+            kind: darwin
+            arch: x86_64
+            v_arch: amd64
+            ext: .tar.gz
+            optional: false
+          - target: windows-x86_64
+            runner: windows-2022
+            kind: windows
+            arch: x86_64
+            v_arch: amd64
+            ext: .zip
+            optional: false
+    steps:
+      - name: Checkout tagged Vulpi source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          persist-credentials: false
+          path: vulpi
+
+      - name: Setup pinned V (x86_64/Darwin via setup-v)
+        if: matrix.kind != 'windows' && matrix.arch != 'aarch64'
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Checkout pinned V compiler source (Linux arm64 / Windows)
+        if: matrix.kind == 'windows' || matrix.arch == 'aarch64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/v
+          ref: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          persist-credentials: false
+          path: _v_bootstrap
+
+      - name: Checkout V bootstrap C source (Linux arm64 / Windows)
+        if: matrix.kind == 'windows' || matrix.arch == 'aarch64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/vc
+          ref: caf995ea5694ba9f2a044972e3b74388576bde8c
+          persist-credentials: false
+          path: _v_bootstrap/vc
+
+      - name: Checkout bundled Windows TCC (Windows)
+        if: matrix.kind == 'windows'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/tccbin
+          ref: c2f1eaf22973877b336b8064271d725aa15a420a
+          persist-credentials: false
+          path: _v_bootstrap/thirdparty/tcc
+
+      - name: Build pinned V compiler (Linux arm64)
+        if: matrix.arch == 'aarch64' && matrix.kind != 'windows' && matrix.kind != 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          v_dir="${RUNNER_TEMP}/v"
+          rm -rf "$v_dir"
+          mv _v_bootstrap "$v_dir"
+          make -C "$v_dir" local=1 -j"$(nproc)"
+          echo "$v_dir" >> "$GITHUB_PATH"
+          "${v_dir}/v" version
+
+      - name: Build pinned V compiler (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vDir = Join-Path $env:RUNNER_TEMP 'v'
+          if (Test-Path $vDir) { Remove-Item -Recurse -Force $vDir }
+          Move-Item '_v_bootstrap' $vDir
+          Push-Location $vDir
+          try {
+            $bootstrap = 'makev.bat -msvc --local && v.exe -o v2.exe cmd/v && v2.exe -showcc -o v.exe cmd/v'
+            cmd /c $bootstrap
+            if ($LASTEXITCODE -ne 0) {
+              throw "V bootstrap failed with exit code $LASTEXITCODE"
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $vDir
+            & (Join-Path $vDir 'v.exe') version
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Link Vulpi into V modules (Unix)
+        if: matrix.kind != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Link Vulpi into V modules (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vmod = Join-Path $env:USERPROFILE '.vmodules'
+          New-Item -ItemType Directory -Force $vmod | Out-Null
+          $link = Join-Path $vmod 'vulpi'
+          if (Test-Path $link) { Remove-Item -Force $link }
+          New-Item -ItemType Junction -Path $link -Target (Join-Path (Get-Location).Path 'vulpi') | Out-Null
+
+      - name: Build, verify, package, and live-smoke (Linux glibc / macOS)
+        if: matrix.kind == 'linux-glibc' || matrix.kind == 'darwin'
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/stage-${TARGET}"
+          smoke="${RUNNER_TEMP}/smoke-${TARGET}"
+          rm -rf "$stage" "$smoke"
+          mkdir -p "${stage}/licenses" "$smoke" dist
+          cp vulpi/LICENSE "${stage}/licenses/LICENSE"
+
+          cd ~/.vmodules
+          if [[ "$KIND" == "darwin" ]]; then
+            v -prod -no-parallel -cc clang -o "${stage}/vulpi" vulpi/cmd/vulpi/
+          else
+            v -prod -cflags -fno-lto -no-parallel -cc gcc -o "${stage}/vulpi" vulpi/cmd/vulpi/
+          fi
+          cd - >/dev/null
+
+          if [[ "$KIND" == "darwin" ]]; then
+            strip -x "${stage}/vulpi" || true
+          else
+            strip "${stage}/vulpi"
+          fi
+
+          file_out="$(file "${stage}/vulpi")"
+          echo "$file_out"
+          if [[ "$KIND" == "darwin" ]]; then
+            grep -q "Mach-O 64-bit executable" <<< "$file_out"
+            if [[ "$ARCH" == "arm64" ]]; then
+              grep -q "arm64" <<< "$file_out"
+            else
+              grep -q "x86_64" <<< "$file_out"
+            fi
+            otool -L "${stage}/vulpi"
+            if otool -L "${stage}/vulpi" | grep -E '/Users/runner|/home/runner|thirdparty/tcc|@rpath/libgc'; then
+              echo "::error::Non-portable macOS dylib linkage detected" >&2
+              exit 1
+            fi
+          else
+            grep -q "ELF 64-bit" <<< "$file_out"
+            if [[ "$ARCH" == "aarch64" ]]; then
+              grep -q "ARM aarch64" <<< "$file_out"
+            else
+              grep -q "x86-64" <<< "$file_out"
+            fi
+            ldd "${stage}/vulpi"
+            if ldd "${stage}/vulpi" | grep -q "not found"; then
+              echo "::error::Unresolved shared libraries detected" >&2
+              exit 1
+            fi
+          fi
+
+          archive="vulpi-cli-${TAG}-${TARGET}.tar.gz"
+          tar -czf "dist/${archive}" -C "$stage" vulpi licenses/LICENSE
+          tar -tzf "dist/${archive}"
+
+          tar -xzf "dist/${archive}" -C "$smoke"
+          test -f "${smoke}/licenses/LICENSE"
+
+          ver_out="$("${smoke}/vulpi" --version)"
+          echo "vulpi --version: $ver_out"
+          grep -Fq "$VERSION" <<< "$ver_out"
+
+          info_out="$("${smoke}/vulpi" info --json)"
+          echo "vulpi info --json: $info_out"
+          jq -e --arg v "$VERSION" '.command == "info" and .version == $v' <<< "$info_out"
+
+          set +e
+          doc_out="$("${smoke}/vulpi" doctor --json)"
+          doc_rc=$?
+          set -e
+          echo "vulpi doctor --json (rc=$doc_rc): $doc_out"
+          jq -e '.command == "doctor" and (.checks | length > 0)' <<< "$doc_out"
+
+          comp_out="$("${smoke}/vulpi" completion bash)"
+          grep -q "_vulpi" <<< "$comp_out"
+
+      - name: Build, verify, package, and live-smoke (Linux Alpine musl)
+        if: matrix.kind == 'linux-musl'
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          V_ARCH: ${{ matrix.v_arch }}
+        run: |
+          set -euo pipefail
+          v_bin="$(command -v v)"
+          v_root="$(dirname "$(readlink -f "$v_bin")")"
+
+          work="${RUNNER_TEMP}/musl-${TARGET}"
+          rm -rf "$work"
+          mkdir -p "${work}/stage/licenses" "${work}/smoke" dist
+          cp vulpi/LICENSE "${work}/stage/licenses/LICENSE"
+
+          cd ~/.vmodules
+          v -prod -no-parallel -os linux -arch "$V_ARCH" -o "${work}/vulpi.c" vulpi/cmd/vulpi/
+          cd - >/dev/null
+
+          docker run --rm \
+            -v "${work}:/work" \
+            -v "${v_root}:${v_root}:ro" \
+            -e "V_ROOT=${v_root}" \
+            -e "ARCH=${ARCH}" \
+            -e "VERSION=${VERSION}" \
+            alpine:latest sh -lc '
+              set -eu
+              apk add --no-cache gcc musl-dev binutils file jq >/dev/null
+              mkdir -p /tmp/objs
+              CFLAGS="-D_GNU_SOURCE -std=gnu11 -O2 -w -Wno-incompatible-pointer-types -fwrapv -Wno-int-conversion -DUSE_MMAP=1 -DUSE_MUNMAP=1 -DHANDLE_FORK=1 -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 -DALL_INTERIOR_POINTERS=1 -DV_GCBOEHM_NATIVE -I$V_ROOT/thirdparty/libgc/include -I$V_ROOT/thirdparty/stdatomic/nix -I$V_ROOT/thirdparty/mbedtls/library -I$V_ROOT/thirdparty/mbedtls/include -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include/everest -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include/everest/kremlib"
+              for f in \
+                "$V_ROOT/thirdparty/libgc/gc.c" \
+                "$V_ROOT/vlib/builtin/gc_boehm_helpers.c" \
+                "$V_ROOT/vlib/builtin/segfault_handler_nix.c" \
+                "$V_ROOT/vlib/os/execute_capture_nix.c" \
+                "$V_ROOT/vlib/os/posix_spawn_nix.c" \
+                "$V_ROOT/vlib/sync/thread_helper.c" \
+                "$V_ROOT"/thirdparty/mbedtls/library/*.c \
+                "$V_ROOT/thirdparty/mbedtls/3rdparty/everest/library/everest.c" \
+                "$V_ROOT/thirdparty/mbedtls/3rdparty/everest/library/x25519.c" \
+                "$V_ROOT/thirdparty/mbedtls/3rdparty/everest/library/Hacl_Curve25519_joined.c"; do
+                obj="/tmp/objs/$(basename "$f" .c)_$(printf "%s" "$f" | md5sum | cut -c1-8).o"
+                gcc $CFLAGS -c "$f" -o "$obj"
+              done
+              gcc $CFLAGS /work/vulpi.c /tmp/objs/*.o -o /work/stage/vulpi -ldl -lpthread -lm
+              strip /work/stage/vulpi
+
+              file_out="$(file /work/stage/vulpi)"
+              echo "$file_out"
+              printf "%s\n" "$file_out" | grep -q "ELF 64-bit"
+              if [ "$ARCH" = "aarch64" ]; then
+                printf "%s\n" "$file_out" | grep -q "ARM aarch64"
+              else
+                printf "%s\n" "$file_out" | grep -q "x86-64"
+              fi
+
+              ldd_out="$(ldd /work/stage/vulpi)"
+              echo "$ldd_out"
+              printf "%s\n" "$ldd_out" | grep -q "musl"
+              if printf "%s\n" "$ldd_out" | grep -q "not found"; then
+                echo "Unresolved musl shared library" >&2
+                exit 1
+              fi
+            '
+
+          archive="vulpi-cli-${TAG}-${TARGET}.tar.gz"
+          tar -czf "dist/${archive}" -C "${work}/stage" vulpi licenses/LICENSE
+          tar -tzf "dist/${archive}"
+
+          tar -xzf "dist/${archive}" -C "${work}/smoke"
+          test -f "${work}/smoke/licenses/LICENSE"
+
+          docker run --rm \
+            -v "${work}/smoke:/smoke:ro" \
+            -e "VERSION=${VERSION}" \
+            alpine:latest sh -lc '
+              set -eu
+              apk add --no-cache jq >/dev/null
+              ver_out="$(/smoke/vulpi --version)"
+              echo "vulpi --version: $ver_out"
+              printf "%s\n" "$ver_out" | grep -Fq "$VERSION"
+
+              info_out="$(/smoke/vulpi info --json)"
+              echo "vulpi info --json: $info_out"
+              printf "%s\n" "$info_out" | jq -e --arg v "$VERSION" ".command == \"info\" and .version == \$v"
+
+              set +e
+              doc_out="$(/smoke/vulpi doctor --json)"
+              doc_rc=$?
+              set -e
+              echo "vulpi doctor --json (rc=$doc_rc): $doc_out"
+              printf "%s\n" "$doc_out" | jq -e ".command == \"doctor\" and (.checks | length > 0)"
+
+              comp_out="$(/smoke/vulpi completion bash)"
+              printf "%s\n" "$comp_out" | grep -q "_vulpi"
+            '
+
+      - name: Build, verify, package, and live-smoke (Windows x86_64)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP "stage-$($env:TARGET)"
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke-$($env:TARGET)"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage, $smoke
+          New-Item -ItemType Directory -Force (Join-Path $stage 'licenses'), $smoke, 'dist' | Out-Null
+          Copy-Item 'vulpi/LICENSE' (Join-Path $stage 'licenses/LICENSE')
+
+          $exePath = Join-Path $stage 'vulpi.exe'
+          Push-Location (Join-Path $env:USERPROFILE '.vmodules')
+          try {
+            & v -prod -no-parallel -cc gcc -cflags -static -o $exePath 'vulpi/cmd/vulpi/'
+            if ($LASTEXITCODE -ne 0) { throw "V Windows CLI build failed ($LASTEXITCODE)" }
+          }
+          finally {
+            Pop-Location
+          }
+
+          # Verify PE x64 Machine header (0x8664)
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $sig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOff, 4)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          if ($sig -ne "PE`0`0" -or $machine -ne 0x8664) {
+            throw ("Unexpected PE header: sig={0} machine=0x{1:X4}" -f $sig, $machine)
+          }
+          Write-Host ("PE verified: x86_64 (machine=0x{0:X4}, bytes={1})" -f $machine, $bytes.Length)
+
+          $dlls = & objdump -p $exePath | Select-String 'DLL Name:'
+          $dlls | ForEach-Object { Write-Host $_.Line }
+          if ($dlls | Where-Object { $_.Line -match 'libgcc|libwinpthread|libstdc\+\+' }) {
+            throw 'Non-static MinGW runtime DLL dependency detected'
+          }
+
+          $archive = "vulpi-cli-$($env:TAG)-$($env:TARGET).zip"
+          Compress-Archive -Path $exePath, (Join-Path $stage 'licenses') -DestinationPath (Join-Path 'dist' $archive) -Force
+
+          Expand-Archive -Path (Join-Path 'dist' $archive) -DestinationPath $smoke -Force
+          if (-not (Test-Path (Join-Path $smoke 'licenses/LICENSE'))) { throw 'Missing licenses/LICENSE in zip' }
+
+          $smokeExe = Join-Path $smoke 'vulpi.exe'
+          $verOut = & $smokeExe --version
+          if ($LASTEXITCODE -ne 0) { throw "vulpi.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "vulpi.exe --version: $verOut"
+          if ($verOut -notmatch [regex]::Escape($env:VERSION)) { throw "Version mismatch: $verOut" }
+
+          $infoOut = (& $smokeExe info --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "vulpi.exe info --json failed ($LASTEXITCODE)" }
+          $infoJson = $infoOut | ConvertFrom-Json
+          if ($infoJson.command -ne 'info' -or $infoJson.version -ne $env:VERSION) {
+            throw "info JSON mismatch: $infoOut"
+          }
+
+          $docOut = (& $smokeExe doctor --json) -join "`n"
+          Write-Host "vulpi.exe doctor --json (rc=$LASTEXITCODE): $docOut"
+          $docJson = $docOut | ConvertFrom-Json
+          if ($docJson.command -ne 'doctor' -or $docJson.checks.Count -lt 1) {
+            throw "doctor JSON mismatch: $docOut"
+          }
+
+          $compOut = (& $smokeExe completion bash) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $compOut -notmatch '_vulpi') {
+            throw 'completion bash smoke failed'
+          }
+
+      - name: Upload built CLI archive
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vulpi-cli-${{ matrix.target }}
+          path: dist/vulpi-cli-${{ needs.verify.outputs.tag }}-${{ matrix.target }}${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Attest & Publish GitHub Release
+    needs: [verify, build]
+    if: ${{ needs.verify.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout tagged Vulpi source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          persist-credentials: false
+          path: vulpi
+
+      - name: Download verified CLI archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vulpi-cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: Validate required assets and generate SHA256SUMS + CycloneDX SBOM
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          V_PIN: ${{ env.V_PIN }}
+          REPO_URL: https://github.com/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          required=(
+            "vulpi-cli-${TAG}-linux-x86_64.tar.gz"
+            "vulpi-cli-${TAG}-linux-arm64.tar.gz"
+            "vulpi-cli-${TAG}-linux-x86_64-musl.tar.gz"
+            "vulpi-cli-${TAG}-darwin-arm64.tar.gz"
+            "vulpi-cli-${TAG}-darwin-x86_64.tar.gz"
+            "vulpi-cli-${TAG}-windows-x86_64.zip"
+          )
+          for asset in "${required[@]}"; do
+            if [ ! -s "$asset" ]; then
+              echo "::error::Missing or empty required release asset: $asset" >&2
+              exit 1
+            fi
+          done
+
+          shopt -s nullglob
+          archives=(vulpi-cli-*.tar.gz vulpi-cli-*.zip)
+          sha256sum -- "${archives[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+          python3 - "$TAG" "$VERSION" "$V_PIN" "$REPO_URL" "${archives[@]}" <<'PY'
+          import hashlib
+          import json
+          import sys
+          import uuid
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          tag, version, v_pin, repo_url, *archives = sys.argv[1:]
+          sbom_name = f"vulpi-{tag}-sbom.cdx.json"
+
+          components = []
+          root_purl = f"pkg:github/vulpi-apps/vulpi@{tag}"
+          components.append({
+              "type": "library",
+              "bom-ref": f"pkg:vlang/v@{v_pin}",
+              "name": "vlang/v",
+              "version": v_pin,
+              "description": "Pinned V compiler and bundled runtime (boehm-gc, mbedtls)",
+              "licenses": [{"license": {"id": "MIT"}}],
+              "purl": f"pkg:github/vlang/v@{v_pin}",
+          })
+
+          for archive in sorted(archives):
+              data = Path(archive).read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              components.append({
+                  "type": "application",
+                  "bom-ref": f"asset:{archive}",
+                  "name": archive,
+                  "version": version,
+                  "licenses": [{"license": {"id": "MIT"}}],
+                  "hashes": [{"alg": "SHA-256", "content": digest}],
+              })
+
+          sbom = {
+              "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.now(timezone.utc).isoformat(),
+                  "component": {
+                      "type": "application",
+                      "bom-ref": root_purl,
+                      "name": "vulpi",
+                      "version": version,
+                      "licenses": [{"license": {"id": "MIT"}}],
+                      "purl": root_purl,
+                      "externalReferences": [{"type": "vcs", "url": repo_url}],
+                  },
+              },
+              "components": components,
+              "dependencies": [
+                  {
+                      "ref": root_purl,
+                      "dependsOn": [f"pkg:vlang/v@{v_pin}"] + [f"asset:{a}" for a in sorted(archives)],
+                  }
+              ],
+          }
+
+          Path(sbom_name).write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote {sbom_name} with {len(components)} components")
+          PY
+          ls -lh
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            extra=()
+            if [[ "$TAG" == *-* ]]; then
+              extra+=(--prerelease)
+            fi
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${extra[@]}" -- dist/*
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url, assets: [.assets[] | {name, size}]}'
