@@ -3,7 +3,9 @@
 // validates a package description, renders a Linux desktop
 // entry, a Debian control file, and a macOS Info.plist, returns
 // the relative files a bundle contains, and can copy those files
-// into an output directory. It never executes an installer.
+// into an output directory. It never executes an installer;
+// `build_deb_package` only invokes the external `dpkg-deb`
+// builder on Linux when it is present.
 module bundler
 
 import os
@@ -242,6 +244,85 @@ pub fn (c PackageConfig) materialize_deb_staging(source_dir string, out_dir stri
 		written << rel
 	}
 	return written
+}
+
+// DebBuildError is returned when a real `.deb` cannot be built:
+// on a non-Linux platform, when `dpkg-deb` is absent, or when
+// `dpkg-deb --build` fails. It never accompanies a fake `.deb`.
+pub struct DebBuildError {
+pub:
+	// message is the human-readable error message.
+	message string
+}
+
+// msg returns the DebBuildError message (IError).
+pub fn (e DebBuildError) msg() string {
+	return e.message
+}
+
+// code returns 1 for DebBuildError (IError).
+pub fn (e DebBuildError) code() int {
+	return 1
+}
+
+// deb_package_file_name returns the conventional `.deb` file
+// name `<name>_<version>_<arch>.deb` for the package, where
+// `<arch>` is the configured architecture or `amd64`. The
+// configuration is validated first.
+pub fn (c PackageConfig) deb_package_file_name() !string {
+	c.validate()!
+	arch := if c.architecture != '' { c.architecture } else { 'amd64' }
+	return '${c.name}_${c.version}_${arch}.deb'
+}
+
+// build_deb_package validates the configuration, materializes
+// the Debian staging tree into `staging_root` from `source_dir`,
+// and builds a real `.deb` beside `staging_root` named by
+// `deb_package_file_name`. It returns the `.deb` path.
+//
+// The build is gated: on non-Linux, or when `dpkg-deb` is not
+// found on `PATH`, it returns a `DebBuildError` and produces no
+// `.deb`. On Linux with `dpkg-deb` present it invokes
+// `dpkg-deb --build` via `os.exec` with an argument array, so
+// no user data is interpolated into a shell string. A failed
+// build removes any partial `.deb` and returns a
+// `DebBuildError`; a successful return means `dpkg-deb`
+// reported success and the file exists and is non-empty.
+pub fn (c PackageConfig) build_deb_package(source_dir string, staging_root string) !string {
+	c.validate()!
+	$if !linux {
+		return DebBuildError{
+			message: 'building a .deb requires Linux with dpkg-deb; this platform is not Linux'
+		}
+	}
+	dpkg_deb := os.find_abs_path_of_executable('dpkg-deb') or {
+		return DebBuildError{
+			message: 'dpkg-deb not found on PATH; cannot build a .deb (install dpkg-deb or use materialize_deb_staging for staging only)'
+		}
+	}
+	c.materialize_deb_staging(source_dir, staging_root)!
+	file_name := c.deb_package_file_name()!
+	parent := os.dir(staging_root.trim_right('/'))
+	os.mkdir_all(parent)!
+	deb_path := os.join_path(parent, file_name)
+	if os.exists(deb_path) {
+		os.rm(deb_path)!
+	}
+	result := os.exec([dpkg_deb, '--build', staging_root, deb_path])
+	if result.exit_code != 0 {
+		if os.exists(deb_path) {
+			os.rm(deb_path) or {}
+		}
+		return DebBuildError{
+			message: 'dpkg-deb --build failed (exit ${result.exit_code}): ${result.output.trim_space()}'
+		}
+	}
+	if !os.is_file(deb_path) || os.file_size(deb_path) == 0 {
+		return DebBuildError{
+			message: 'dpkg-deb --build reported success but produced no .deb at ${deb_path}'
+		}
+	}
+	return deb_path
 }
 
 // windows_bundle_plan returns the relative destination files a
