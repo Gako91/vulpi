@@ -1,0 +1,142 @@
+// Module vulpi.window provides pure window logic for Vulpi.
+//
+// It models window configuration and the window state machine with no
+// FFI and no native handle. A native backend (see vulpi.runtime) is
+// expected to mirror these transitions on a real window.
+module window
+
+// WindowState identifies the state of a window in its lifecycle.
+pub enum WindowState {
+	created
+	shown
+	hidden
+	closed
+}
+
+// WindowConfig describes a window before it is created.
+pub struct WindowConfig {
+pub:
+	// title is the window title; it must not be empty.
+	title string = 'Untitled'
+	// width is the window width in pixels; it must be positive.
+	width int = 800
+	// height is the window height in pixels; it must be positive.
+	height int = 600
+	// resizable reports whether the user may resize the window.
+	resizable bool = true
+}
+
+// validate returns an error when the configuration is unusable.
+pub fn (c WindowConfig) validate() ! {
+	if c.title.len == 0 {
+		return error('vulpi.window: title must not be empty')
+	}
+	if c.width <= 0 {
+		return error('vulpi.window: width must be positive, got ${c.width}')
+	}
+	if c.height <= 0 {
+		return error('vulpi.window: height must be positive, got ${c.height}')
+	}
+}
+
+// Window is a pure-logic window. Its state changes only through the
+// transition methods `show`, `hide`, and `close`; `.closed` is terminal.
+pub struct Window {
+pub mut:
+	// config is the configuration the window was created with. Its
+	// width and height change through `resize`.
+	config WindowConfig
+	// state is the current state of the window.
+	state WindowState = .created
+}
+
+// new_window creates a window in the `.created` state from `config`.
+// It returns an error when `config` is invalid; see `validate`.
+pub fn new_window(config WindowConfig) !Window {
+	config.validate()!
+	return Window{
+		config: config
+		state:  .created
+	}
+}
+
+// is_visible reports whether the window is in the `.shown` state.
+pub fn (w Window) is_visible() bool {
+	return w.state == .shown
+}
+
+// is_closed reports whether the window is in the terminal `.closed` state.
+pub fn (w Window) is_closed() bool {
+	return w.state == .closed
+}
+
+// show moves `.created` or `.hidden` to `.shown`. It returns an error
+// when the window is already shown or is closed.
+pub fn (mut w Window) show() ! {
+	match w.state {
+		.created, .hidden { w.state = .shown }
+		.shown { return error('vulpi.window: show from shown is invalid') }
+		.closed { return error('vulpi.window: show from closed is invalid') }
+	}
+}
+
+// hide moves `.shown` to `.hidden`. It returns an error from any other
+// state.
+pub fn (mut w Window) hide() ! {
+	match w.state {
+		.shown { w.state = .hidden }
+		.created { return error('vulpi.window: hide from created is invalid') }
+		.hidden { return error('vulpi.window: hide from hidden is invalid') }
+		.closed { return error('vulpi.window: hide from closed is invalid') }
+	}
+}
+
+// close moves any non-closed state to the terminal `.closed` state.
+// It returns an error when the window is already closed.
+pub fn (mut w Window) close() ! {
+	if w.state == .closed {
+		return error('vulpi.window: close from closed is invalid')
+	}
+	w.state = .closed
+}
+
+// resize changes the window size. It returns an error when either
+// dimension is not positive, when the window is not resizable, or when
+// the window is closed.
+pub fn (mut w Window) resize(width int, height int) ! {
+	if w.state == .closed {
+		return error('vulpi.window: resize from closed is invalid')
+	}
+	if !w.config.resizable {
+		return error('vulpi.window: window is not resizable')
+	}
+	if width <= 0 {
+		return error('vulpi.window: width must be positive, got ${width}')
+	}
+	if height <= 0 {
+		return error('vulpi.window: height must be positive, got ${height}')
+	}
+	w.config = WindowConfig{
+		title:     w.config.title
+		width:     width
+		height:    height
+		resizable: w.config.resizable
+	}
+}
+
+// set_title changes the window title. It returns an error when the
+// title is empty or the window is closed.
+pub fn (mut w Window) set_title(title string) ! {
+	if w.state == .closed {
+		return error('vulpi.window: set_title from closed is invalid')
+	}
+	if title.len == 0 {
+		return error('vulpi.window: title must not be empty')
+	}
+	w.config = WindowConfig{
+		title:     title
+		width:     w.config.width
+		height:    w.config.height
+		resizable: w.config.resizable
+	}
+}

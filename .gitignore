@@ -1,0 +1,20 @@
+# V build output
+*.o
+*.c.*.orig
+/vulpi/**/vulpi_*
+cmd/vulpi/vulpi
+examples/minimal/minimal
+
+# Binaries and executables produced by `v .` / `v run`
+/bin/
+*.exe
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local environment
+.env
