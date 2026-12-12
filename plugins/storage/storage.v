@@ -4,12 +4,14 @@
 // the manifest name and import path are `vulpi.plugins.storage`; the V
 // module declaration is the last segment, `storage`. Every entry is one
 // JSON file inside a single root directory, confined with the same
-// lexical path-cleaning approach as `vulpi.plugins.fs`: keys are
-// validated as a single safe file-name segment (no separators, no `..`,
-// no absolute form), and the backing scoped filesystem cleans the
-// resulting relative path again before any I/O, so a key can never
-// escape the root. Cleaning is lexical, like the fs plugin: a symlink
-// inside the root that points outside it is not resolved or checked.
+// approach as `vulpi.plugins.fs`: keys are validated as a single safe
+// file-name segment (no separators, no `..`, no absolute form), and
+// the backing scoped filesystem cleans the resulting relative path
+// again and applies resolved-path containment before any I/O, so a
+// key whose entry file (or the root entry path) is a symlink pointing
+// outside the root is rejected for get, set, and delete. The fs
+// plugin's TOCTOU limit applies here too: the containment check and
+// the open are not atomic, so no atomicity is claimed.
 // Each file holds exactly one JSON string (the value, escaped), so a
 // store survives process restarts without any extra index file.
 module storage
@@ -117,7 +119,9 @@ pub fn (s Store) list() ![]string {
 	}
 	mut keys := []string{}
 	for entry in s.scoped.list('')! {
-		if entry.ends_with(file_suffix) && entry.len > file_suffix.len {
+		// `exists` applies resolved-path containment, so an entry that
+		// is a symlink pointing outside the root is never listed.
+		if entry.ends_with(file_suffix) && entry.len > file_suffix.len && s.scoped.exists(entry) {
 			keys << entry[..entry.len - file_suffix.len]
 		}
 	}

@@ -55,6 +55,46 @@ fn test_clean_relative_and_resolve() {
 	assert false, 'expected traversal to be denied'
 }
 
+// test_symlink_escape_denied covers resolved-path containment: a
+// symlink inside the root pointing outside must be rejected for read,
+// write, and list, the outside file must stay unchanged, and normal
+// in-root operations (including a symlink that stays inside) must work.
+fn test_symlink_escape_denied() {
+	$if !windows {
+		root := make_test_root('symlink')
+		outside := os.join_path(os.temp_dir(), 'vulpi_plugins_fs_outside_${os.getpid()}')
+		os.rmdir_all(outside) or {}
+		defer { os.rmdir_all(root) or {} }
+		defer { os.rmdir_all(outside) or {} }
+		os.mkdir_all(outside)!
+		os.write_file(os.join_path(outside, 'secret.txt'), 'outside')!
+		scoped := new_scoped_fs(root)!
+		scoped.write('real.txt', 'inside')!
+		assert scoped.read('real.txt')! == 'inside'
+		os.symlink(outside, os.join_path(root, 'link'))!
+		os.symlink(os.join_path(outside, 'secret.txt'), os.join_path(root, 'filelink.txt'))!
+		for escaped in ['link/secret.txt', 'filelink.txt'] {
+			scoped.read(escaped) or { continue }
+			assert false, 'expected symlink read to be denied: ${escaped}'
+		}
+		for escaped in ['link/secret.txt', 'link/new.txt', 'filelink.txt'] {
+			scoped.write(escaped, 'pwned') or { continue }
+			assert false, 'expected symlink write to be denied: ${escaped}'
+		}
+		scoped.list('link') or {
+			assert os.read_file(os.join_path(outside, 'secret.txt'))! == 'outside'
+			assert !os.exists(os.join_path(outside, 'new.txt'))
+			assert !scoped.exists('link/secret.txt')
+			scoped.write('after.txt', 'still works')!
+			assert scoped.read('after.txt')! == 'still works'
+			os.symlink(os.join_path(root, 'real.txt'), os.join_path(root, 'inner.txt'))!
+			assert scoped.read('inner.txt')! == 'inside'
+			return
+		}
+		assert false, 'expected symlink list to be denied'
+	}
+}
+
 // test_new_scoped_fs_denies_empty_root covers empty-root denial.
 fn test_new_scoped_fs_denies_empty_root() {
 	new_scoped_fs('  ') or {

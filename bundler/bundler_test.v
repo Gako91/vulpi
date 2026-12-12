@@ -708,6 +708,105 @@ fn test_materialize_deb_staging_missing_binary() {
 	assert false, 'expected missing binary to be denied'
 }
 
+// test_deb_package_file_name covers the conventional name.
+fn test_deb_package_file_name() {
+	assert valid_config().deb_package_file_name()! == 'my-app_1.2.3_amd64.deb'
+	cfg := PackageConfig{
+		name:         'tool'
+		version:      '2.0.0'
+		binary:       'dist/tool'
+		architecture: 'arm64'
+	}
+	assert cfg.deb_package_file_name()! == 'tool_2.0.0_arm64.deb'
+	assert DebBuildError{
+		message: 'boom'
+	}.code() == 1
+	assert DebBuildError{
+		message: 'boom'
+	}.msg() == 'boom'
+}
+
+// test_build_deb_package_rejects_invalid_config covers validation
+// before any staging or build.
+fn test_build_deb_package_rejects_invalid_config() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-deb-build-invalid')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	cfg := PackageConfig{
+		name:    'Bad Name'
+		version: '1.0.0'
+		binary:  'app'
+	}
+	cfg.build_deb_package(root, os.join_path(root, 'staging')) or {
+		assert err.msg().contains('name')
+		assert !os.exists(os.join_path(root, 'staging'))
+		return
+	}
+	assert false, 'expected invalid config to be denied'
+}
+
+// test_build_deb_package_builds_real_deb builds a fixture `.deb`
+// on Linux when `dpkg-deb` is present and validates it with
+// `dpkg-deb --info` and `dpkg-deb --contents`. When `dpkg-deb`
+// is absent it asserts the typed gate error and that no fake
+// `.deb` was produced. When `dpkg-deb` is present, any wrong
+// info or contents output fails this test loudly.
+fn test_build_deb_package_builds_real_deb() {
+	$if !linux {
+		cfg := valid_config()
+		cfg.build_deb_package('.', os.join_path(os.temp_dir(), 'vulpi-deb-nonlinux')) or {
+			assert err is DebBuildError
+			return
+		}
+		assert false, 'expected DebBuildError on non-Linux'
+	} $else {
+		root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-deb-build')
+		os.rmdir_all(root) or {}
+		defer {
+			os.rmdir_all(root) or {}
+		}
+		src := os.join_path(root, 'src')
+		staging := os.join_path(root, 'staging')
+		os.mkdir_all(os.join_path(src, 'build'))!
+		os.mkdir_all(os.join_path(src, 'assets'))!
+		os.write_file(os.join_path(src, 'build', 'my-app'), 'binary-bytes')!
+		os.write_file(os.join_path(src, 'assets', 'my-app.png'), 'icon-bytes')!
+		cfg := PackageConfig{
+			name:        'my-app'
+			version:     '1.2.3'
+			binary:      'build/my-app'
+			icon:        'assets/my-app.png'
+			description: 'My test application'
+			maintainer:  'Jane Doe <jane@example.com>'
+		}
+		dpkg_deb := os.find_abs_path_of_executable('dpkg-deb') or {
+			cfg.build_deb_package(src, staging) or {
+				assert err is DebBuildError, 'expected DebBuildError without dpkg-deb, got ${err}'
+				assert err.msg().contains('dpkg-deb')
+				assert !os.exists(os.join_path(root, 'my-app_1.2.3_amd64.deb'))
+				return
+			}
+			assert false, 'expected DebBuildError when dpkg-deb is absent'
+			return
+		}
+		deb_path := cfg.build_deb_package(src, staging)!
+		assert deb_path == os.join_path(root, 'my-app_1.2.3_amd64.deb')
+		assert os.is_file(deb_path)
+		assert os.file_size(deb_path) > 0
+		assert os.is_file(os.join_path(staging, 'DEBIAN', 'control'))
+		info := os.exec([dpkg_deb, '--info', deb_path])
+		assert info.exit_code == 0, 'dpkg-deb --info failed: ${info.output}'
+		assert info.output.contains('Package: my-app'), 'unexpected --info: ${info.output}'
+		assert info.output.contains('Version: 1.2.3'), 'unexpected --info: ${info.output}'
+		contents := os.exec([dpkg_deb, '--contents', deb_path])
+		assert contents.exit_code == 0, 'dpkg-deb --contents failed: ${contents.output}'
+		assert contents.output.contains('usr/bin/my-app'), 'unexpected --contents: ${contents.output}'
+		assert contents.output.contains('usr/share/applications/my-app.desktop'), 'unexpected --contents: ${contents.output}'
+	}
+}
+
 // test_bundle_plan_rejects_invalid_config covers validation
 // being applied before planning.
 fn test_bundle_plan_rejects_invalid_config() {

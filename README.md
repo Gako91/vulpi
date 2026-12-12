@@ -86,7 +86,7 @@ repository root is a submodule. Each submodule also keeps its own
 ├── examples/
 │   ├── bridge-probe/     # Bridge dispatch probe
 │   ├── minimal/          # Minimal example application
-│   └── notes/            # Notes example (headless MockBackend; live GUI not verified)
+│   └── notes/            # Notes example (headless MockBackend, storage-plugin persistence verified headless; live GUI not verified)
 ├── capabilities/         # vulpi.capabilities — deny-by-default capability model
 ├── ipc/                  # vulpi.ipc — typed IPC between web UI and V
 ├── platform/             # vulpi.platform — OS platform abstraction
