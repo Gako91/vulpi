@@ -1,5 +1,8 @@
 module updater
 
+import crypto.ed25519
+import encoding.hex
+
 // valid_manifest returns a well-formed manifest for `version`.
 fn valid_manifest(version string) UpdateManifest {
 	return UpdateManifest{
@@ -92,6 +95,134 @@ fn test_verify_hash_matches() {
 	assert verify_hash('abc'.bytes(), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 	assert verify_hash('abc'.bytes(), 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD')
 	assert verify_hash([]u8{}, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
+}
+
+// RFC 8032 section 7.1 TEST 2 key material, reused across signed tests.
+const test_seed_hex = '4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb'
+const test_public_hex = '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c'
+const test_key_id = '39f713d0a644253f'
+
+fn trusted_map() map[string]string {
+	return {
+		test_key_id: test_public_hex
+	}
+}
+
+fn signed_manifest(version string) UpdateManifest {
+	return sign_manifest(valid_manifest(version), test_seed_hex) or { panic(err) }
+}
+
+// test_ed25519_rfc8032_known_answer checks the V stdlib against a
+// published RFC 8032 vector (TEST 2: one-byte message 0x72).
+fn test_ed25519_rfc8032_known_answer() {
+	seed := hex.decode(test_seed_hex) or { panic(err) }
+	priv := ed25519.new_key_from_seed(seed)
+	assert hex.encode(priv.public_key()) == test_public_hex
+	msg := hex.decode('72') or { panic(err) }
+	sig := hex.decode('92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00') or {
+		panic(err)
+	}
+	assert ed25519.sign(priv, msg) or { panic(err) } == sig
+	assert ed25519.verify(priv.public_key(), msg, sig) or { panic(err) }
+	assert key_id_for_public_key(test_public_hex) or { panic(err) } == test_key_id
+}
+
+// test_canonical_payload_exact pins the ADR byte string.
+fn test_canonical_payload_exact() {
+	m := UpdateManifest{
+		version: '1.2.4'
+		url:     'https://example.com/x.zip'
+		sha256:  'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD'
+		channel: 'stable'
+	}
+	assert canonical_payload(m) == 'vulpi-update-manifest-v1\nversion=1.2.4\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nchannel=stable\n'
+}
+
+// test_sign_then_verify_round_trip covers the happy signed path.
+fn test_sign_then_verify_round_trip() {
+	signed := signed_manifest('1.2.4')
+	assert signed.key_id == test_key_id
+	assert signed.signature != ''
+	assert verify_signed('1.2.3', signed, trusted_map(), 'stable')!
+	assert check_signed('1.2.3', signed, trusted_map(), 'stable')!
+	assert !verify_signed('1.2.4', signed, trusted_map(), 'stable')!
+}
+
+// test_verify_signed_rejects_tampered_payload mutates signed fields.
+fn test_verify_signed_rejects_tampered_payload() {
+	base := signed_manifest('1.2.4')
+	tampered := UpdateManifest{
+		version:   base.version
+		url:       base.url
+		sha256:    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+		channel:   base.channel
+		key_id:    base.key_id
+		signature: base.signature
+	}
+	verify_signed('1.2.3', tampered, trusted_map(), 'stable') or {
+		assert err.msg().contains('signature')
+		retitled := UpdateManifest{
+			version:   '1.2.5'
+			url:       base.url
+			sha256:    base.sha256
+			channel:   base.channel
+			key_id:    base.key_id
+			signature: base.signature
+		}
+		verify_signed('1.2.3', retitled, trusted_map(), 'stable') or {
+			assert err.msg().contains('signature')
+			return
+		}
+		assert false, 'expected retitled version to be denied'
+	}
+	assert false, 'expected tampered sha256 to be denied'
+}
+
+// test_verify_signed_rejects_unknown_key covers an untrusted key_id.
+fn test_verify_signed_rejects_unknown_key() {
+	base := signed_manifest('1.2.4')
+	signed := UpdateManifest{
+		version:   base.version
+		url:       base.url
+		sha256:    base.sha256
+		channel:   base.channel
+		key_id:    '0000000000000000'
+		signature: base.signature
+	}
+	verify_signed('1.2.3', signed, trusted_map(), 'stable') or {
+		assert err.msg().contains('unknown key_id')
+		return
+	}
+	assert false, 'expected unknown key to be denied'
+}
+
+// test_verify_signed_rejects_wrong_channel covers channel binding.
+fn test_verify_signed_rejects_wrong_channel() {
+	signed := signed_manifest('1.2.4')
+	verify_signed('1.2.3', signed, trusted_map(), 'beta') or {
+		assert err.msg().contains('channel')
+		return
+	}
+	assert false, 'expected wrong channel to be denied'
+}
+
+// test_verify_signed_rejects_downgrade covers signed anti-rollback.
+fn test_verify_signed_rejects_downgrade() {
+	signed := signed_manifest('1.2.2')
+	verify_signed('1.2.3', signed, trusted_map(), 'stable') or {
+		assert err.msg().contains('downgrade')
+		return
+	}
+	assert false, 'expected signed downgrade to be denied'
+}
+
+// test_verify_signed_rejects_unsigned covers empty key/signature.
+fn test_verify_signed_rejects_unsigned() {
+	verify_signed('1.2.3', valid_manifest('1.2.4'), trusted_map(), 'stable') or {
+		assert err.msg().contains('key_id')
+		return
+	}
+	assert false, 'expected unsigned manifest to be denied'
 }
 
 // test_verify_hash_rejects_mismatch covers wrong, empty, and
