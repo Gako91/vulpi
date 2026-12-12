@@ -113,7 +113,7 @@ pub:
 //   - `listen(event, callback)` registers a listener and returns a cleanup fn.
 //   - `listenChannel(id, handlers)` subscribes to `channel:<id>:{data,end,error}`.
 //   - `emit(event, payload)` dispatches events to listeners (used by both
-//     local JS emitters and native-to-JS `bridge_emit_script` / PR #8).
+//     local JS emitters, native-to-JS `bridge_emit_script`, and native menus).
 //
 // The script never evaluates arbitrary code: it contains no dynamic
 // code execution and only posts the fixed-shape JSON message above.
@@ -335,6 +335,10 @@ pub interface WebView {
 	eval(js string) !
 	// set_title sets the window title to `title` (UTF-8).
 	set_title(title string) !
+	// set_menu installs or clears the native application menu.
+	set_menu(items []MenuItem) !
+	// show_context_menu requests a native popup at the pointer.
+	show_context_menu(items []MenuItem) !
 }
 
 // BridgeHost is an optional sub-interface implemented by backends that

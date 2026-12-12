@@ -6,6 +6,8 @@
 #ifndef VULPI_WEBVIEW_WINDOWS_SHIM_H
 #define VULPI_WEBVIEW_WINDOWS_SHIM_H
 
+#include "menu_native.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -74,8 +76,20 @@ int vulpi_wv2_is_closed(void *handle);
 // vulpi_wv2_run runs the Win32 message loop until WM_QUIT/close.
 void vulpi_wv2_run(void *handle);
 
+// Install a window menu bar or clear it when count is zero.
+int vulpi_wv2_menu_set(void *handle, const VulpiMenuEntry *entries, int count);
+
+// Queue a native popup at the pointer; it is tracked by the message loop.
+int vulpi_wv2_menu_popup(void *handle, const VulpiMenuEntry *entries, int count);
+
+// vulpi_wv2_run_tray runs with a notification icon; 0 means setup failure.
+int vulpi_wv2_run_tray(void *handle, const char *icon_name, const char *tooltip);
+
 // vulpi_wv2_dispatch_main posts `fn(data)` to the main-thread message loop.
 void vulpi_wv2_dispatch_main(VulpiWv2DispatchFn fn, void *data);
+
+int vulpi_wv2_bounds_get(void *handle, int *x, int *y, int *w, int *h, int *position);
+int vulpi_wv2_bounds_set(void *handle, int x, int y, int w, int h, int position);
 
 #ifdef __cplusplus
 }
