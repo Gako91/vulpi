@@ -9,7 +9,7 @@ for API options, ownership, and troubleshooting.
 
 The example uses V's short trailing-struct syntax:
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {

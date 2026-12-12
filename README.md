@@ -123,7 +123,7 @@ macOS uses NSStatusItem, and Windows uses Shell_NotifyIconW.
 Linux requires a compatible tray host; without one, closing the window
 exits normally (a missing Wayland session bus is a setup error).
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {

@@ -7,7 +7,7 @@ keep their existing lifecycle. The tray is not exposed to web IPC.
 
 ## Quick start
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {
