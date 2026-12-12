@@ -1,0 +1,1273 @@
+// Subcommand implementations for `run`, `test`, `package`, `lint`, `plugin`,
+// `permissions`, `update`, `migrate`, `benchmark`, `clean`, `codegen`, and `init`.
+module main
+
+import os
+import time
+import vulpi.bundler
+import vulpi.capabilities
+import vulpi.ipc
+import vulpi.plugins.adapters
+import vulpi.updater
+import x.json2
+
+// OfficialPluginInfo describes one official non-reserved Vulpi plugin.
+pub struct OfficialPluginInfo {
+pub:
+	// name is the short plugin identifier (e.g. `fs`, `storage`).
+	name string
+	// module_path is the V import path (`vulpi.plugins.<name>`).
+	module_path string
+	// npm_package is the corresponding `@vulpi-apps/plugin-*` package.
+	npm_package string
+	// description summarizes the plugin's capabilities.
+	description string
+}
+
+// official_plugins returns the catalog of official non-reserved Vulpi plugins.
+pub fn official_plugins() []OfficialPluginInfo {
+	return [
+		OfficialPluginInfo{
+			name:        'fs'
+			module_path: 'vulpi.plugins.fs'
+			npm_package: '@vulpi-apps/plugin-fs'
+			description: 'Scoped filesystem read/write/list/stat/mkdir/remove/copy/binary'
+		},
+		OfficialPluginInfo{
+			name:        'storage'
+			module_path: 'vulpi.plugins.storage'
+			npm_package: '@vulpi-apps/plugin-storage'
+			description: 'Scoped plain JSON key-value persistence'
+		},
+		OfficialPluginInfo{
+			name:        'http'
+			module_path: 'vulpi.plugins.http'
+			npm_package: '@vulpi-apps/plugin-http'
+			description: 'Allowlisted HTTP/HTTPS client with streaming size caps'
+		},
+		OfficialPluginInfo{
+			name:        'log'
+			module_path: 'vulpi.plugins.log'
+			npm_package: '@vulpi-apps/plugin-log'
+			description: 'Structured logging with rotating file sink and secret redaction'
+		},
+		OfficialPluginInfo{
+			name:        'osinfo'
+			module_path: 'vulpi.plugins.osinfo'
+			npm_package: '@vulpi-apps/plugin-os'
+			description: 'Host OS, architecture, CPU/memory stats, and standard dirs'
+		},
+		OfficialPluginInfo{
+			name:        'i18n'
+			module_path: 'vulpi.plugins.i18n'
+			npm_package: '@vulpi-apps/plugin-i18n'
+			description: 'Native OS locale, language, region, and timezone detection'
+		},
+		OfficialPluginInfo{
+			name:        'localhost'
+			module_path: 'vulpi.plugins.localhost'
+			npm_package: '@vulpi-apps/plugin-localhost'
+			description: 'Explicitly loopback-bound asset and OAuth callback server'
+		},
+		OfficialPluginInfo{
+			name:        'oauth'
+			module_path: 'vulpi.plugins.oauth'
+			npm_package: '@vulpi-apps/plugin-oauth'
+			description: 'System-browser OAuth 2.0 PKCE (S256) flow helper'
+		},
+		OfficialPluginInfo{
+			name:        'power'
+			module_path: 'vulpi.plugins.power'
+			npm_package: '@vulpi-apps/plugin-power'
+			description: 'Battery level, AC status, and thermal state queries'
+		},
+		OfficialPluginInfo{
+			name:        'connectivity'
+			module_path: 'vulpi.plugins.connectivity'
+			npm_package: '@vulpi-apps/plugin-connectivity'
+			description: 'Online/offline status and local network interface metadata'
+		},
+		OfficialPluginInfo{
+			name:        'printing'
+			module_path: 'vulpi.plugins.printing'
+			npm_package: '@vulpi-apps/plugin-printing'
+			description: 'Webview print and PDF export hook interface'
+		},
+		OfficialPluginInfo{
+			name:        'process_info'
+			module_path: 'vulpi.plugins.process_info'
+			npm_package: '@vulpi-apps/plugin-process-info'
+			description: 'Current process PID, uptime, executable, and RSS memory'
+		},
+	]
+}
+
+// reserved_native_plugin_names lists the 14 reserved native capability names
+// managed natively by `vulpi.webview` / `@medvednikov` rather than third-party plugins.
+pub const reserved_native_plugin_names = ['tray', 'menu', 'menus', 'dialog', 'dialogs', 'clipboard',
+	'notification', 'notifications', 'shortcut', 'shortcuts', 'global-shortcuts', 'shell', 'sidecar',
+	'sql', 'sqlite', 'secure-storage', 'deep-link', 'deep-links', 'autostart', 'single-instance',
+	'window-state', 'dnd', 'drag-and-drop', 'file-drop']
+
+// default_package_format returns the host OS default package format for `vulpi package`.
+pub fn default_package_format() string {
+	$if linux {
+		return 'deb'
+	} $else $if macos {
+		return 'dmg'
+	} $else $if windows {
+		return 'nsis'
+	}
+	return 'bundle'
+}
+
+// handle_run executes `vulpi run [path] [--json]`.
+pub fn handle_run(parsed ParsedArgs) int {
+	abs_dir, name, cfg, entry_file := resolve_project_details(parsed.path) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	entry_arg := if cfg.entry != '' { entry_file } else { '.' }
+	build := make_build_plan_with_options(abs_dir, name, entry_arg, 'release', '', host_is_windows()) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	run_bin := if host_is_windows() { build.output } else { './${build.output}' }
+	if parsed.json {
+		println('{"command":"run","project_dir":"${json_escape(abs_dir)}","project_name":"${json_escape(name)}","binary":"${json_escape(build.output)}","run_cmd":["${json_escape(run_bin)}"],"plan_only":true}')
+		return 0
+	}
+	bin_abs := os.join_path(abs_dir, build.output)
+	if !os.is_file(bin_abs) {
+		println('building ${name} -> ${build.output}')
+		code := run_build_plan(build)
+		if code != 0 {
+			return code
+		}
+	}
+	println('running ${build.output}')
+	return run_exec_in(abs_dir, [run_bin])
+}
+
+// handle_test executes `vulpi test [path] [--prod] [--json]`.
+pub fn handle_test(parsed ParsedArgs) int {
+	abs_dir := os.abs_path(parsed.path)
+	if !os.is_dir(abs_dir) {
+		eprintln('error: project directory not found: ${parsed.path}')
+		return 1
+	}
+	bin_test := os.join_path(abs_dir, 'bin', 'test')
+	mut test_cmd := []string{}
+	if os.is_file(bin_test) && os.is_file(os.join_path(abs_dir, 'v.mod')) {
+		test_cmd << bin_test
+		if parsed.profile == 'release' {
+			test_cmd << '--prod'
+		}
+	} else {
+		_, _ := resolve_project(abs_dir) or {
+			eprintln('error: ${err.msg()}')
+			return 1
+		}
+		test_cmd << 'v'
+		test_cmd << '-no-parallel'
+		if parsed.profile == 'release' {
+			test_cmd << '-prod'
+		}
+		test_cmd << 'test'
+		test_cmd << '.'
+	}
+	code := run_exec_in(abs_dir, test_cmd)
+	if parsed.json {
+		println('{"command":"test","ok":${code == 0},"exit_code":${code},"project_dir":"${json_escape(abs_dir)}","cmd":${json_string_array(test_cmd)}}')
+	}
+	return code
+}
+
+// handle_package executes `vulpi package [path] [--format <fmt>] [--json]`.
+pub fn handle_package(parsed ParsedArgs) int {
+	format := if parsed.format == '' { default_package_format() } else { parsed.format }
+	plan := bundle_plan_format(parsed.path, format) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	if parsed.json {
+		println(bundle_plan_json(plan).replace('"command":"bundle"', '"command":"package"'))
+		return 0
+	}
+	written := run_bundle_plan_format(plan) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	out_dir := os.join_path(plan.project_dir, plan.output)
+	mut artifact_rels := []string{}
+	mut hashes := map[string]string{}
+	for item in written {
+		rel := if os.is_abs_path(item) {
+			item.replace(out_dir.trim_right('/') + '/', '').replace(out_dir.trim_right('\\') + '\\',
+				'')
+		} else {
+			item
+		}
+		full := if os.is_abs_path(item) { item } else { os.join_path(out_dir, item) }
+		if os.is_file(full) {
+			if digest := bundler.compute_sha256_file(full) {
+				artifact_rels << rel
+				hashes[rel] = digest
+			}
+		}
+	}
+	if artifact_rels.len > 0 {
+		sums_path := os.join_path(out_dir, 'SHA256SUMS')
+		bundler.write_sha256sums(out_dir, artifact_rels, sums_path) or {
+			eprintln('warning: failed writing SHA256SUMS: ${err.msg()}')
+		}
+		cfg := bundle_config(plan)
+		if cdx := cfg.generate_cyclonedx_sbom(hashes) {
+			os.write_file(os.join_path(out_dir, '${plan.package_name}-sbom.cdx.json'), cdx) or {}
+		}
+		if spdx := cfg.generate_spdx_sbom(hashes) {
+			os.write_file(os.join_path(out_dir, '${plan.package_name}-sbom.spdx.json'),
+				spdx) or {}
+		}
+	}
+	for p in written {
+		println(p)
+	}
+	return 0
+}
+
+// LintResult captures the outcome of one `vulpi lint` sub-check.
+pub struct LintCheckResult {
+pub:
+	// name is the check identifier.
+	name string
+	// ok reports whether the check succeeded.
+	ok bool
+	// detail holds diagnostic output or status text.
+	detail string
+}
+
+// run_lint_checks runs fmt, vet, public docs audit (if present), and manifest
+// validation inside `project_dir`.
+pub fn run_lint_checks(project_dir string) ![]LintCheckResult {
+	abs_dir := os.abs_path(project_dir)
+	if !os.is_dir(abs_dir) {
+		return error('project directory not found: ${project_dir}')
+	}
+	mut results := []LintCheckResult{}
+
+	// 1. v fmt -verify .
+	fmt_code := run_exec_in(abs_dir, ['v', '-no-parallel', 'fmt', '-verify', '.'])
+	results << LintCheckResult{
+		name:   'v_fmt'
+		ok:     fmt_code == 0
+		detail: if fmt_code == 0 { 'formatted cleanly' } else { 'v fmt -verify exited ${fmt_code}' }
+	}
+
+	// 2. v vet .
+	vet_code := run_exec_in(abs_dir, ['v', '-no-parallel', 'vet', '.'])
+	results << LintCheckResult{
+		name:   'v_vet'
+		ok:     vet_code == 0
+		detail: if vet_code == 0 { 'v vet passed' } else { 'v vet exited ${vet_code}' }
+	}
+
+	// 3. audit_public_docs.py if present
+	audit_script := os.join_path(abs_dir, 'tools', 'audit_public_docs.py')
+	if os.is_file(audit_script) {
+		py := os.find_abs_path_of_executable('python3') or { 'python3' }
+		audit_code := run_exec_in(abs_dir, [py, audit_script, '--summary'])
+		results << LintCheckResult{
+			name:   'public_docs'
+			ok:     audit_code == 0
+			detail: if audit_code == 0 {
+				'missing_public_docs=0'
+			} else {
+				'audit_public_docs.py exited ${audit_code}'
+			}
+		}
+	}
+
+	// 4. Manifest lint if vulpi.config.json or vulpi.capabilities.json present
+	for mfile in ['vulpi.config.json', 'vulpi.capabilities.json'] {
+		mp := os.join_path(abs_dir, mfile)
+		if os.is_file(mp) {
+			raw := os.read_file(mp) or { '' }
+			mut ok := true
+			mut detail := '${mfile} valid'
+			capabilities.load_manifest_json(raw) or {
+				ok = false
+				detail = err.msg()
+			}
+			results << LintCheckResult{
+				name:   'manifest_${mfile}'
+				ok:     ok
+				detail: detail
+			}
+		}
+	}
+	return results
+}
+
+// handle_lint executes `vulpi lint [path] [--json]`.
+pub fn handle_lint(parsed ParsedArgs) int {
+	checks := run_lint_checks(parsed.path) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	mut all_ok := true
+	for c in checks {
+		if !c.ok {
+			all_ok = false
+		}
+	}
+	if parsed.json {
+		mut parts := []string{}
+		for c in checks {
+			parts << '{"name":"${json_escape(c.name)}","ok":${c.ok},"detail":"${json_escape(c.detail)}"}'
+		}
+		println('{"command":"lint","ok":${all_ok},"checks":[${parts.join(',')}]}')
+	} else {
+		for c in checks {
+			tag := if c.ok { 'ok' } else { 'FAIL' }
+			println('  [${tag}] ${c.name}: ${c.detail}')
+		}
+	}
+	return if all_ok { 0 } else { 1 }
+}
+
+// handle_plugin executes `vulpi plugin <list|search|add|remove|update> [arg] [path] [--json]`.
+pub fn handle_plugin(parsed ParsedArgs) int {
+	sub := if parsed.subcommand == '' { 'list' } else { parsed.subcommand }
+	match sub {
+		'list' {
+			catalog := official_plugins()
+			mut installed := []string{}
+			if os.is_dir(os.abs_path(parsed.path)) {
+				if cfg := load_project_config(os.abs_path(parsed.path)) {
+					installed = cfg.plugins.clone()
+				}
+			}
+			if parsed.json {
+				mut items := []string{}
+				for p in catalog {
+					items << '{"name":"${json_escape(p.name)}","module":"${json_escape(p.module_path)}","npm":"${json_escape(p.npm_package)}","installed":${p.name in installed},"description":"${json_escape(p.description)}"}'
+				}
+				println('{"command":"plugin","action":"list","plugins":[${items.join(',')}]}')
+			} else {
+				println('official non-reserved plugins:')
+				for p in catalog {
+					mark := if p.name in installed { ' [installed]' } else { '' }
+					println('  ${p.name}${mark} (${p.module_path}) - ${p.description}')
+				}
+			}
+			return 0
+		}
+		'search' {
+			query := parsed.target.to_lower()
+			catalog := official_plugins()
+			mut matches := []OfficialPluginInfo{}
+			for p in catalog {
+				if query == '' || p.name.to_lower().contains(query)
+					|| p.description.to_lower().contains(query) {
+					matches << p
+				}
+			}
+			if parsed.json {
+				mut items := []string{}
+				for p in matches {
+					items << '{"name":"${json_escape(p.name)}","module":"${json_escape(p.module_path)}","npm":"${json_escape(p.npm_package)}","description":"${json_escape(p.description)}"}'
+				}
+				println('{"command":"plugin","action":"search","query":"${json_escape(query)}","plugins":[${items.join(',')}]}')
+			} else {
+				for p in matches {
+					println('  ${p.name}: ${p.description} (${p.module_path})')
+				}
+			}
+			return 0
+		}
+		'add', 'remove', 'update' {
+			plugin_name := parsed.target.trim_space()
+			if sub != 'update' && plugin_name == '' {
+				eprintln('error: plugin ${sub} requires a plugin name')
+				return 2
+			}
+			if plugin_name in reserved_native_plugin_names {
+				eprintln('error: "${plugin_name}" is a reserved native capability built into vulpi.webview (not an external plugin)')
+				return 1
+			}
+			if sub == 'add' && !is_official_plugin(plugin_name) {
+				eprintln('error: unknown official plugin "${plugin_name}" (run `vulpi plugin list` to inspect available plugins)')
+				return 1
+			}
+			abs_dir := os.abs_path(parsed.path)
+			vmod_path := os.join_path(abs_dir, 'v.mod')
+			if !os.is_file(vmod_path) {
+				eprintln('error: missing v.mod in project directory: ${abs_dir}')
+				return 1
+			}
+			updated := mutate_project_plugins(abs_dir, sub, plugin_name) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.json {
+				println('{"command":"plugin","action":"${sub}","plugin":"${json_escape(plugin_name)}","plugins":${json_string_array(updated)}}')
+			} else {
+				println('plugin ${sub} complete; configured plugins: ${updated.join(', ')}')
+			}
+			return 0
+		}
+		else {
+			eprintln('error: unknown plugin subcommand: ${sub} (want list, search, add, remove, or update)')
+			return 2
+		}
+	}
+}
+
+fn is_official_plugin(name string) bool {
+	for p in official_plugins() {
+		if p.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// mutate_project_plugins updates `"plugins"` in `vulpi.config.json` and
+// ensures `v.mod` lists the `vulpi` dependency when adding plugins.
+pub fn mutate_project_plugins(project_dir string, action string, plugin_name string) ![]string {
+	cfg_path := os.join_path(project_dir, 'vulpi.config.json')
+	mut root := map[string]json2.Any{}
+	if os.is_file(cfg_path) {
+		raw := os.read_file(cfg_path)!
+		decoded := json2.decode[json2.Any](raw.trim_space()) or {
+			return error('invalid vulpi.config.json: ${err.msg()}')
+		}
+		root = decoded.as_map()
+	}
+	mut current := cfg_str_list(root, 'plugins')
+	match action {
+		'add' {
+			if plugin_name !in current {
+				current << plugin_name
+			}
+			ensure_vmod_vulpi_dep(os.join_path(project_dir, 'v.mod'))!
+		}
+		'remove' {
+			current = current.filter(it != plugin_name)
+		}
+		'update' {
+			// Verify all declared plugins are valid official plugins
+			for p in current {
+				if !is_official_plugin(p) {
+					return error('unknown plugin in vulpi.config.json: "${p}"')
+				}
+			}
+			ensure_vmod_vulpi_dep(os.join_path(project_dir, 'v.mod'))!
+		}
+		else {}
+	}
+	mut arr := []json2.Any{cap: current.len}
+	for p in current {
+		arr << json2.Any(p)
+	}
+	root['plugins'] = json2.Any(arr)
+	os.write_file(cfg_path, json2.encode(root, prettify: true, indent_string: '  '))!
+	return current
+}
+
+fn ensure_vmod_vulpi_dep(vmod_path string) ! {
+	content := os.read_file(vmod_path)!
+	if content.contains('vulpi-apps/vulpi') || content.contains("'vulpi'") {
+		return
+	}
+	if content.contains('dependencies: []') {
+		updated := content.replace('dependencies: []', "dependencies: ['https://github.com/vulpi-apps/vulpi']")
+		os.write_file(vmod_path, updated)!
+	}
+}
+
+// handle_permissions executes `vulpi permissions <validate|inspect|scaffold> [path] [--json]`.
+pub fn handle_permissions(parsed ParsedArgs) int {
+	sub := if parsed.subcommand == '' { 'inspect' } else { parsed.subcommand }
+	abs_dir := os.abs_path(parsed.path)
+	match sub {
+		'scaffold' {
+			out_path := os.join_path(abs_dir, 'vulpi.capabilities.json')
+			template := default_capabilities_manifest_json(abs_dir)
+			if os.is_file(out_path) {
+				eprintln('error: ${out_path} already exists')
+				return 1
+			}
+			os.mkdir_all(abs_dir) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			os.write_file(out_path, template) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.json {
+				println('{"command":"permissions","action":"scaffold","path":"${json_escape(out_path)}"}')
+			} else {
+				println(out_path)
+			}
+			return 0
+		}
+		'validate', 'inspect' {
+			mut manifest_path := ''
+			for cand in ['vulpi.capabilities.json', 'vulpi.config.json'] {
+				p := os.join_path(abs_dir, cand)
+				if os.is_file(p) {
+					manifest_path = p
+					break
+				}
+			}
+			if manifest_path == '' {
+				// Deny-by-default empty manifest when only v.mod is present
+				if os.is_file(os.join_path(abs_dir, 'v.mod')) {
+					vmod := os.read_file(os.join_path(abs_dir, 'v.mod')) or { '' }
+					caps := parse_vmod_capabilities(vmod)
+					if parsed.json {
+						println('{"command":"permissions","action":"${sub}","ok":true,"policy":"deny-by-default","capabilities":${json_string_array(caps)}}')
+					} else {
+						println('policy: deny-by-default (no manifest file; v.mod grants: ${if caps.len > 0 {
+							caps.join(', ')
+						} else {
+							'none'
+						}})')
+					}
+					return 0
+				}
+				eprintln('error: no vulpi.capabilities.json, vulpi.config.json, or v.mod found in ${abs_dir}')
+				return 1
+			}
+			raw := os.read_file(manifest_path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			manifest := capabilities.load_manifest_json(raw) or {
+				if parsed.json {
+					println('{"command":"permissions","action":"${sub}","ok":false,"error":"${json_escape(err.msg())}"}')
+				} else {
+					eprintln('error: ${err.msg()}')
+				}
+				return 1
+			}
+			pset := manifest.to_permission_set()
+			mut allow_cmds := []string{}
+			for r in pset.allow {
+				allow_cmds << '${r.window}:${r.command}'
+			}
+			mut deny_cmds := []string{}
+			for r in pset.deny {
+				deny_cmds << '${r.window}:${r.command}'
+			}
+			if parsed.json {
+				println('{"command":"permissions","action":"${sub}","ok":true,"manifest":"${json_escape(manifest_path)}","allow":${json_string_array(allow_cmds)},"deny":${json_string_array(deny_cmds)},"http_allowed_hosts":${json_string_array(manifest.http_allowed_hosts)},"path_scopes":${json_string_array(manifest.path_scopes)},"allowed_origins":${json_string_array(manifest.allowed_origins)}}')
+			} else {
+				println('manifest: ${manifest_path}')
+				println('policy: deny-by-default')
+				println('allow: ${if allow_cmds.len > 0 { allow_cmds.join(', ') } else { 'none' }}')
+				println('deny: ${if deny_cmds.len > 0 { deny_cmds.join(', ') } else { 'none' }}')
+				println('http_allowed_hosts: ${if manifest.http_allowed_hosts.len > 0 {
+					manifest.http_allowed_hosts.join(', ')
+				} else {
+					'none'
+				}}')
+				println('path_scopes: ${if manifest.path_scopes.len > 0 {
+					manifest.path_scopes.join(', ')
+				} else {
+					'none'
+				}}')
+			}
+			return 0
+		}
+		else {
+			eprintln('error: unknown permissions subcommand: ${sub} (want validate, inspect, or scaffold)')
+			return 2
+		}
+	}
+}
+
+// default_capabilities_manifest_json generates a minimal deny-by-default
+// `vulpi.capabilities.json` template.
+pub fn default_capabilities_manifest_json(project_dir string) string {
+	app_name := sanitize_project_name(os.base(project_dir.trim_right('/')))
+	return '{\n' +
+		'  "app_id": "dev.vulpi.${app_name}",\n' +
+		'  "capabilities": {\n' +
+		'    "allow": [],\n' +
+		'    "deny": [],\n' +
+		'    "http": { "allowed_hosts": [] },\n' +
+		'    "fs": { "scopes": [] },\n' +
+		'    "remote": {\n' +
+		'      "allow_remote": false,\n' +
+		'      "allow_insecure_http": false,\n' +
+		'      "navigation_allowlist": []\n' +
+		'    }\n' +
+		'  }\n' +
+		'}\n'
+}
+
+// handle_update executes `vulpi update <keygen|sign|verify|check> ... [--json]`.
+pub fn handle_update(parsed ParsedArgs) int {
+	sub := if parsed.subcommand == '' { 'check' } else { parsed.subcommand }
+	match sub {
+		'keygen' {
+			kp := updater.generate_keypair() or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.out_path != '' {
+				os.mkdir_all(parsed.out_path) or {
+					eprintln('error: ${err.msg()}')
+					return 1
+				}
+				pub_file := os.join_path(parsed.out_path, 'vulpi-update-trusted.json')
+				key_file := os.join_path(parsed.out_path, 'vulpi-update.key')
+				os.write_file(pub_file, '{\n  "${kp.key_id}": "${kp.public_key_hex}"\n}\n') or {
+					eprintln('error: ${err.msg()}')
+					return 1
+				}
+				os.write_file(key_file, kp.seed_hex + '\n') or {
+					eprintln('error: ${err.msg()}')
+					return 1
+				}
+				$if !windows {
+					os.chmod(key_file, 0o600) or {}
+				}
+			}
+			if parsed.json {
+				println('{"command":"update","action":"keygen","key_id":"${json_escape(kp.key_id)}","public_key_hex":"${json_escape(kp.public_key_hex)}","seed_hex":"${json_escape(kp.seed_hex)}"}')
+			} else {
+				println('key_id: ${kp.key_id}')
+				println('public_key_hex: ${kp.public_key_hex}')
+				println('seed_hex: ${kp.seed_hex}')
+				if parsed.out_path != '' {
+					println('wrote keys under ${parsed.out_path} (keep private key external to git)')
+				}
+			}
+			return 0
+		}
+		'sign' {
+			if parsed.manifest_path == '' || parsed.key_input == '' {
+				eprintln('error: update sign requires --manifest <file> and --key <hex-or-file>')
+				return 2
+			}
+			raw_manifest := os.read_file(parsed.manifest_path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			priv_hex := resolve_key_material(parsed.key_input) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			signed := updater.sign_manifest_json(raw_manifest, priv_hex) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.out_path != '' {
+				os.write_file(parsed.out_path, signed + '\n') or {
+					eprintln('error: ${err.msg()}')
+					return 1
+				}
+			}
+			if parsed.json {
+				println(signed)
+			} else {
+				println(signed)
+			}
+			return 0
+		}
+		'verify' {
+			if parsed.manifest_path == '' || parsed.pub_input == '' {
+				eprintln('error: update verify requires --manifest <file> and --pub <hex-or-file>')
+				return 2
+			}
+			raw_manifest := os.read_file(parsed.manifest_path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			trusted := resolve_trusted_keys(parsed.pub_input) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			cur := if parsed.current_ver != '' { parsed.current_ver } else { '0.0.0' }
+			ch := if parsed.channel != '' { parsed.channel } else { 'stable' }
+			newer := updater.verify_manifest_json(cur, raw_manifest, trusted, ch) or {
+				if parsed.json {
+					println('{"command":"update","action":"verify","ok":false,"error":"${json_escape(err.msg())}"}')
+				} else {
+					eprintln('error: ${err.msg()}')
+				}
+				return 1
+			}
+			if parsed.json {
+				println('{"command":"update","action":"verify","ok":true,"update_available":${newer},"current":"${json_escape(cur)}","channel":"${json_escape(ch)}"}')
+			} else {
+				println('verified=true update_available=${newer} current=${cur} channel=${ch}')
+			}
+			return 0
+		}
+		'check' {
+			if parsed.manifest_path == '' {
+				eprintln('error: update check requires --manifest <file>')
+				return 2
+			}
+			raw_manifest := os.read_file(parsed.manifest_path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			m := json2.decode[updater.UpdateManifest](raw_manifest) or {
+				eprintln('error: invalid manifest JSON: ${err.msg()}')
+				return 1
+			}
+			cur := if parsed.current_ver != '' { parsed.current_ver } else { '0.0.0' }
+			newer := updater.check(cur, m) or {
+				if parsed.json {
+					println('{"command":"update","action":"check","ok":false,"error":"${json_escape(err.msg())}"}')
+				} else {
+					eprintln('error: ${err.msg()}')
+				}
+				return 1
+			}
+			if parsed.json {
+				println('{"command":"update","action":"check","ok":true,"update_available":${newer},"current":"${json_escape(cur)}","target":"${json_escape(m.version)}"}')
+			} else {
+				println('update_available=${newer} current=${cur} target=${m.version}')
+			}
+			return 0
+		}
+		else {
+			eprintln('error: unknown update subcommand: ${sub} (want keygen, sign, verify, or check)')
+			return 2
+		}
+	}
+}
+
+fn resolve_key_material(input string) !string {
+	if os.is_file(input) {
+		return (os.read_file(input)!).trim_space()
+	}
+	return input.trim_space()
+}
+
+fn resolve_trusted_keys(input string) !map[string]string {
+	if os.is_file(input) {
+		raw := os.read_file(input)!
+		return updater.trusted_keys_from_json(raw)!
+	}
+	trimmed := input.trim_space()
+	if trimmed.starts_with('{') {
+		return updater.trusted_keys_from_json(trimmed)!
+	}
+	kid := updater.key_id_for_public_key(trimmed)!
+	return {
+		kid: trimmed
+	}
+}
+
+// MigrationFinding describes an unsafe or manual-review pattern detected by `migrate`.
+pub struct MigrationFinding {
+pub:
+	// severity is `high`, `medium`, or `info`.
+	severity string
+	// source_file is the file where the pattern was detected.
+	source_file string
+	// message explains the finding and Vulpi mitigation.
+	message string
+}
+
+// MigrationReport summarizes an analyzed Tauri/Electron/Wails/Neutralino project.
+pub struct MigrationReport {
+pub:
+	// source_framework is `tauri`, `electron`, `wails`, or `neutralino`.
+	source_framework string
+	// project_name is the inferred safe project name.
+	project_name string
+	// app_id is the inferred reverse-DNS application identifier.
+	app_id string
+	// version is the inferred semver version.
+	version string
+	// dist_dir is the inferred frontend dist directory.
+	dist_dir string
+	// dev_url is the inferred frontend dev server URL.
+	dev_url string
+	// findings lists security/compatibility issues flagged during analysis.
+	findings []MigrationFinding
+	// vulpi_config_json is the generated `vulpi.config.json` text.
+	vulpi_config_json string
+	// capabilities_json is the generated `vulpi.capabilities.json` text.
+	capabilities_json string
+}
+
+// analyze_migration inspects `project_dir` (auto-detecting or forcing `from_framework`)
+// and produces a `MigrationReport` with unsafe pattern diagnostics and Vulpi config.
+pub fn analyze_migration(project_dir string, from_framework string) !MigrationReport {
+	abs_dir := os.abs_path(project_dir)
+	if !os.is_dir(abs_dir) {
+		return error('project directory not found: ${project_dir}')
+	}
+	mut fw := from_framework.to_lower().trim_space()
+	if fw == '' {
+		if os.is_file(os.join_path(abs_dir, 'src-tauri', 'tauri.conf.json'))
+			|| os.is_file(os.join_path(abs_dir, 'tauri.conf.json')) {
+			fw = 'tauri'
+		} else if os.is_file(os.join_path(abs_dir, 'wails.json')) {
+			fw = 'wails'
+		} else if os.is_file(os.join_path(abs_dir, 'neutralino.config.json')) {
+			fw = 'neutralino'
+		} else if os.is_file(os.join_path(abs_dir, 'package.json')) {
+			fw = 'electron'
+		} else {
+			return error('could not detect Tauri, Electron, Wails, or Neutralino config in ${abs_dir} (pass --from <framework>)')
+		}
+	}
+	if fw !in ['tauri', 'electron', 'wails', 'neutralino'] {
+		return error('unsupported migration source "${fw}" (want tauri, electron, wails, or neutralino)')
+	}
+
+	mut findings := []MigrationFinding{}
+	mut name := sanitize_project_name(os.base(abs_dir.trim_right('/')))
+	mut app_id := 'dev.vulpi.${name}'
+	mut version := '0.1.0'
+	mut dist_dir := 'dist'
+	mut dev_url := ''
+	mut granted_caps := []string{}
+
+	match fw {
+		'tauri' {
+			conf_path := if os.is_file(os.join_path(abs_dir, 'src-tauri', 'tauri.conf.json')) {
+				os.join_path(abs_dir, 'src-tauri', 'tauri.conf.json')
+			} else {
+				os.join_path(abs_dir, 'tauri.conf.json')
+			}
+			raw := os.read_file(conf_path) or { '{}' }
+			if raw.contains('"withGlobalTauri": true') || raw.contains('"withGlobalTauri":true') {
+				findings << MigrationFinding{
+					severity:    'medium'
+					source_file: conf_path
+					message:     'withGlobalTauri exposes global IPC; Vulpi scopes window.__vulpi__ per-origin to top frame by default.'
+				}
+			}
+			if raw.contains('"all": true') || raw.contains('allow-all') || raw.contains('"*') {
+				findings << MigrationFinding{
+					severity:    'high'
+					source_file: conf_path
+					message:     'Broad/wildcard Tauri capability or allowlist detected; replaced with explicit deny-by-default vulpi.capabilities.json.'
+				}
+			}
+			if decoded := json2.decode[json2.Any](raw) {
+				m := decoded.as_map()
+				pn := cfg_str(m, 'productName')
+				if pn != '' {
+					name = sanitize_project_name(pn)
+				}
+				ident := cfg_str(m, 'identifier')
+				if ident != '' {
+					app_id = ident
+				}
+				v := cfg_str(m, 'version')
+				if v != '' {
+					version = v
+				}
+				if b_any := m['build'] {
+					bm := b_any.as_map()
+					fd := cfg_str(bm, 'frontendDist')
+					if fd != '' {
+						dist_dir = fd.trim_left('./')
+					}
+					du := cfg_str(bm, 'devUrl')
+					if du != '' {
+						dev_url = du
+					}
+				}
+			}
+		}
+		'electron' {
+			pkg_path := os.join_path(abs_dir, 'package.json')
+			pkg_raw := os.read_file(pkg_path) or { '{}' }
+			if decoded := json2.decode[json2.Any](pkg_raw) {
+				m := decoded.as_map()
+				pn := cfg_str(m, 'name')
+				if pn != '' {
+					name = sanitize_project_name(pn)
+					app_id = 'dev.vulpi.${name}'
+				}
+				v := cfg_str(m, 'version')
+				if v != '' {
+					version = v
+				}
+			}
+			for cand in ['main.js', 'main.ts', 'src/main.js', 'src/main.ts', 'electron/main.js',
+				'electron/main.ts'] {
+				fp := os.join_path(abs_dir, cand)
+				if !os.is_file(fp) {
+					continue
+				}
+				txt := os.read_file(fp) or { continue }
+				if txt.contains('nodeIntegration: true') || txt.contains('nodeIntegration:true') {
+					findings << MigrationFinding{
+						severity:    'high'
+						source_file: fp
+						message:     'nodeIntegration: true is unsafe; Vulpi runs native code in V behind typed capability-gated IPC.'
+					}
+				}
+				if txt.contains('contextIsolation: false') || txt.contains('contextIsolation:false') {
+					findings << MigrationFinding{
+						severity:    'high'
+						source_file: fp
+						message:     'contextIsolation: false detected; Vulpi enforces strict origin & frame isolation.'
+					}
+				}
+				if txt.contains('webSecurity: false') || txt.contains('webSecurity:false') {
+					findings << MigrationFinding{
+						severity:    'high'
+						source_file: fp
+						message:     'webSecurity: false disables SOP/CORS; Vulpi enforces CSP and navigation allowlists.'
+					}
+				}
+				if txt.contains('ipcMain') {
+					findings << MigrationFinding{
+						severity:    'info'
+						source_file: fp
+						message:     'Migrate ipcMain.handle(...) handlers to vulpi.ipc.Router commands.'
+					}
+				}
+			}
+		}
+		'wails' {
+			wails_path := os.join_path(abs_dir, 'wails.json')
+			raw := os.read_file(wails_path) or { '{}' }
+			if decoded := json2.decode[json2.Any](raw) {
+				m := decoded.as_map()
+				pn := cfg_str(m, 'name')
+				if pn != '' {
+					name = sanitize_project_name(pn)
+					app_id = 'dev.vulpi.${name}'
+				}
+				fd := cfg_str(m, 'frontend:dir')
+				if fd != '' {
+					dist_dir = '${fd}/dist'
+				}
+				du := cfg_str(m, 'frontend:dev:serverUrl')
+				if du != '' {
+					dev_url = du
+				}
+			}
+			findings << MigrationFinding{
+				severity:    'info'
+				source_file: wails_path
+				message:     'Migrate Go bound struct methods to typed V IPC commands in main.v.'
+			}
+		}
+		'neutralino' {
+			neu_path := os.join_path(abs_dir, 'neutralino.config.json')
+			raw := os.read_file(neu_path) or { '{}' }
+			if raw.contains('"enableNativeAPI": true') || raw.contains('"enableNativeAPI":true') {
+				findings << MigrationFinding{
+					severity:    'medium'
+					source_file: neu_path
+					message:     'Neutralino enableNativeAPI mapped to explicit deny-by-default Vulpi capability grants.'
+				}
+			}
+			if raw.contains('nativeAllowList') && raw.contains('*') {
+				findings << MigrationFinding{
+					severity:    'high'
+					source_file: neu_path
+					message:     'Wildcard nativeAllowList ("*") detected; stripped in generated deny-by-default capabilities.'
+				}
+			}
+			if decoded := json2.decode[json2.Any](raw) {
+				m := decoded.as_map()
+				aid := cfg_str(m, 'applicationId')
+				if aid != '' {
+					app_id = aid
+				}
+				v := cfg_str(m, 'version')
+				if v != '' {
+					version = v
+				}
+				dr := cfg_str(m, 'documentRoot')
+				if dr != '' {
+					dist_dir = dr.trim('/')
+				}
+				u := cfg_str(m, 'url')
+				if u.starts_with('http://localhost') || u.starts_with('http://127.0.0.1') {
+					dev_url = u
+				}
+			}
+		}
+		else {}
+	}
+
+	mut cfg_obj := map[string]json2.Any{}
+	cfg_obj['app_id'] = json2.Any(app_id)
+	cfg_obj['name'] = json2.Any(name)
+	cfg_obj['version'] = json2.Any(version)
+	cfg_obj['entry'] = json2.Any('main.v')
+	cfg_obj['distDir'] = json2.Any(dist_dir)
+	if dev_url != '' {
+		cfg_obj['devUrl'] = json2.Any(dev_url)
+	}
+	mut caps_arr := []json2.Any{cap: granted_caps.len}
+	for c in granted_caps {
+		caps_arr << json2.Any(c)
+	}
+	cfg_obj['capabilities'] = json2.Any(caps_arr)
+	vulpi_cfg_json := json2.encode(cfg_obj, prettify: true, indent_string: '  ')
+
+	caps_json := default_capabilities_manifest_json(abs_dir)
+	return MigrationReport{
+		source_framework:  fw
+		project_name:      name
+		app_id:            app_id
+		version:           version
+		dist_dir:          dist_dir
+		dev_url:           dev_url
+		findings:          findings
+		vulpi_config_json: vulpi_cfg_json
+		capabilities_json: caps_json
+	}
+}
+
+// handle_migrate executes `vulpi migrate [path] [--from <fw>] [--write] [--json]`.
+pub fn handle_migrate(parsed ParsedArgs) int {
+	report := analyze_migration(parsed.path, parsed.from_framework) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	abs_dir := os.abs_path(parsed.path)
+	if parsed.write_files {
+		os.write_file(os.join_path(abs_dir, 'vulpi.config.json'), report.vulpi_config_json + '\n') or {
+			eprintln('error: ${err.msg()}')
+			return 1
+		}
+		os.write_file(os.join_path(abs_dir, 'vulpi.capabilities.json'), report.capabilities_json) or {
+			eprintln('error: ${err.msg()}')
+			return 1
+		}
+	}
+	if parsed.json {
+		mut f_json := []string{}
+		for f in report.findings {
+			f_json << '{"severity":"${json_escape(f.severity)}","source_file":"${json_escape(f.source_file)}","message":"${json_escape(f.message)}"}'
+		}
+		println('{"command":"migrate","source":"${json_escape(report.source_framework)}","project_name":"${json_escape(report.project_name)}","app_id":"${json_escape(report.app_id)}","version":"${json_escape(report.version)}","dist_dir":"${json_escape(report.dist_dir)}","dev_url":"${json_escape(report.dev_url)}","wrote_files":${parsed.write_files},"findings":[${f_json.join(',')}]}')
+	} else {
+		println('migrated from: ${report.source_framework}')
+		println('project_name: ${report.project_name} (${report.app_id} v${report.version})')
+		println('distDir: ${report.dist_dir}')
+		if report.findings.len > 0 {
+			println('findings:')
+			for f in report.findings {
+				println('  [${f.severity}] ${f.message}')
+			}
+		}
+		if parsed.write_files {
+			println('wrote vulpi.config.json and vulpi.capabilities.json')
+		} else {
+			println('dry-run complete (pass --write to write vulpi.config.json and vulpi.capabilities.json)')
+		}
+	}
+	return 0
+}
+
+// handle_benchmark executes `vulpi benchmark [path] [--json]`.
+pub fn handle_benchmark(parsed ParsedArgs) int {
+	abs_dir := os.abs_path(parsed.path)
+	if !os.is_dir(abs_dir) {
+		eprintln('error: project directory not found: ${parsed.path}')
+		return 1
+	}
+	bench_py := os.join_path(abs_dir, 'bench.py')
+	if os.is_file(bench_py) {
+		py := os.find_abs_path_of_executable('python3') or { 'python3' }
+		return run_exec_in(abs_dir, [py, bench_py])
+	}
+	_, name, _, _ := resolve_project_details(abs_dir) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	sw := time.new_stopwatch()
+	bin_rel := platform_binary_output(name, 'release', host_is_windows())
+	bin_abs := os.join_path(abs_dir, bin_rel)
+	bin_bytes := if os.is_file(bin_abs) { os.file_size(bin_abs) } else { u64(0) }
+	mut v_files := 0
+	mut v_lines := 0
+	for entry in os.ls(abs_dir) or { []string{} } {
+		if entry.ends_with('.v') && !entry.ends_with('_test.v') {
+			v_files++
+			txt := os.read_file(os.join_path(abs_dir, entry)) or { '' }
+			v_lines += txt.split_into_lines().len
+		}
+	}
+	elapsed_ms := sw.elapsed().milliseconds()
+	if parsed.json {
+		println('{"command":"benchmark","project_dir":"${json_escape(abs_dir)}","project_name":"${json_escape(name)}","binary_exists":${bin_bytes > 0},"binary_bytes":${bin_bytes},"v_source_files":${v_files},"v_source_lines":${v_lines},"elapsed_ms":${elapsed_ms}}')
+	} else {
+		println('benchmark ${name}: binary_bytes=${bin_bytes} v_files=${v_files} v_lines=${v_lines} elapsed_ms=${elapsed_ms}')
+	}
+	return 0
+}
+
+// clean_project removes `target/`, `.vulpi/`, and `vulpi_assets_gen.v` inside
+// `project_dir` and returns the removed relative paths.
+pub fn clean_project(project_dir string) ![]string {
+	abs_dir := os.abs_path(project_dir)
+	if !os.is_dir(abs_dir) {
+		return error('project directory not found: ${project_dir}')
+	}
+	if !os.is_file(os.join_path(abs_dir, 'v.mod')) {
+		return error('missing v.mod in project directory: ${abs_dir}')
+	}
+	mut removed := []string{}
+	for rel in ['target', '.vulpi', 'vulpi_assets_gen.v', 'src-vulpi/vulpi_assets_gen.v'] {
+		full := os.join_path(abs_dir, rel)
+		if os.is_dir(full) {
+			os.rmdir_all(full)!
+			removed << rel
+		} else if os.is_file(full) {
+			os.rm(full)!
+			removed << rel
+		}
+	}
+	return removed
+}
+
+// handle_clean executes `vulpi clean [path] [--json]`.
+pub fn handle_clean(parsed ParsedArgs) int {
+	removed := clean_project(parsed.path) or {
+		eprintln('error: ${err.msg()}')
+		return 1
+	}
+	if parsed.json {
+		println('{"command":"clean","ok":true,"removed":${json_string_array(removed)}}')
+	} else if removed.len == 0 {
+		println('clean: nothing to remove')
+	} else {
+		println('removed: ${removed.join(', ')}')
+	}
+	return 0
+}
+
+// generate_codegen_output generates TypeScript bindings, `.d.ts` declarations,
+// or JSON Schema from `adapters.command_specs()`.
+pub fn generate_codegen_output(mode string) string {
+	specs := adapters.command_specs()
+	return match mode {
+		'dts' { ipc.generate_typescript_dts(specs) }
+		'schema' { ipc.export_json_schema(specs) }
+		else { ipc.generate_typescript_bindings(specs) }
+	}
+}
+
+// handle_codegen executes `vulpi codegen [path] [--out <file>] [--dts] [--schema] [--json]`.
+pub fn handle_codegen(parsed ParsedArgs) int {
+	mode := if parsed.codegen_dts {
+		'dts'
+	} else if parsed.codegen_schema {
+		'schema'
+	} else {
+		'ts'
+	}
+	content := generate_codegen_output(mode)
+	if parsed.out_path != '' {
+		out_abs := if os.is_abs_path(parsed.out_path) {
+			parsed.out_path
+		} else {
+			os.join_path(os.abs_path(parsed.path), parsed.out_path)
+		}
+		os.mkdir_all(os.dir(out_abs)) or {
+			eprintln('error: ${err.msg()}')
+			return 1
+		}
+		os.write_file(out_abs, content) or {
+			eprintln('error: ${err.msg()}')
+			return 1
+		}
+		if parsed.json {
+			println('{"command":"codegen","mode":"${mode}","out":"${json_escape(out_abs)}","bytes":${content.len}}')
+		} else {
+			println(out_abs)
+		}
+		return 0
+	}
+	if parsed.json {
+		println('{"command":"codegen","mode":"${mode}","bytes":${content.len},"content":"${json_escape(content)}"}')
+	} else {
+		print(content)
+	}
+	return 0
+}
+
+// build_init_delegation_cmd builds the external scaffolder command delegating
+// strictly to `create-vlang-app` (`runner == 'v'`) or `create-node-app` (`runner == 'node'`).
+// Vulpi never embeds a separate scaffolding engine.
+pub fn build_init_delegation_cmd(project_name string, runner string, template string) ![]string {
+	r := if runner.trim_space() == '' { 'v' } else { runner.trim_space().to_lower() }
+	match r {
+		'v', 'cva', 'create-vlang-app' {
+			tmpl := if template.trim_space() != '' { template.trim_space() } else { 'vulpi' }
+			if bin := os.find_abs_path_of_executable('create-vlang-app') {
+				mut cmd := [bin]
+				if project_name != '' && project_name != '.' {
+					cmd << project_name
+				}
+				cmd << '--template'
+				cmd << tmpl
+				return cmd
+			}
+			mut cmd := ['v', 'create']
+			if project_name != '' && project_name != '.' {
+				cmd << project_name
+			}
+			cmd << '--template'
+			cmd << tmpl
+			return cmd
+		}
+		'node', 'cna', 'create-node-app' {
+			tmpl := if template.trim_space() != '' {
+				template.trim_space()
+			} else {
+				'vulpi-starter'
+			}
+			npx := os.find_abs_path_of_executable('npx') or { 'npx' }
+			mut cmd := [npx, '--yes', 'create-node-app']
+			if project_name != '' && project_name != '.' {
+				cmd << project_name
+			}
+			cmd << '--template'
+			cmd << tmpl
+			return cmd
+		}
+		else {
+			return error('unknown init runner "${runner}" (want v [create-vlang-app] or node [create-node-app])')
+		}
+	}
+}
+
+// handle_init executes `vulpi init [name] [--runner <v|node>] [--template <t>] [--dry-run] [--json]`.
+pub fn handle_init(parsed ParsedArgs) int {
+	name := if parsed.target != '' {
+		parsed.target
+	} else if parsed.path != '.' {
+		parsed.path
+	} else {
+		''
+	}
+	cmd := build_init_delegation_cmd(name, parsed.runner, parsed.template) or {
+		eprintln('error: ${err.msg()}')
+		return 2
+	}
+	if parsed.json || parsed.dry_run {
+		println('{"command":"init","delegates_to":"${if parsed.runner == 'node' {
+			'create-node-app'
+		} else {
+			'create-vlang-app'
+		}}","cmd":${json_string_array(cmd)},"dry_run":true}')
+		return 0
+	}
+	return run_exec_in(os.getwd(), cmd)
+}

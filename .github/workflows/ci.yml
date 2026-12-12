@@ -507,6 +507,106 @@ jobs:
           test -s "${RUNNER_TEMP}/vulpi_android_probe.c"
           test -s "${RUNNER_TEMP}/vulpi_ios_probe.c"
 
+  deb-smoke:
+    name: linux .deb install/launch/uninstall
+    needs: changes
+    if: needs.changes.outputs.run_code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: vulpi
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Link Vulpi into V modules
+        run: |
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Install Linux GUI and dpkg smoke dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update && \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install --quiet -y --no-install-recommends \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            pkg-config \
+            xvfb \
+            desktop-file-utils
+
+      - name: Build .deb via vulpi CLI and verify dpkg-deb install, launch, and uninstall
+        run: |
+          set -euo pipefail
+          cd ~/.vmodules
+          v -no-parallel -cc gcc -o "$RUNNER_TEMP/vulpi-cli" vulpi/cmd/vulpi/
+
+          proj="$RUNNER_TEMP/deb-smoke-app"
+          rm -rf "$proj"
+          mkdir -p "$proj/assets"
+          cat > "$proj/v.mod" <<'EOF'
+          Module {
+          	name: 'vulpi_deb_smoke'
+          	version: '0.13.0'
+          	description: 'Vulpi deb smoke fixture'
+          	dependencies: []
+          }
+          EOF
+          cat > "$proj/vulpi.config.json" <<'EOF'
+          {
+            "app_id": "dev.vulpi.debsmoke",
+            "name": "vulpi_deb_smoke",
+            "version": "0.13.0",
+            "entry": "main.v",
+            "bundle": {
+              "maintainer": "Vulpi CI <ci@vulpi.invalid>",
+              "category": "Utility"
+            }
+          }
+          EOF
+          cat > "$proj/main.v" <<'EOF'
+          module main
+
+          import vulpi.runtime
+
+          fn main() {
+          	mut wb := runtime.new_webview_backend(runtime.WebviewBackendConfig{
+          		url:                        'vulpi://app/index.html'
+          		visible:                    false
+          		exit_on_last_window_closed: true
+          		assets:                     {
+          			'index.html': '<!doctype html><html><body>deb-smoke</body></html>'.bytes()
+          		}
+          	}) or { panic(err) }
+          	id := wb.create_window('DebSmoke', 640, 480) or { panic(err) }
+          	wb.destroy_window(id) or { panic(err) }
+          	println('DEB_SMOKE_LAUNCH_OK')
+          }
+          EOF
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ea580c"/></svg>\n' > "$proj/assets/icon.svg"
+
+          "$RUNNER_TEMP/vulpi-cli" build "$proj"
+          deb_path="$("$RUNNER_TEMP/vulpi-cli" bundle --format deb "$proj" | tail -n 1)"
+          test -s "$deb_path"
+          dpkg-deb --info "$deb_path"
+          dpkg-deb --contents "$deb_path"
+
+          sudo dpkg -i "$deb_path"
+          test -x /usr/bin/vulpi_deb_smoke
+          test -f /usr/share/applications/vulpi_deb_smoke.desktop
+          launch_out="$(xvfb-run -a /usr/bin/vulpi_deb_smoke)"
+          echo "$launch_out"
+          grep -qxF "DEB_SMOKE_LAUNCH_OK" <<< "$launch_out"
+
+          sudo dpkg -r vulpi-deb-smoke
+          test ! -e /usr/bin/vulpi_deb_smoke
+          test ! -e /usr/share/applications/vulpi_deb_smoke.desktop
+
   ci-gate:
     name: CI Gate
     needs:
@@ -515,6 +615,7 @@ jobs:
       - darwin-webview
       - windows-webview
       - compile
+      - deb-smoke
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -526,13 +627,15 @@ jobs:
           DARWIN_RES: ${{ needs.darwin-webview.result }}
           WINDOWS_RES: ${{ needs.windows-webview.result }}
           COMPILE_RES: ${{ needs.compile.result }}
+          DEB_SMOKE_RES: ${{ needs.deb-smoke.result }}
         run: |
           echo "changes=$CHANGES_RES"
           echo "linux=$LINUX_RES"
           echo "darwin=$DARWIN_RES"
           echo "windows=$WINDOWS_RES"
           echo "compile=$COMPILE_RES"
-          for r in "$CHANGES_RES" "$LINUX_RES" "$DARWIN_RES" "$WINDOWS_RES" "$COMPILE_RES"; do
+          echo "deb-smoke=$DEB_SMOKE_RES"
+          for r in "$CHANGES_RES" "$LINUX_RES" "$DARWIN_RES" "$WINDOWS_RES" "$COMPILE_RES" "$DEB_SMOKE_RES"; do
             case "$r" in
               success|skipped) ;;
               *) echo "Upstream job failed or was cancelled: $r"; exit 1 ;;

@@ -92,7 +92,21 @@ pub fn inspect_plan(dir string) !InspectPlan {
 	vmod := os.read_file(os.join_path(bundle.project_dir, 'v.mod')) or {
 		return error('missing v.mod in project directory: ${bundle.project_dir}')
 	}
-	return make_inspect_plan(bundle, vmod, current_webview_backend())
+	cfg := load_project_config(bundle.project_dir)!
+	mut merged := make_inspect_plan(bundle, vmod, current_webview_backend())
+	if cfg.capabilities.len > 0 {
+		mut caps := merged.capabilities.clone()
+		for c in cfg.capabilities {
+			if c !in caps {
+				caps << c
+			}
+		}
+		return InspectPlan{
+			...merged
+			capabilities: caps
+		}
+	}
+	return merged
 }
 
 // inspect_json renders an InspectPlan as one JSON object with stable

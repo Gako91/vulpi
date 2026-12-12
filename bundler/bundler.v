@@ -49,6 +49,40 @@ pub:
 	// it is rendered in the Debian control file; it must be a
 	// single line.
 	maintainer string
+	// bundle_id is the optional reverse-DNS identifier (for example
+	// `com.example.myapp`). When empty, `info_plist` falls back to
+	// `dev.vulpi.<name>`.
+	bundle_id string
+	// app_category is the optional freedesktop category (default `Utility`).
+	app_category string
+	// mime_types is the optional list of XDG MIME types for `.desktop`.
+	mime_types []string
+	// icns is the optional relative path to a macOS `.icns` icon.
+	icns string
+	// ico is the optional relative path to a Windows `.ico` icon.
+	ico string
+	// emit_dpi_manifest writes `<exe>.manifest` (`PerMonitorV2`) in the
+	// Windows bundle when true.
+	emit_dpi_manifest bool
+	// webview2_bootstrapper is the optional relative path to the Windows
+	// WebView2 evergreen bootstrapper installer (`MicrosoftEdgeWebview2Setup.exe`).
+	webview2_bootstrapper string
+	// entitlements is the optional relative path to a macOS entitlements plist.
+	entitlements string
+	// codesign_identity is the optional macOS `codesign` or Windows `signtool` identity.
+	codesign_identity string
+	// notarize_profile is the optional macOS `notarytool` keychain profile.
+	notarize_profile string
+	// universal_binary is the optional secondary architecture binary path for macOS `lipo`.
+	universal_binary string
+	// license is the optional SPDX license identifier (default `MIT`).
+	license string
+	// homepage is the optional project homepage URL.
+	homepage string
+	// resources_dir is the optional relative directory of frontend `dist/` assets.
+	resources_dir string
+	// deterministic_epoch sets a reproducible archive timestamp when `> 0`.
+	deterministic_epoch i64
 }
 
 // validate reports whether the package configuration is well formed.
@@ -85,6 +119,48 @@ pub fn (c PackageConfig) validate() ! {
 	if c.maintainer.contains('\n') || c.maintainer.contains('\r') {
 		return error('package maintainer must be a single line')
 	}
+	if c.bundle_id != '' && !is_valid_bundle_id(c.bundle_id) {
+		return error('package bundle_id "${c.bundle_id}" is invalid (want reverse-DNS letters, digits, dots, hyphens)')
+	}
+	if c.app_category.contains('\n') || c.app_category.contains('\r') {
+		return error('package app_category must be a single line')
+	}
+	for mt in c.mime_types {
+		if mt.trim_space() == '' || !mt.contains('/') || mt.contains(';') || mt.contains('\n')
+			|| mt.contains('\r') {
+			return error('package mime_type "${mt}" is invalid')
+		}
+	}
+	if c.icns != '' {
+		validate_relative_path('icns', c.icns)!
+		if !c.icns.to_lower().ends_with('.icns') {
+			return error('package icns "${c.icns}" must end in .icns')
+		}
+	}
+	if c.ico != '' {
+		validate_relative_path('ico', c.ico)!
+		if !c.ico.to_lower().ends_with('.ico') {
+			return error('package ico "${c.ico}" must end in .ico')
+		}
+	}
+	if c.webview2_bootstrapper != '' {
+		validate_relative_path('webview2_bootstrapper', c.webview2_bootstrapper)!
+	}
+	if c.entitlements != '' {
+		validate_relative_path('entitlements', c.entitlements)!
+	}
+	if c.universal_binary != '' {
+		validate_relative_path('universal_binary', c.universal_binary)!
+	}
+	if c.resources_dir != '' {
+		validate_relative_path('resources_dir', c.resources_dir)!
+	}
+	if c.license.contains('\n') || c.license.contains('\r') {
+		return error('package license must be a single line')
+	}
+	if c.homepage.contains('\n') || c.homepage.contains('\r') {
+		return error('package homepage must be a single line')
+	}
 }
 
 // desktop_entry returns the text of a valid Linux `.desktop` file
@@ -92,6 +168,11 @@ pub fn (c PackageConfig) validate() ! {
 // invalid configuration never produces an entry.
 pub fn (c PackageConfig) desktop_entry() !string {
 	c.validate()!
+	cat := if c.app_category.trim_space() != '' {
+		c.app_category.trim_space().trim_right(';')
+	} else {
+		'Utility'
+	}
 	mut lines := []string{}
 	lines << '[Desktop Entry]'
 	lines << 'Type=Application'
@@ -105,7 +186,10 @@ pub fn (c PackageConfig) desktop_entry() !string {
 		lines << 'Icon=${icon_name(c.icon)}'
 	}
 	lines << 'Terminal=false'
-	lines << 'Categories=Utility;'
+	lines << 'Categories=${cat};'
+	if c.mime_types.len > 0 {
+		lines << 'MimeType=${c.mime_types.join(';')};'
+	}
 	return lines.join('\n') + '\n'
 }
 
@@ -159,6 +243,12 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 	return written
 }
 
+// deb_package_name returns the Debian Policy-compliant package name
+// (`_` replaced with `-` because Debian `Package:` forbids underscores).
+pub fn (c PackageConfig) deb_package_name() string {
+	return c.name.replace('_', '-')
+}
+
 // deb_control returns the text of a Debian `DEBIAN/control`
 // file for the package. It renders `Package`, `Version`,
 // `Architecture`, `Maintainer`, and `Description` in that
@@ -171,13 +261,18 @@ pub fn (c PackageConfig) deb_control() !string {
 	c.validate()!
 	arch := if c.architecture != '' { c.architecture } else { 'amd64' }
 	mut lines := []string{}
-	lines << 'Package: ${c.name}'
+	lines << 'Package: ${c.deb_package_name()}'
 	lines << 'Version: ${c.version}'
 	lines << 'Architecture: ${arch}'
 	if c.maintainer != '' {
 		lines << 'Maintainer: ${c.maintainer}'
 	}
-	lines << 'Description: ${c.description}'
+	desc := if c.description.trim_space() != '' {
+		c.description
+	} else {
+		'${c.name} application'
+	}
+	lines << 'Description: ${desc}'
 	return lines.join('\n') + '\n'
 }
 
@@ -272,7 +367,7 @@ pub fn (e DebBuildError) code() int {
 pub fn (c PackageConfig) deb_package_file_name() !string {
 	c.validate()!
 	arch := if c.architecture != '' { c.architecture } else { 'amd64' }
-	return '${c.name}_${c.version}_${arch}.deb'
+	return '${c.deb_package_name()}_${c.version}_${arch}.deb'
 }
 
 // build_deb_package validates the configuration, materializes
@@ -301,6 +396,7 @@ pub fn (c PackageConfig) build_deb_package(source_dir string, staging_root strin
 		}
 	}
 	c.materialize_deb_staging(source_dir, staging_root)!
+	c.write_deb_extras(source_dir, staging_root)!
 	file_name := c.deb_package_file_name()!
 	parent := os.dir(staging_root.trim_right('/'))
 	os.mkdir_all(parent)!
@@ -308,7 +404,10 @@ pub fn (c PackageConfig) build_deb_package(source_dir string, staging_root strin
 	if os.exists(deb_path) {
 		os.rm(deb_path)!
 	}
-	result := os.exec([dpkg_deb, '--build', staging_root, deb_path])
+	mut result := os.exec([dpkg_deb, '--build', '--root-owner-group', staging_root, deb_path])
+	if result.exit_code != 0 && result.output.contains('root-owner-group') {
+		result = os.exec([dpkg_deb, '--build', staging_root, deb_path])
+	}
 	if result.exit_code != 0 {
 		if os.exists(deb_path) {
 			os.rm(deb_path) or {}
@@ -335,9 +434,19 @@ pub fn (c PackageConfig) build_deb_package(source_dir string, staging_root strin
 pub fn (c PackageConfig) windows_bundle_plan() ![]string {
 	c.validate()!
 	mut plan := []string{}
-	plan << windows_exe_name(c.binary)
+	exe_name := windows_exe_name(c.binary)
+	plan << exe_name
 	if c.webview2_loader != '' {
 		plan << 'WebView2Loader.dll'
+	}
+	if c.webview2_bootstrapper != '' {
+		plan << base_name(c.webview2_bootstrapper)
+	}
+	if c.ico != '' {
+		plan << base_name(c.ico)
+	}
+	if c.emit_dpi_manifest {
+		plan << '${exe_name}.manifest'
 	}
 	return plan
 }
@@ -357,12 +466,31 @@ pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir s
 	if c.webview2_loader != '' {
 		loader_src = resolve_bundle_source(source_dir, 'webview2_loader', c.webview2_loader)!
 	}
+	mut bootstrapper_src := ''
+	if c.webview2_bootstrapper != '' {
+		bootstrapper_src = resolve_bundle_source(source_dir, 'webview2_bootstrapper',
+			c.webview2_bootstrapper)!
+	}
+	mut ico_src := ''
+	if c.ico != '' {
+		ico_src = resolve_bundle_source(source_dir, 'ico', c.ico)!
+	}
+	mut dpi_xml := ''
+	if c.emit_dpi_manifest {
+		dpi_xml = c.windows_dpi_manifest()!
+	}
 	mut written := []string{}
 	for rel in plan {
 		dest := os.join_path(out_dir, rel)
 		os.mkdir_all(os.dir(dest))!
-		if rel.ends_with('.dll') {
+		if rel == 'WebView2Loader.dll' {
 			os.cp(loader_src, dest)!
+		} else if c.webview2_bootstrapper != '' && rel == base_name(c.webview2_bootstrapper) {
+			os.cp(bootstrapper_src, dest)!
+		} else if rel.ends_with('.ico') {
+			os.cp(ico_src, dest)!
+		} else if rel.ends_with('.manifest') {
+			os.write_file(dest, dpi_xml)!
 		} else {
 			os.cp(exe_src, dest)!
 			$if !windows {
@@ -370,6 +498,10 @@ pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir s
 			}
 		}
 		written << rel
+	}
+	if c.resources_dir != '' {
+		written << copy_resources_tree(source_dir, c.resources_dir, os.join_path(out_dir,
+			'resources', 'dist'), 'resources/dist')!
 	}
 	return written
 }
@@ -390,10 +522,21 @@ pub fn (c PackageConfig) macos_bundle_plan() ![]string {
 	mut plan := []string{}
 	plan << '${app}/Contents/MacOS/${c.name}'
 	plan << '${app}/Contents/Info.plist'
-	if c.icon != '' {
+	if c.icns != '' {
+		plan << '${app}/Contents/Resources/${base_name(c.icns)}'
+	} else if c.icon != '' {
 		plan << '${app}/Contents/Resources/${base_name(c.icon)}'
 	}
 	return plan
+}
+
+// effective_bundle_id returns `bundle_id` when configured, or falls back
+// to `dev.vulpi.<name>`.
+pub fn (c PackageConfig) effective_bundle_id() string {
+	if c.bundle_id.trim_space() != '' {
+		return c.bundle_id.trim_space()
+	}
+	return 'dev.vulpi.' + c.name
 }
 
 // info_plist returns the text of a valid macOS `Info.plist` for
@@ -403,6 +546,13 @@ pub fn (c PackageConfig) macos_bundle_plan() ![]string {
 // invalid configuration never produces a plist.
 pub fn (c PackageConfig) info_plist() !string {
 	c.validate()!
+	icon_file := if c.icns != '' {
+		base_name(c.icns)
+	} else if c.icon != '' {
+		base_name(c.icon)
+	} else {
+		''
+	}
 	mut lines := []string{}
 	lines << '<?xml version="1.0" encoding="UTF-8"?>'
 	lines << '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
@@ -413,14 +563,16 @@ pub fn (c PackageConfig) info_plist() !string {
 	lines << '\t<key>CFBundleExecutable</key>'
 	lines << '\t<string>${xml_escape(c.name)}</string>'
 	lines << '\t<key>CFBundleIdentifier</key>'
-	lines << '\t<string>${xml_escape('dev.vulpi.' + c.name)}</string>'
+	lines << '\t<string>${xml_escape(c.effective_bundle_id())}</string>'
 	lines << '\t<key>CFBundleShortVersionString</key>'
 	lines << '\t<string>${xml_escape(c.version)}</string>'
 	lines << '\t<key>CFBundlePackageType</key>'
 	lines << '\t<string>APPL</string>'
-	if c.icon != '' {
+	lines << '\t<key>NSHighResolutionCapable</key>'
+	lines << '\t<true/>'
+	if icon_file != '' {
 		lines << '\t<key>CFBundleIconFile</key>'
-		lines << '\t<string>${xml_escape(base_name(c.icon))}</string>'
+		lines << '\t<string>${xml_escape(icon_file)}</string>'
 	}
 	lines << '</dict>'
 	lines << '</plist>'
@@ -439,7 +591,9 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 	plan := c.macos_bundle_plan()!
 	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
 	mut icon_src := ''
-	if c.icon != '' {
+	if c.icns != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icns', c.icns)!
+	} else if c.icon != '' {
 		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
 	}
 	plist := c.info_plist()!
@@ -458,6 +612,11 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 			os.cp(icon_src, dest)!
 		}
 		written << rel
+	}
+	if c.resources_dir != '' {
+		app := '${macos_display_name(c.name)}.app'
+		written << copy_resources_tree(source_dir, c.resources_dir, os.join_path(out_dir,
+			app, 'Contents', 'Resources', 'dist'), '${app}/Contents/Resources/dist')!
 	}
 	return written
 }
@@ -655,4 +814,69 @@ fn is_dot_parts(value string) bool {
 		}
 	}
 	return true
+}
+
+// is_valid_bundle_id reports whether `id` is a safe reverse-DNS bundle identifier.
+fn is_valid_bundle_id(id string) bool {
+	if id.trim_space() == '' || !id.contains('.') {
+		return false
+	}
+	for part in id.split('.') {
+		if part == '' {
+			return false
+		}
+		for ch in part {
+			is_digit := ch >= `0` && ch <= `9`
+			is_lower := ch >= `a` && ch <= `z`
+			is_upper := ch >= `A` && ch <= `Z`
+			if !is_digit && !is_lower && !is_upper && ch != `-` && ch != `_` {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// copy_resources_tree copies frontend `dist/` files from `source_dir/rel_dir`
+// into `dest_dir` with deterministic permissions (`0o644`) and returns written
+// relative paths prefixed with `prefix`.
+fn copy_resources_tree(source_dir string, rel_dir string, dest_dir string, prefix string) ![]string {
+	src_root := os.join_path(source_dir, rel_dir)
+	if !os.is_dir(src_root) {
+		return error('bundle resources_dir "${src_root}" does not exist')
+	}
+	mut rels := []string{}
+	collect_files_rel(src_root, '', mut rels)!
+	rels.sort()
+	mut written := []string{}
+	for rel in rels {
+		src_file := os.join_path(src_root, rel)
+		dst_file := os.join_path(dest_dir, rel)
+		os.mkdir_all(os.dir(dst_file))!
+		os.cp(src_file, dst_file)!
+		$if !windows {
+			os.chmod(dst_file, 0o644) or {}
+		}
+		written << '${prefix}/${rel}'
+	}
+	return written
+}
+
+// collect_files_rel recursively collects regular file relative paths inside `base`.
+fn collect_files_rel(base string, sub string, mut out []string) ! {
+	cur := if sub == '' { base } else { os.join_path(base, sub) }
+	mut entries := os.ls(cur)!
+	entries.sort()
+	for entry in entries {
+		rel := if sub == '' { entry } else { '${sub}/${entry}' }
+		full := os.join_path(base, rel)
+		if os.is_link(full) {
+			continue
+		}
+		if os.is_dir(full) {
+			collect_files_rel(base, rel, mut out)!
+		} else if os.is_file(full) {
+			out << rel
+		}
+	}
 }

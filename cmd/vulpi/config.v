@@ -1,0 +1,293 @@
+// Project configuration parser (`vulpi.config.json` + `v.mod` fallback)
+// preserving full backward compatibility for `v.mod`-only Vulpi projects.
+module main
+
+import os
+import vulpi.capabilities
+import x.json2
+
+// VulpiBundleConfig holds optional bundle metadata from `vulpi.config.json`.
+pub struct VulpiBundleConfig {
+pub:
+	// bundle_id is the reverse-DNS application identifier (e.g. `com.example.app`).
+	bundle_id string
+	// icon is the relative path to the primary icon (`.png`, `.svg`, `.xpm`).
+	icon string
+	// icns is the relative path to a macOS `.icns` icon.
+	icns string
+	// ico is the relative path to a Windows `.ico` icon.
+	ico string
+	// architecture overrides the target package architecture (e.g. `amd64`, `arm64`).
+	architecture string
+	// maintainer is the Debian/RPM package maintainer string.
+	maintainer string
+	// category is the freedesktop `.desktop` category (default `Utility`).
+	category string
+	// mime_types lists XDG MIME types handled by the application.
+	mime_types []string
+	// license is the SPDX license identifier.
+	license string
+	// homepage is the project URL.
+	homepage string
+	// webview2_loader is a custom relative path to `WebView2Loader.dll`.
+	webview2_loader string
+	// webview2_bootstrapper is a relative path to the evergreen bootstrapper.
+	webview2_bootstrapper string
+	// entitlements is a relative path to a macOS entitlements plist.
+	entitlements string
+	// codesign_identity is the macOS/Windows code-signing identity.
+	codesign_identity string
+	// notarize_profile is the macOS `notarytool` keychain profile.
+	notarize_profile string
+	// wix_upgrade_code is the Windows WiX MSI upgrade GUID.
+	wix_upgrade_code string
+	// formats lists preferred bundle/package formats.
+	formats []string
+}
+
+// VulpiProjectConfig holds parsed `vulpi.config.json` and `v.mod` fields.
+pub struct VulpiProjectConfig {
+pub:
+	// has_config_file is true when `vulpi.config.json` was present.
+	has_config_file bool
+	// entry is the optional V entrypoint file path (e.g. `main.v` or `src-vulpi/main.v`).
+	entry string
+	// app_id is the reverse-DNS application identifier.
+	app_id string
+	// name is the configured application name.
+	name string
+	// version is the configured application version.
+	version string
+	// description is the one-line application description.
+	description string
+	// dist_dir is the frontend build output directory (e.g. `dist` or `frontend/dist`).
+	dist_dir string
+	// dev_url is the frontend dev-server URL used during `vulpi dev` HMR.
+	dev_url string
+	// frontend_build is the optional command run before `v` compile (e.g. `npm run build`).
+	frontend_build string
+	// capabilities lists granted capability identifiers.
+	capabilities []string
+	// plugins lists declared plugin names in `vulpi.config.json`.
+	plugins []string
+	// bundle holds optional bundler settings.
+	bundle VulpiBundleConfig
+}
+
+// load_project_config loads optional `vulpi.config.json` and `v.mod` from
+// `project_dir`. Projects without `vulpi.config.json` succeed with defaults.
+pub fn load_project_config(project_dir string) !VulpiProjectConfig {
+	cfg_path := os.join_path(project_dir, 'vulpi.config.json')
+	vmod_path := os.join_path(project_dir, 'v.mod')
+	vmod := os.read_file(vmod_path) or { '' }
+	vmod_caps := parse_vmod_capabilities(vmod)
+
+	if !os.is_file(cfg_path) {
+		return VulpiProjectConfig{
+			has_config_file: false
+			name:            parse_vmod_field(vmod, 'name')
+			version:         parse_vmod_field(vmod, 'version')
+			description:     parse_vmod_field(vmod, 'description')
+			capabilities:    vmod_caps
+		}
+	}
+	raw := os.read_file(cfg_path)!
+	return parse_vulpi_config_json(raw, vmod, vmod_caps)!
+}
+
+// parse_vulpi_config_json parses `raw` `vulpi.config.json` text and merges
+// `v.mod` defaults.
+pub fn parse_vulpi_config_json(raw string, vmod_content string, vmod_caps []string) !VulpiProjectConfig {
+	root_any := json2.decode[json2.Any](raw.trim_space()) or {
+		return error('invalid vulpi.config.json: ${err.msg()}')
+	}
+	root := root_any.as_map()
+
+	mut entry := cfg_str(root, 'entry')
+	mut app_id := cfg_str(root, 'app_id')
+	if app_id == '' {
+		app_id = cfg_str(root, 'id')
+	}
+	if app_id == '' {
+		app_id = cfg_str(root, 'identifier')
+	}
+	mut name := cfg_str(root, 'name')
+	mut version := cfg_str(root, 'version')
+	mut description := cfg_str(root, 'description')
+	mut dist_dir := cfg_str(root, 'distDir')
+	if dist_dir == '' {
+		dist_dir = cfg_str(root, 'dist_dir')
+	}
+	mut dev_url := cfg_str(root, 'devUrl')
+	if dev_url == '' {
+		dev_url = cfg_str(root, 'dev_url')
+	}
+	mut frontend_build := cfg_str(root, 'frontendBuild')
+	if frontend_build == '' {
+		frontend_build = cfg_str(root, 'frontend_build')
+	}
+	if frontend_build == '' {
+		frontend_build = cfg_str(root, 'buildCmd')
+	}
+
+	if app_any := root['app'] {
+		app_map := app_any.as_map()
+		if entry == '' {
+			entry = cfg_str(app_map, 'entry')
+		}
+		if app_id == '' {
+			app_id = cfg_str(app_map, 'id')
+		}
+		if name == '' {
+			name = cfg_str(app_map, 'name')
+		}
+		if version == '' {
+			version = cfg_str(app_map, 'version')
+		}
+		if description == '' {
+			description = cfg_str(app_map, 'description')
+		}
+	}
+	if build_any := root['build'] {
+		build_map := build_any.as_map()
+		if dist_dir == '' {
+			dist_dir = cfg_str(build_map, 'distDir')
+		}
+		if dist_dir == '' {
+			dist_dir = cfg_str(build_map, 'frontendDist')
+		}
+		if dev_url == '' {
+			dev_url = cfg_str(build_map, 'devUrl')
+		}
+		if frontend_build == '' {
+			frontend_build = cfg_str(build_map, 'beforeBuildCommand')
+		}
+	}
+
+	if entry != '' {
+		validate_relative_entry(entry)!
+	}
+
+	if name == '' {
+		name = parse_vmod_field(vmod_content, 'name')
+	}
+	if version == '' {
+		version = parse_vmod_field(vmod_content, 'version')
+	}
+	if description == '' {
+		description = parse_vmod_field(vmod_content, 'description')
+	}
+
+	mut caps := vmod_caps.clone()
+	if cap_any := root['capabilities'] {
+		match cap_any {
+			[]json2.Any {
+				for item in cap_any {
+					if item is string {
+						if item !in caps {
+							caps << item
+						}
+					}
+				}
+			}
+			map[string]json2.Any {
+				if manifest := capabilities.load_manifest_json(raw) {
+					pset := manifest.to_permission_set()
+					for allow in pset.allow {
+						if allow.command != '' && allow.command !in caps {
+							caps << allow.command
+						}
+					}
+				}
+			}
+			else {}
+		}
+	}
+
+	mut plugins := cfg_str_list(root, 'plugins')
+	mut b_map := map[string]json2.Any{}
+	if b_any := root['bundle'] {
+		b_map = b_any.as_map()
+	}
+	mut bundle_id := cfg_str(b_map, 'bundle_id')
+	if bundle_id == '' {
+		bundle_id = cfg_str(b_map, 'identifier')
+	}
+	if bundle_id == '' {
+		bundle_id = app_id
+	}
+	bundle_cfg := VulpiBundleConfig{
+		bundle_id:             bundle_id
+		icon:                  cfg_str(b_map, 'icon')
+		icns:                  cfg_str(b_map, 'icns')
+		ico:                   cfg_str(b_map, 'ico')
+		architecture:          cfg_str(b_map, 'architecture')
+		maintainer:            cfg_str(b_map, 'maintainer')
+		category:              cfg_str(b_map, 'category')
+		mime_types:            cfg_str_list(b_map, 'mime_types')
+		license:               cfg_str(b_map, 'license')
+		homepage:              cfg_str(b_map, 'homepage')
+		webview2_loader:       cfg_str(b_map, 'webview2_loader')
+		webview2_bootstrapper: cfg_str(b_map, 'webview2_bootstrapper')
+		entitlements:          cfg_str(b_map, 'entitlements')
+		codesign_identity:     cfg_str(b_map, 'codesign_identity')
+		notarize_profile:      cfg_str(b_map, 'notarize_profile')
+		wix_upgrade_code:      cfg_str(b_map, 'wix_upgrade_code')
+		formats:               cfg_str_list(b_map, 'formats')
+	}
+
+	return VulpiProjectConfig{
+		has_config_file: true
+		entry:           entry
+		app_id:          app_id
+		name:            name
+		version:         version
+		description:     description
+		dist_dir:        dist_dir
+		dev_url:         dev_url
+		frontend_build:  frontend_build
+		capabilities:    caps
+		plugins:         plugins
+		bundle:          bundle_cfg
+	}
+}
+
+// validate_relative_entry ensures a configured `entry` path is a clean
+// relative `.v` path without traversal segments.
+fn validate_relative_entry(entry string) ! {
+	t := entry.trim_space()
+	if t == '' || t.starts_with('/') || t.starts_with('\\') || t.contains('\\')
+		|| t.contains('\0') {
+		return error('invalid entry path in vulpi.config.json: "${entry}"')
+	}
+	if t.len >= 2 && t[1] == `:` {
+		return error('invalid entry path in vulpi.config.json: "${entry}"')
+	}
+	for seg in t.split('/') {
+		if seg == '..' || seg == '' {
+			return error('invalid entry path in vulpi.config.json: "${entry}"')
+		}
+	}
+	if !t.ends_with('.v') {
+		return error('entry path in vulpi.config.json must end with .v: "${entry}"')
+	}
+}
+
+fn cfg_str(m map[string]json2.Any, key string) string {
+	v := m[key] or { return '' }
+	return match v {
+		string { v }
+		else { '' }
+	}
+}
+
+fn cfg_str_list(m map[string]json2.Any, key string) []string {
+	v := m[key] or { return []string{} }
+	mut out := []string{}
+	for item in v.as_array() {
+		if item is string {
+			out << item
+		}
+	}
+	return out
+}

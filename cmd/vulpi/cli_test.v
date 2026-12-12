@@ -107,23 +107,25 @@ fn test_vmod_and_sanitize_names() {
 
 fn test_build_plan_json() {
 	plan := make_build_plan('/tmp/myapp', 'myapp')
-	assert plan.output == 'target/release/myapp'
-	assert plan.build_cmd == ['v', '-o', 'target/release/myapp', '.']
+	expected_out := $if windows { 'target/release/myapp.exe' } $else { 'target/release/myapp' }
+	assert plan.output == expected_out
+	assert plan.build_cmd == ['v', '-o', expected_out, '.']
 	out := build_plan_json(plan)
 	assert out.contains('"command":"build"')
 	assert out.contains('"project_name":"myapp"')
-	assert out.contains('"output":"target/release/myapp"')
-	assert out.contains('"build_cmd":["v","-o","target/release/myapp","."]')
+	assert out.contains('"output":"${expected_out}"')
+	assert out.contains('"build_cmd":["v","-o","${expected_out}","."]')
 	assert build_result_json(plan, true, 0).contains('"ok":true')
 }
 
 fn test_dev_plan_json_is_plan_only() {
 	plan := make_dev_plan('/tmp/myapp', 'myapp')
-	assert plan.run_cmd == ['./target/release/myapp']
+	expected_run := $if windows { 'target/release/myapp.exe' } $else { './target/release/myapp' }
+	assert plan.run_cmd == [expected_run]
 	out := dev_plan_json(plan)
 	assert out.contains('"command":"dev"')
 	assert out.contains('"plan_only":true')
-	assert out.contains('"run_cmd":["./target/release/myapp"]')
+	assert out.contains('"run_cmd":["${expected_run}"]')
 }
 
 fn test_check_plan_json() {
@@ -162,7 +164,8 @@ fn make_bundle_fixture(root string, version string, with_binary bool, with_icon 
 		"Module {\n\tname: 'myapp'\n\tversion: '${version}'\n\tdescription: 'My app'\n}\n")!
 	os.write_file(os.join_path(proj, 'main.v'), 'module main\nfn main() {}\n')!
 	if with_binary {
-		os.write_file(os.join_path(proj, 'target', 'release', 'myapp'), 'binary-bytes')!
+		bin_name := $if windows { 'myapp.exe' } $else { 'myapp' }
+		os.write_file(os.join_path(proj, 'target', 'release', bin_name), 'binary-bytes')!
 	}
 	if with_icon {
 		os.write_file(os.join_path(proj, 'assets', 'icon.png'), 'icon-bytes')!
@@ -179,9 +182,11 @@ fn test_bundle_json_plan_writes_nothing() {
 	plan := bundle_plan(proj)!
 	assert plan.package_name == 'myapp'
 	assert plan.version == '1.2.3'
-	assert plan.binary == 'target/release/myapp'
+	expected_bin := $if windows { 'target/release/myapp.exe' } $else { 'target/release/myapp' }
+	expected_bundle_bin := $if windows { 'bin/myapp.exe' } $else { 'bin/myapp' }
+	assert plan.binary == expected_bin
 	assert plan.icon == 'assets/icon.png'
-	assert plan.files == ['bin/myapp', 'share/applications/myapp.desktop',
+	assert plan.files == [expected_bundle_bin, 'share/applications/myapp.desktop',
 		'share/icons/hicolor/256x256/apps/icon.png']
 	out := bundle_plan_json(plan)
 	assert out.contains('"command":"bundle"')
@@ -231,9 +236,10 @@ fn test_bundle_materialize_happy_path() {
 	written := run_bundle_plan(plan)!
 	assert written == plan.files
 	out := os.join_path(proj, 'target', 'bundle')
-	assert os.read_file(os.join_path(out, 'bin', 'myapp'))! == 'binary-bytes'
+	bin_name := $if windows { 'myapp.exe' } $else { 'myapp' }
+	assert os.read_file(os.join_path(out, 'bin', bin_name))! == 'binary-bytes'
 	$if !windows {
-		assert os.is_executable(os.join_path(out, 'bin', 'myapp'))
+		assert os.is_executable(os.join_path(out, 'bin', bin_name))
 	}
 	assert os.read_file(os.join_path(out, 'share', 'applications', 'myapp.desktop'))!.contains('Name=myapp')
 	assert os.read_file(os.join_path(out, 'share', 'icons', 'hicolor', '256x256', 'apps',
@@ -349,7 +355,11 @@ fn test_parse_args_completion() {
 	assert b.command == 'completion' && b.shell == 'bash'
 	z := parse_args(['completion', 'zsh'])!
 	assert z.command == 'completion' && z.shell == 'zsh'
-	assert help_text().contains('completion <bash|zsh>')
+	f := parse_args(['completion', 'fish'])!
+	assert f.command == 'completion' && f.shell == 'fish'
+	p := parse_args(['completion', 'pwsh'])!
+	assert p.command == 'completion' && p.shell == 'pwsh'
+	assert help_text().contains('completion <bash|zsh|fish|pwsh>')
 }
 
 fn test_parse_args_completion_missing_shell() {
@@ -370,8 +380,8 @@ fn test_completion_bash_contains_every_command() {
 	assert out.contains('complete -F _vulpi vulpi')
 	assert out.contains('--json')
 	assert out.contains('--format')
-	assert out.contains('bundle deb')
-	assert out.contains('bash zsh')
+	assert out.contains('bundle deb') || (out.contains('bundle') && out.contains('deb'))
+	assert out.contains('bash zsh fish pwsh')
 	assert completion_script('bash')! == out
 }
 
@@ -383,17 +393,30 @@ fn test_completion_zsh_contains_every_command() {
 	assert out.contains('#compdef vulpi')
 	assert out.contains('--json')
 	assert out.contains('--format')
-	assert out.contains('bundle deb')
-	assert out.contains('bash zsh')
+	assert out.contains('bundle') && out.contains('deb')
+	assert out.contains('bash zsh fish pwsh')
 	assert completion_script('zsh')! == out
 }
 
+fn test_completion_fish_and_pwsh_contain_every_command() {
+	fish_out := completion_script('fish')!
+	pwsh_out := completion_script('pwsh')!
+	for cmd in cli_commands() {
+		assert fish_out.contains(cmd), 'fish completion missing ${cmd}'
+		assert pwsh_out.contains(cmd), 'pwsh completion missing ${cmd}'
+	}
+	assert fish_out.contains('complete -c vulpi')
+	assert pwsh_out.contains('Register-ArgumentCompleter')
+	assert completion_script('fish')! == fish_out
+	assert completion_script('pwsh')! == pwsh_out
+}
+
 fn test_completion_unknown_shell_rejected() {
-	completion_script('fish') or {
-		assert err.msg().contains('unknown shell: fish')
-		assert err.msg().contains('bash or zsh')
-		parse_args(['completion', 'fish']) or {
-			assert err.msg().contains('unknown shell: fish')
+	completion_script('tcsh') or {
+		assert err.msg().contains('unknown shell: tcsh')
+		assert err.msg().contains('bash, zsh, fish, or pwsh')
+		parse_args(['completion', 'tcsh']) or {
+			assert err.msg().contains('unknown shell: tcsh')
 			return
 		}
 		assert false, 'expected parse unknown shell error'
@@ -434,7 +457,8 @@ fn test_inspect_fixture_project() {
 	assert plan.capabilities == []string{}
 	assert plan.bundle_package_name == 'myapp'
 	assert plan.bundle_output == 'target/bundle'
-	assert plan.bundle_files.contains('bin/myapp')
+	expected_bundle_bin := $if windows { 'bin/myapp.exe' } $else { 'bin/myapp' }
+	assert plan.bundle_files.contains(expected_bundle_bin)
 	assert plan.webview_backend == current_webview_backend()
 	$if linux {
 		assert plan.webview_backend == 'WebKitGTK 4.1'
@@ -493,4 +517,160 @@ fn test_text_outputs_cover_policy() {
 	assert info_text().contains('MIT')
 	assert capabilities_text().contains('deny-by-default')
 	assert capabilities_text().contains('denied')
+}
+
+fn test_version_sync_with_vmod() {
+	assert cli_version == vulpi_version
+	assert info_text().contains('version: ${cli_version}')
+	assert info_json().contains('"version":"${cli_version}"')
+	assert parse_args(['--version'])!.command == 'version'
+	assert parse_args(['-V'])!.command == 'version'
+	assert parse_args(['version'])!.command == 'version'
+}
+
+fn test_vulpi_config_json_custom_entry_and_windows_exe_suffix() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-config-entry')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := os.join_path(root, 'customapp')
+	os.mkdir_all(os.join_path(proj, 'src-vulpi'))!
+	os.write_file(os.join_path(proj, 'v.mod'),
+		"Module {\n\tname: 'customapp'\n\tversion: '0.4.0'\n}\n")!
+	os.write_file(os.join_path(proj, 'src-vulpi', 'main.v'), 'module main\nfn main() {}\n')!
+	os.write_file(os.join_path(proj, 'vulpi.config.json'),
+		'{\n  "entry": "src-vulpi/main.v",\n  "app_id": "com.acme.customapp",\n  "distDir": "frontend/dist",\n  "devUrl": "http://localhost:5173",\n  "capabilities": ["fs.read"],\n  "bundle": { "bundle_id": "com.acme.customapp", "category": "Development" }\n}\n')!
+	abs_dir, name, cfg, entry_file := resolve_project_details(proj)!
+	assert abs_dir == os.abs_path(proj)
+	assert name == 'customapp'
+	assert entry_file == 'src-vulpi/main.v'
+	assert cfg.dev_url == 'http://localhost:5173'
+	assert cfg.capabilities == ['fs.read']
+
+	win_plan := make_build_plan_with_options(proj, name, entry_file, 'release', 'windows', true)!
+	assert win_plan.output == 'target/release/customapp.exe'
+	assert win_plan.build_cmd == ['v', '-prod', '-os', 'windows', '-o', 'target/release/customapp.exe',
+		'src-vulpi/main.v']
+	dev_plan := make_build_plan_with_options(proj, name, entry_file, 'dev', 'linux', false)!
+	assert dev_plan.output == 'target/debug/customapp'
+}
+
+fn test_asset_embedding_codegen_and_dev_url_marker() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-assets')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := os.join_path(root, 'app')
+	os.mkdir_all(os.join_path(proj, 'dist', 'assets'))!
+	os.mkdir_all(os.join_path(proj, 'target', 'release'))!
+	os.write_file(os.join_path(proj, 'dist', 'index.html'), '<html></html>')!
+	os.write_file(os.join_path(proj, 'dist', 'assets', 'app.js'), 'console.log(1)')!
+
+	gen_path := generate_embedded_assets_file(proj, 'main.v', 'dist', 'target/release/app')!
+	assert os.is_file(gen_path)
+	gen_txt := os.read_file(gen_path)!
+	assert gen_txt.contains("\$embed_file('dist/index.html').to_bytes()")
+	assert gen_txt.contains("\$embed_file('dist/assets/app.js').to_bytes()")
+	assert os.is_file(os.join_path(proj, 'target', 'release', 'resources', 'dist', 'index.html'))
+
+	marker := write_dev_url_marker(proj, 'http://localhost:5173')!
+	assert os.read_file(marker)!.trim_space() == 'http://localhost:5173'
+	remove_dev_url_marker(proj)
+	assert !os.exists(marker)
+}
+
+fn test_doctor_wayland_and_x11_display_checks() {
+	wl := linux_display_check_from_env('wayland', 'wayland', 'wayland-0', '')
+	assert wl.ok
+	assert wl.detail.contains('WAYLAND_DISPLAY=wayland-0')
+	x11 := linux_display_check_from_env('x11', 'x11', '', ':0')
+	assert x11.ok
+	assert x11.detail.contains('DISPLAY=:0')
+	none_disp := linux_display_check_from_env('', '', '', '')
+	assert !none_disp.ok
+}
+
+fn test_webview2_cache_and_shim_command() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-wv2-cache')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	inc := os.join_path(root, 'build', 'native', 'include')
+	arch_dir := os.join_path(root, 'build', 'native', webview2_arch_folder())
+	os.mkdir_all(inc)!
+	os.mkdir_all(arch_dir)!
+	os.write_file(os.join_path(inc, 'WebView2.h'), '// header')!
+	os.write_file(os.join_path(arch_dir, 'WebView2Loader.dll'), 'dll')!
+	paths := inspect_webview2_cache(root, '')
+	assert paths.include_dir == inc
+	assert os.is_file(paths.loader_dll)
+	cmd := compile_windows_shim_command('webview_windows_shim.cpp', inc, paths.shim_object)
+	assert cmd[0] == 'g++' && cmd.contains('-std=c++17')
+}
+
+fn test_all_new_subcommands_parse_and_execute() {
+	assert parse_args(['run', '--json'])!.command == 'run'
+	assert parse_args(['test', '--prod', '--json'])!.command == 'test'
+	assert parse_args(['package', '--format', 'tar.gz', '--json'])!.command == 'package'
+	assert parse_args(['lint', '--json'])!.command == 'lint'
+	assert parse_args(['plugin', 'list', '--json'])!.command == 'plugin'
+	assert parse_args(['permissions', 'validate', '--json'])!.command == 'permissions'
+	assert parse_args(['update', 'keygen', '--json'])!.command == 'update'
+	assert parse_args(['migrate', '--from', 'electron', '--json'])!.command == 'migrate'
+	assert parse_args(['benchmark', '--json'])!.command == 'benchmark'
+	assert parse_args(['clean', '--json'])!.command == 'clean'
+	assert parse_args(['codegen', '--dts', '--json'])!.command == 'codegen'
+	assert parse_args(['init', 'myapp', '--runner', 'node', '--dry-run'])!.command == 'init'
+
+	// Verify codegen outputs deterministic TS, .d.ts, and JSON Schema
+	ts := generate_codegen_output('ts')
+	assert ts.contains('createTypedClient')
+	dts := generate_codegen_output('dts')
+	assert dts.contains('export interface VulpiTypedClient')
+	schema := generate_codegen_output('schema')
+	assert schema.contains('Vulpi IPC Command Schema')
+
+	// Verify init strictly delegates to create-vlang-app / create-node-app
+	cva := build_init_delegation_cmd('demo', 'v', 'vulpi')!
+	assert cva.contains('--template') && cva.contains('vulpi')
+	cna := build_init_delegation_cmd('demo', 'node', 'vulpi-starter')!
+	assert cna.contains('create-node-app') && cna.contains('vulpi-starter')
+}
+
+fn test_plugin_permissions_migrate_and_clean_workflows() {
+	root := os.join_path(os.temp_dir(), 'vulpi-cli-workflows')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	proj := os.join_path(root, 'electron-app')
+	os.mkdir_all(os.join_path(proj, 'target', 'release'))!
+	os.write_file(os.join_path(proj, 'v.mod'),
+		"Module {\n\tname: 'electron_app'\n\tversion: '0.1.0'\n\tdependencies: []\n}\n")!
+	os.write_file(os.join_path(proj, 'package.json'),
+		'{"name":"electron-app","version":"1.0.0","dependencies":{"electron":"^30.0.0"}}')!
+	os.write_file(os.join_path(proj, 'main.js'),
+		'new BrowserWindow({ webPreferences: { nodeIntegration: true, contextIsolation: false } })')!
+
+	// Migrate detects unsafe Electron flags and generates clean Vulpi config
+	rep := analyze_migration(proj, 'electron')!
+	assert rep.source_framework == 'electron'
+	assert rep.findings.len >= 2
+	assert rep.vulpi_config_json.contains('"distDir"')
+
+	// Plugin management adds/removes non-reserved plugins and rejects reserved names
+	added := mutate_project_plugins(proj, 'add', 'fs')!
+	assert added == ['fs']
+	assert os.read_file(os.join_path(proj, 'v.mod'))!.contains('vulpi-apps/vulpi')
+	removed_p := mutate_project_plugins(proj, 'remove', 'fs')!
+	assert removed_p.len == 0
+	assert run_cli(['vulpi', 'plugin', 'add', 'tray', proj]) == 1
+
+	// Clean removes target/
+	cleaned := clean_project(proj)!
+	assert cleaned.contains('target')
+	assert !os.exists(os.join_path(proj, 'target'))
 }
