@@ -1,0 +1,227 @@
+// Module vulpi.bundler provides bundle planning for Vulpi.
+// It validates a package description, renders a Linux desktop
+// entry, and returns the relative files a bundle would contain.
+// It never executes an installer or writes to the filesystem.
+module bundler
+
+// PackageConfig describes an application package to bundle.
+pub struct PackageConfig {
+pub:
+	// name is the package identifier. It must start with a lowercase
+	// letter and contain only lowercase letters, digits, hyphens,
+	// and underscores, so it is safe as a desktop file basename.
+	name string
+	// version is the package version in semver-ish
+	// `MAJOR.MINOR.PATCH` form, with an optional `-prerelease` or
+	// `+build` suffix.
+	version string
+	// binary is the relative path to the built executable inside
+	// the project. It must not be absolute and must not contain a
+	// `..` traversal segment.
+	binary string
+	// icon is the optional relative path to the package icon. When
+	// set, it must not be absolute, must not contain a `..`
+	// traversal segment, and must end in `.png`, `.svg`, or `.xpm`.
+	icon string
+	// description is the optional one-line human description. It
+	// must not contain a newline, because it is rendered as the
+	// desktop entry `Comment`.
+	description string
+}
+
+// validate reports whether the package configuration is well formed.
+// It denies a bad name, a version that is not semver-ish, an empty
+// or unsafe binary path, an unsafe icon path, and a description
+// that contains a newline.
+pub fn (c PackageConfig) validate() ! {
+	if !is_valid_name(c.name) {
+		return error('package name "${c.name}" is invalid (want lowercase letter followed by lowercase letters, digits, hyphens, or underscores)')
+	}
+	if !is_semver(c.version) {
+		return error('package version "${c.version}" is not semver-ish (want MAJOR.MINOR.PATCH)')
+	}
+	validate_relative_path('binary', c.binary)!
+	if c.binary.contains(' ') {
+		return error('package binary "${c.binary}" must not contain spaces')
+	}
+	if c.icon != '' {
+		validate_relative_path('icon', c.icon)!
+		lower := c.icon.to_lower()
+		if !lower.ends_with('.png') && !lower.ends_with('.svg') && !lower.ends_with('.xpm') {
+			return error('package icon "${c.icon}" must end in .png, .svg, or .xpm')
+		}
+	}
+	if c.description.contains('\n') || c.description.contains('\r') {
+		return error('package description must be a single line')
+	}
+}
+
+// desktop_entry returns the text of a valid Linux `.desktop` file
+// for the package. The configuration is validated first, so an
+// invalid configuration never produces an entry.
+pub fn (c PackageConfig) desktop_entry() !string {
+	c.validate()!
+	mut lines := []string{}
+	lines << '[Desktop Entry]'
+	lines << 'Type=Application'
+	lines << 'Version=1.0'
+	lines << 'Name=${c.name}'
+	if c.description.trim_space() != '' {
+		lines << 'Comment=${c.description}'
+	}
+	lines << 'Exec=${base_name(c.binary)}'
+	if c.icon != '' {
+		lines << 'Icon=${icon_name(c.icon)}'
+	}
+	lines << 'Terminal=false'
+	lines << 'Categories=Utility;'
+	return lines.join('\n') + '\n'
+}
+
+// bundle_plan returns the relative destination files a bundle for
+// the package would contain, in install order. It always contains
+// the binary under `bin/` and the desktop entry under
+// `share/applications/`, and it contains the icon under
+// `share/icons/` only when an icon is configured. The
+// configuration is validated first. No files are created.
+pub fn (c PackageConfig) bundle_plan() ![]string {
+	c.validate()!
+	mut plan := []string{}
+	plan << 'bin/${base_name(c.binary)}'
+	plan << 'share/applications/${c.name}.desktop'
+	if c.icon != '' {
+		plan << 'share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
+	}
+	return plan
+}
+
+// is_valid_name reports whether `name` is a safe package name.
+fn is_valid_name(name string) bool {
+	if name == '' {
+		return false
+	}
+	for i, ch in name {
+		is_digit := ch >= `0` && ch <= `9`
+		is_lower := ch >= `a` && ch <= `z`
+		if i == 0 {
+			if !is_lower {
+				return false
+			}
+		} else if !is_lower && !is_digit && ch != `-` && ch != `_` {
+			return false
+		}
+	}
+	return true
+}
+
+// validate_relative_path denies an empty, absolute, or traversal
+// path for the field named `field`.
+fn validate_relative_path(field string, path string) ! {
+	if path.trim_space() == '' {
+		return error('package ${field} must not be empty')
+	}
+	if path.starts_with('/') || path.starts_with('~') || path.starts_with('\\') {
+		return error('package ${field} "${path}" must be a relative path')
+	}
+	if path.len >= 2 && path[1] == `:` {
+		return error('package ${field} "${path}" must be a relative path')
+	}
+	if path.contains('\\') || path.contains('\n') || path.contains('\r') {
+		return error('package ${field} "${path}" contains a forbidden character')
+	}
+	for part in path.split('/') {
+		if part == '..' {
+			return error('package ${field} "${path}" must not contain a ".." traversal segment')
+		}
+		if part == '' {
+			return error('package ${field} "${path}" must not contain an empty path segment')
+		}
+	}
+}
+
+// base_name returns the final segment of a slash-separated path.
+fn base_name(path string) string {
+	parts := path.split('/')
+	return parts[parts.len - 1]
+}
+
+// icon_name returns the desktop entry icon name for `icon`, which
+// is its basename without a known image extension.
+fn icon_name(icon string) string {
+	base := base_name(icon)
+	lower := base.to_lower()
+	for ext in ['.png', '.svg', '.xpm'] {
+		if lower.ends_with(ext) {
+			return base[..base.len - ext.len]
+		}
+	}
+	return base
+}
+
+// is_semver reports whether `version` is semver-ish.
+fn is_semver(version string) bool {
+	parse_core(version) or { return false }
+	mut core := version
+	if plus := core.index('+') {
+		if !is_dot_parts(core[plus + 1..]) {
+			return false
+		}
+		core = core[..plus]
+	}
+	if dash := core.index('-') {
+		if !is_dot_parts(core[dash + 1..]) {
+			return false
+		}
+	}
+	return true
+}
+
+// parse_core returns the numeric components of a semver-ish version.
+fn parse_core(version string) ?[]int {
+	mut core := version
+	if plus := core.index('+') {
+		core = core[..plus]
+	}
+	if dash := core.index('-') {
+		core = core[..dash]
+	}
+	parts := core.split('.')
+	if parts.len != 3 {
+		return none
+	}
+	mut numbers := []int{cap: 3}
+	for part in parts {
+		if part == '' {
+			return none
+		}
+		for ch in part {
+			if ch < `0` || ch > `9` {
+				return none
+			}
+		}
+		numbers << part.int()
+	}
+	return numbers
+}
+
+// is_dot_parts reports whether `value` is a non-empty dot-separated
+// list of alphanumeric or hyphen parts.
+fn is_dot_parts(value string) bool {
+	if value == '' {
+		return false
+	}
+	for part in value.split('.') {
+		if part == '' {
+			return false
+		}
+		for ch in part {
+			is_digit := ch >= `0` && ch <= `9`
+			is_lower := ch >= `a` && ch <= `z`
+			is_upper := ch >= `A` && ch <= `Z`
+			if !is_digit && !is_lower && !is_upper && ch != `-` {
+				return false
+			}
+		}
+	}
+	return true
+}
