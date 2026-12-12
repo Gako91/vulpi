@@ -191,6 +191,51 @@ fn test_materialize_bundle_writes_files() {
 		'my-app.png'))! == 'icon-bytes'
 }
 
+// test_materialize_bundle_without_icon covers the icon-free path:
+// exactly the binary and desktop files are written.
+fn test_materialize_bundle_without_icon() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-no-icon')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'dist', 'tool'), 'tool-bytes')!
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	written := cfg.materialize_bundle(src, out)!
+	assert written == ['bin/tool', 'share/applications/tool.desktop']
+	assert os.read_file(os.join_path(out, 'bin', 'tool'))! == 'tool-bytes'
+	assert os.is_executable(os.join_path(out, 'bin', 'tool'))
+	assert os.read_file(os.join_path(out, 'share', 'applications', 'tool.desktop'))! == cfg.desktop_entry()!
+}
+
+// test_materialize_bundle_flat_source_dir covers sources found by
+// basename directly in `source_dir` (a flat build-output dir).
+fn test_materialize_bundle_flat_source_dir() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-flat')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(src)!
+	os.write_file(os.join_path(src, 'my-app'), 'flat-binary')!
+	os.write_file(os.join_path(src, 'my-app.png'), 'flat-icon')!
+	cfg := valid_config()
+	written := cfg.materialize_bundle(src, out)!
+	assert written == cfg.bundle_plan()!
+	assert os.read_file(os.join_path(out, 'bin', 'my-app'))! == 'flat-binary'
+	assert os.read_file(os.join_path(out, 'share', 'icons', 'hicolor', '256x256', 'apps',
+		'my-app.png'))! == 'flat-icon'
+}
+
 // test_materialize_bundle_missing_binary covers the denial path:
 // a missing binary source errors and leaves no desktop file.
 fn test_materialize_bundle_missing_binary() {

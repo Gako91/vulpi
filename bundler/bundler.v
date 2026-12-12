@@ -108,16 +108,10 @@ pub fn (c PackageConfig) bundle_plan() ![]string {
 // configuration, so they cannot escape `out_dir`.
 pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) ![]string {
 	plan := c.bundle_plan()!
-	bin_src := os.join_path(source_dir, c.binary)
-	if !os.exists(bin_src) {
-		return error('bundle binary source "${bin_src}" does not exist')
-	}
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
 	mut icon_src := ''
 	if c.icon != '' {
-		icon_src = os.join_path(source_dir, c.icon)
-		if !os.exists(icon_src) {
-			return error('bundle icon source "${icon_src}" does not exist')
-		}
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
 	}
 	entry := c.desktop_entry()!
 	mut written := []string{}
@@ -135,6 +129,22 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 		written << rel
 	}
 	return written
+}
+
+// resolve_bundle_source finds a configured source file inside
+// `source_dir`: first at its configured relative path, then by
+// basename directly in `source_dir`. This lets callers pass
+// either a project tree or a flat build-output directory.
+fn resolve_bundle_source(source_dir string, field string, rel string) !string {
+	full := os.join_path(source_dir, rel)
+	if os.is_file(full) {
+		return full
+	}
+	flat := os.join_path(source_dir, base_name(rel))
+	if flat != full && os.is_file(flat) {
+		return flat
+	}
+	return error('bundle ${field} source "${full}" does not exist')
 }
 
 // is_valid_name reports whether `name` is a safe package name.
