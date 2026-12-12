@@ -2,7 +2,25 @@
 
 This native V example is an opt-in desktop background app, not a service,
 autostart entry or web-accessible IPC command. It uses existing system
-libraries only. From the repository root, in a graphical desktop session:
+libraries only. Read the [system tray guide](../../docs/system_tray.md)
+for API options, ownership, and troubleshooting.
+
+## Quick start
+
+The example uses V's short trailing-struct syntax:
+
+```v
+import vulpi.webview
+
+fn main() {
+	mut view := webview.create(title: 'Vulpi Tray', url: 'about:blank') or { panic(err) }
+	webview.run_with_tray(mut view, tooltip: 'Vulpi Tray') or { panic(err) }
+}
+```
+
+The complete [main.v](main.v) also checks platform support and releases
+its webview on tray setup errors. From the repository root, in a graphical
+desktop session:
 
 ```sh
 v run examples/tray/
@@ -18,7 +36,7 @@ as described in the Windows webview CI job; build with `v -cc gcc`.
 | macOS | NSStatusItem + NSMenu | macOS 11+ |
 | Windows | Shell_NotifyIconW | Explorer notification area |
 
-The default icon name works across all backends. Linux accepts GTK theme
+The default icon name selects the application icon on each backend. Linux accepts GTK theme
 icon names, macOS accepts SF Symbol or NSImage names, and Windows accepts
 application-x-executable, dialog-information, dialog-warning, dialog-error.
 Tooltip text on Windows is limited by NOTIFYICONDATAW. A missing or invalid
@@ -49,4 +67,5 @@ without XEmbed are not covered.
 The main application explicitly calls `webview.run_with_tray` on the
 main thread instead of the ordinary event loop. The tray is not registered
 with the IPC router; web content receives no additional native privileges.
-All new backends require platform compilation and live GUI verification.
+Live GUI verification remains pending; see [STATUS.md](../../STATUS.md)
+for recorded maturity and evidence.

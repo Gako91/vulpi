@@ -52,7 +52,9 @@ module webview
 
 import os
 
-// Config configures a WebView created by `create`.
+// Config configures a WebView created by `create`. Pass it explicitly
+// or use V trailing-struct arguments such as `create(title: 'My app')`.
+@[params]
 pub struct Config {
 pub:
 	// title is the initial window title. It may be empty.
@@ -333,7 +335,8 @@ pub fn unsupported_error(platform string) UnsupportedError {
 }
 
 // create validates `cfg`, checks for a display, and creates a WebView
-// using the platform backend.
+// using the platform backend. Use `create(title: 'My app', url: 'about:blank')`
+// or `create(Config{...})`; omitted fields retain their defaults.
 //
 // On unsupported platforms it returns UnsupportedError. On Linux with
 // no display it returns NoDisplayError before any GTK call, so it is

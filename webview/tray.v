@@ -3,6 +3,8 @@ module webview
 
 // TrayConfig configures the native status icon. It does not grant any
 // capability to web content. Only the native application can opt in.
+// It can be supplied as trailing arguments or an explicit TrayConfig.
+@[params]
 pub struct TrayConfig {
 pub:
 	// icon_name selects a GTK theme icon, macOS symbol/image, or Windows
@@ -29,6 +31,7 @@ pub fn (cfg TrayConfig) validate() ! {
 
 // run_with_tray runs an existing webview with an opt-in native tray,
 // blocking on the main thread until Quit or normal window close.
+// Use `run_with_tray(mut view, tooltip: 'My app')` or pass a TrayConfig.
 // Closing hides the window only when a usable tray is available.
 // Show restores the window; Quit closes the view. On Linux a missing
 // tray host falls back to normal close. On successful return the view

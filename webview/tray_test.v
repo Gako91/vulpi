@@ -32,21 +32,21 @@ fn closed_tray_test_view() WebView {
 			bridge_ctx: &BridgeContext{
 				router: &ipc.Router{}
 			}
-			closed: true
+			closed:     true
 		})
 	} $else $if darwin {
 		return WebView(DarwinWebView{
 			bridge_ctx: &BridgeContext{
 				router: &ipc.Router{}
 			}
-			closed: true
+			closed:     true
 		})
 	} $else $if windows {
 		return WebView(WindowsWebView{
 			bridge_ctx: &BridgeContext{
 				router: &ipc.Router{}
 			}
-			closed: true
+			closed:     true
 		})
 	} $else {
 		panic('tray test requires a desktop target')
@@ -56,7 +56,7 @@ fn closed_tray_test_view() WebView {
 fn test_tray_closed_view_fails_without_native_calls() {
 	$if linux || darwin || windows {
 		mut view := closed_tray_test_view()
-		run_with_tray(mut view, TrayConfig{}) or {
+		run_with_tray(mut view) or {
 			assert err is BackendError
 			return
 		}
@@ -67,10 +67,25 @@ fn test_tray_closed_view_fails_without_native_calls() {
 fn test_tray_validates_before_native_calls() {
 	$if linux || darwin || windows {
 		mut view := closed_tray_test_view()
-		run_with_tray(mut view, TrayConfig{ icon_name: '' }) or {
+		run_with_tray(mut view, icon_name: '') or {
 			assert err is InvalidConfigError
 			return
 		}
 		assert false, 'expected InvalidConfigError before backend access'
+	}
+}
+
+// test_tray_explicit_config_is_still_accepted covers existing callers.
+fn test_tray_explicit_config_is_still_accepted() {
+	$if linux || darwin || windows {
+		mut view := closed_tray_test_view()
+		cfg := TrayConfig{
+			tooltip: 'Explicit config'
+		}
+		run_with_tray(mut view, cfg) or {
+			assert err is BackendError
+			return
+		}
+		assert false, 'expected BackendError on a closed view'
 	}
 }

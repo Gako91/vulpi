@@ -6,13 +6,8 @@ import vulpi.webview
 
 fn main() {
 	platform.require(.tray) or { panic(err) }
-	mut view := webview.create(webview.Config{
-		title: 'Vulpi Tray Example'
-		url:   'about:blank'
-	}) or { panic(err) }
-	webview.run_with_tray(mut view, webview.TrayConfig{
-		tooltip: 'Vulpi Tray Example'
-	}) or {
+	mut view := webview.create(title: 'Vulpi Tray', url: 'about:blank') or { panic(err) }
+	webview.run_with_tray(mut view, tooltip: 'Vulpi Tray') or {
 		$if linux {
 			if mut view is webview.LinuxWebView {
 				view.close()
