@@ -1,6 +1,7 @@
+---
 name: Release
 
-on:
+"on":
   push:
     tags:
       - "v*"
@@ -20,9 +21,7 @@ concurrency:
 
 env:
   VJOBS: "1"
-  V_PIN: "60dc7622e6bc12996707172281b0e2dc8ee8445a"
-  VC_PIN: "caf995ea5694ba9f2a044972e3b74388576bde8c"
-  TCC_WIN_PIN: "c2f1eaf22973877b336b8064271d725aa15a420a"
+  V_PIN: "60dc7622e6bc12996707172281b0e2dc8ee8445a" # DevSkim: ignore DS173237
 
 jobs:
   verify:
@@ -362,7 +361,15 @@ jobs:
               set -eu
               apk add --no-cache gcc musl-dev binutils file jq >/dev/null
               mkdir -p /tmp/objs
-              CFLAGS="-D_GNU_SOURCE -std=gnu11 -O2 -w -Wno-incompatible-pointer-types -fwrapv -Wno-int-conversion -DUSE_MMAP=1 -DUSE_MUNMAP=1 -DHANDLE_FORK=1 -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 -DALL_INTERIOR_POINTERS=1 -DV_GCBOEHM_NATIVE -I$V_ROOT/thirdparty/libgc/include -I$V_ROOT/thirdparty/stdatomic/nix -I$V_ROOT/thirdparty/mbedtls/library -I$V_ROOT/thirdparty/mbedtls/include -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include/everest -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include/everest/kremlib"
+              CFLAGS="-D_GNU_SOURCE -std=gnu11 -O2 -w -Wno-incompatible-pointer-types"
+              CFLAGS="$CFLAGS -fwrapv -Wno-int-conversion -DUSE_MMAP=1 -DUSE_MUNMAP=1"
+              CFLAGS="$CFLAGS -DHANDLE_FORK=1 -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1"
+              CFLAGS="$CFLAGS -DGC_BUILTIN_ATOMIC=1 -DALL_INTERIOR_POINTERS=1 -DV_GCBOEHM_NATIVE"
+              CFLAGS="$CFLAGS -I$V_ROOT/thirdparty/libgc/include -I$V_ROOT/thirdparty/stdatomic/nix"
+              CFLAGS="$CFLAGS -I$V_ROOT/thirdparty/mbedtls/library -I$V_ROOT/thirdparty/mbedtls/include"
+              CFLAGS="$CFLAGS -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include"
+              CFLAGS="$CFLAGS -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include/everest"
+              CFLAGS="$CFLAGS -I$V_ROOT/thirdparty/mbedtls/3rdparty/everest/include/everest/kremlib"
               for f in \
                 "$V_ROOT/thirdparty/libgc/gc.c" \
                 "$V_ROOT/vlib/builtin/gc_boehm_helpers.c" \
@@ -374,7 +381,7 @@ jobs:
                 "$V_ROOT/thirdparty/mbedtls/3rdparty/everest/library/everest.c" \
                 "$V_ROOT/thirdparty/mbedtls/3rdparty/everest/library/x25519.c" \
                 "$V_ROOT/thirdparty/mbedtls/3rdparty/everest/library/Hacl_Curve25519_joined.c"; do
-                obj="/tmp/objs/$(basename "$f" .c)_$(printf "%s" "$f" | md5sum | cut -c1-8).o"
+                obj="/tmp/objs/$(basename "$f" .c)_$(printf "%s" "$f" | sha256sum | cut -c1-8).o"
                 gcc $CFLAGS -c "$f" -o "$obj"
               done
               gcc $CFLAGS /work/vulpi.c /tmp/objs/*.o -o /work/stage/vulpi -ldl -lpthread -lm
@@ -541,7 +548,7 @@ jobs:
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
           V_PIN: ${{ env.V_PIN }}
-          REPO_URL: https://github.com/${{ github.repository }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd dist
@@ -566,7 +573,7 @@ jobs:
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
-          python3 - "$TAG" "$VERSION" "$V_PIN" "$REPO_URL" "${archives[@]}" <<'PY'
+          python3 - "$TAG" "$VERSION" "$V_PIN" "$GITHUB_REPO" "${archives[@]}" <<'PY'
           import hashlib
           import json
           import sys
@@ -574,7 +581,8 @@ jobs:
           from datetime import datetime, timezone
           from pathlib import Path
 
-          tag, version, v_pin, repo_url, *archives = sys.argv[1:]
+          tag, version, v_pin, github_repo, *archives = sys.argv[1:]
+          repo_url = "https://github.com/" + github_repo
           sbom_name = f"vulpi-{tag}-sbom.cdx.json"
 
           components = []
@@ -602,7 +610,7 @@ jobs:
               })
 
           sbom = {
-              "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+              "$schema": "https://cyclonedx.org/schema/bom-1.5.schema.json",
               "bomFormat": "CycloneDX",
               "specVersion": "1.5",
               "serialNumber": f"urn:uuid:{uuid.uuid4()}",
