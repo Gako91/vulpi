@@ -1,0 +1,8 @@
+{
+  "name": "vulpi-danger-checks",
+  "private": true,
+  "description": "Fork-safe Danger.js PR policy checks for vulpi-apps repositories",
+  "dependencies": {
+    "danger": "14.1.0"
+  }
+}

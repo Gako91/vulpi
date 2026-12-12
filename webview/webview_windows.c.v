@@ -4,43 +4,66 @@
 // real C++/COM implementation lives in webview_windows_shim.cpp and
 // is precompiled to webview_windows_shim.o by CI before any V build
 // (ADR 0007 step 0 verdict: prebuilt C++ object + `-cc gcc`, never
-// tcc). The WebView2 SDK is pinned Microsoft.Web.WebView2
-// 1.0.4370.26, fetched in CI (SHA-256 recorded in ci.yml) under
-// thirdparty/webview2/1.0.4370.26/ with Microsoft's LICENSE.txt kept
-// beside it; no SDK file is vendored into git. See webview.v for the
-// documented FFI boundary.
+// tcc).
 module webview
 
 $if windows {
 	#flag windows @VMODROOT/webview_windows_shim.o
 	#flag windows -lstdc++
-	// No WebView2LoaderStatic.lib: it is MSVC-ABI only and cannot link
-	// under mingw. The shim loads WebView2Loader.dll dynamically;
-	// applications must ship that DLL beside the executable.
 	#flag windows -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lshell32 -lversion -lshlwapi -ladvapi32
 	#include "@VMODROOT/webview_windows_shim.h"
 
-	// vulpi_wv2_create builds the Win32 window and synchronously
-	// creates the WebView2 controller via a nested message pump with
-	// timeout_ms. It returns an opaque handle or nil; on failure
-	// out_hresult carries the failing HRESULT.
-	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, debug int, callback voidptr, ctx voidptr, timeout_ms int, out_hresult &int) voidptr
+	// vulpi_wv2_init_dispatcher initializes the message-only dispatcher HWND.
+	fn C.vulpi_wv2_init_dispatcher()
 
-	// vulpi_wv2_destroy closes the controller/window and releases the handle. Nil-safe.
+	// vulpi_wv2_scheme_reply completes a WebResourceRequested event synchronously.
+	fn C.vulpi_wv2_scheme_reply(req_ctx voidptr, status int, reason &char, mime_type &char, csp &char, body voidptr, body_len int)
+
+	// vulpi_wv2_create builds the Win32 window and WebView2 controller.
+	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, debug int, visible int, exit_on_last int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &int) voidptr
+
+	// vulpi_wv2_destroy closes the controller/window and releases the handle.
 	fn C.vulpi_wv2_destroy(handle voidptr)
 
 	// vulpi_wv2_navigate loads `url` (UTF-8, copied synchronously).
 	fn C.vulpi_wv2_navigate(handle voidptr, url &char)
 
+	// vulpi_wv2_load_html loads raw UTF-8 HTML via NavigateToString.
+	fn C.vulpi_wv2_load_html(handle voidptr, html &char)
+
 	// vulpi_wv2_eval evaluates `script` (UTF-8) fire-and-forget via ExecuteScript.
 	fn C.vulpi_wv2_eval(handle voidptr, script &char)
 
+	// vulpi_wv2_eval_result evaluates `script` and invokes `cb` with result/error.
+	fn C.vulpi_wv2_eval_result(handle voidptr, script &char, cb voidptr, eval_id u64)
+
 	// vulpi_wv2_set_title sets the window title (UTF-8, copied).
 	fn C.vulpi_wv2_set_title(handle voidptr, title &char)
+
+	// vulpi_wv2_show shows the window and WebView2 controller.
+	fn C.vulpi_wv2_show(handle voidptr)
+
+	// vulpi_wv2_hide hides the window and WebView2 controller.
+	fn C.vulpi_wv2_hide(handle voidptr)
+
+	// vulpi_wv2_focus focuses the window.
+	fn C.vulpi_wv2_focus(handle voidptr)
 
 	// vulpi_wv2_is_closed reports the handle closed flag (1/0).
 	fn C.vulpi_wv2_is_closed(handle voidptr) int
 
 	// vulpi_wv2_run runs the Win32 message loop until close.
 	fn C.vulpi_wv2_run(handle voidptr)
+
+	// vulpi_wv2_menu_set installs or clears the Win32 menu bar.
+	fn C.vulpi_wv2_menu_set(handle voidptr, entries voidptr, count int) int
+
+	// vulpi_wv2_menu_popup queues a Win32 context menu at the pointer.
+	fn C.vulpi_wv2_menu_popup(handle voidptr, entries voidptr, count int) int
+
+	// vulpi_wv2_run_tray runs the native tray loop; 0 means setup failed.
+	fn C.vulpi_wv2_run_tray(handle voidptr, icon_name &char, tooltip &char) int
+
+	// vulpi_wv2_dispatch_main posts `cb(data)` to the main-thread message loop.
+	fn C.vulpi_wv2_dispatch_main(cb voidptr, data voidptr)
 }

@@ -24,6 +24,18 @@ pub:
 	height int = 600
 	// resizable reports whether the user may resize the window.
 	resizable bool = true
+	// frameless requests a borderless window without OS chrome.
+	frameless bool
+	// transparent requests a transparent window surface where supported.
+	transparent bool
+	// always_on_top keeps the window above standard windows.
+	always_on_top bool
+	// fullscreen opens the window in fullscreen mode.
+	fullscreen bool
+	// custom_titlebar indicates the frontend renders its own titlebar.
+	custom_titlebar bool
+	// parent_id optionally links this window to a modal parent window id.
+	parent_id int
 }
 
 // validate returns an error when the configuration is unusable.
@@ -37,6 +49,9 @@ pub fn (c WindowConfig) validate() ! {
 	if c.height <= 0 {
 		return error('vulpi.window: height must be positive, got ${c.height}')
 	}
+	if c.parent_id < 0 {
+		return error('vulpi.window: parent_id must be non-negative, got ${c.parent_id}')
+	}
 }
 
 // Window is a pure-logic window. Its state changes only through the
@@ -48,6 +63,16 @@ pub mut:
 	config WindowConfig
 	// state is the current state of the window.
 	state WindowState = .created
+	// minimized reports whether the window is minimized.
+	minimized bool
+	// maximized reports whether the window is maximized.
+	maximized bool
+	// focused reports whether the window currently has focus.
+	focused bool
+	// fullscreen reports whether the window is in fullscreen mode.
+	fullscreen bool
+	// always_on_top reports whether the window is pinned above others.
+	always_on_top bool
 }
 
 // new_window creates a window in the `.created` state from `config`.
@@ -55,8 +80,10 @@ pub mut:
 pub fn new_window(config WindowConfig) !Window {
 	config.validate()!
 	return Window{
-		config: config
-		state:  .created
+		config:        config
+		state:         .created
+		fullscreen:    config.fullscreen
+		always_on_top: config.always_on_top
 	}
 }
 
@@ -117,10 +144,9 @@ pub fn (mut w Window) resize(width int, height int) ! {
 		return error('vulpi.window: height must be positive, got ${height}')
 	}
 	w.config = WindowConfig{
-		title:     w.config.title
-		width:     width
-		height:    height
-		resizable: w.config.resizable
+		...w.config
+		width:  width
+		height: height
 	}
 }
 
@@ -134,9 +160,60 @@ pub fn (mut w Window) set_title(title string) ! {
 		return error('vulpi.window: title must not be empty')
 	}
 	w.config = WindowConfig{
-		title:     title
-		width:     w.config.width
-		height:    w.config.height
-		resizable: w.config.resizable
+		...w.config
+		title: title
 	}
+}
+
+// minimize marks a non-closed window as minimized and unfocused.
+pub fn (mut w Window) minimize() ! {
+	if w.state == .closed {
+		return error('vulpi.window: minimize from closed is invalid')
+	}
+	w.minimized = true
+	w.maximized = false
+	w.focused = false
+}
+
+// maximize marks a non-closed window as maximized.
+pub fn (mut w Window) maximize() ! {
+	if w.state == .closed {
+		return error('vulpi.window: maximize from closed is invalid')
+	}
+	w.maximized = true
+	w.minimized = false
+}
+
+// restore clears minimized and maximized flags on a non-closed window.
+pub fn (mut w Window) restore() ! {
+	if w.state == .closed {
+		return error('vulpi.window: restore from closed is invalid')
+	}
+	w.minimized = false
+	w.maximized = false
+}
+
+// focus marks a non-closed window as focused and restores it if minimized.
+pub fn (mut w Window) focus() ! {
+	if w.state == .closed {
+		return error('vulpi.window: focus from closed is invalid')
+	}
+	w.minimized = false
+	w.focused = true
+}
+
+// set_fullscreen toggles fullscreen state on a non-closed window.
+pub fn (mut w Window) set_fullscreen(enabled bool) ! {
+	if w.state == .closed {
+		return error('vulpi.window: set_fullscreen from closed is invalid')
+	}
+	w.fullscreen = enabled
+}
+
+// set_always_on_top toggles always-on-top pinning on a non-closed window.
+pub fn (mut w Window) set_always_on_top(enabled bool) ! {
+	if w.state == .closed {
+		return error('vulpi.window: set_always_on_top from closed is invalid')
+	}
+	w.always_on_top = enabled
 }

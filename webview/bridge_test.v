@@ -140,3 +140,52 @@ fn test_bridge_script_exposes_resolve_hooks() {
 	assert script.contains('_resolve: _resolve')
 	assert script.contains('return promise;')
 }
+
+// test_bridge_emit_script_matches_menu_action_convention checks JSON encoding.
+fn test_bridge_emit_script_matches_menu_action_convention() {
+	script := bridge_emit_script('menu:action', '{"id":"save"}')
+	assert script == 'window.__vulpi__ && window.__vulpi__.emit("menu:action", "{\\"id\\":\\"save\\"}");'
+}
+
+// test_bridge_rejects_oversized_payload_before_json_decode checks max_payload_bytes.
+fn test_bridge_rejects_oversized_payload_before_json_decode() {
+	router, perms := granted_router()
+	oversized := '{"id":"1","command":"echo","payload":"' + 'a'.repeat(128) + '"}'
+	outcome := handle_bridge_message_with_limits(oversized, router, perms, 'main',
+		'', 64)
+	assert !outcome.ok
+	assert outcome.id == ''
+	assert outcome.error_msg.contains('exceeds max_payload_bytes')
+}
+
+// test_handle_bridge_context_message_enforces_per_message_origin verifies origin check.
+fn test_handle_bridge_context_message_enforces_per_message_origin() {
+	mut router, mut perms := granted_router()
+	perms.grant(capabilities.Capability{
+		window:  'main'
+		command: 'echo'
+		scopes:  ['vulpi://app']
+	})
+	ctx := &BridgeContext{
+		view:                   unsafe { voidptr(1) }
+		router:                 &router
+		perms:                  perms
+		window:                 'main'
+		origin:                 'vulpi://app'
+		enabled:                true
+		max_payload_bytes:      4096
+		allow_subframe_origins: ['https://trusted-iframe.example']
+	}
+	ok_script := handle_bridge_context_message(ctx, '{"id":"10","command":"echo","payload":"hi"}',
+		'vulpi://app')
+	assert ok_script.contains('_resolve("10", "echo:hi")')
+
+	denied_script := handle_bridge_context_message(ctx, '{"id":"11","command":"echo","payload":"hi"}',
+		'https://evil.example')
+	assert denied_script.contains('_reject("11"')
+	assert denied_script.contains('origin')
+
+	subframe_script := handle_bridge_context_message(ctx, '{"id":"12","command":"echo","payload":"hi"}',
+		'https://trusted-iframe.example')
+	assert subframe_script.contains('_reject("12"') // perms scope only grants vulpi://app unless also scoped
+}

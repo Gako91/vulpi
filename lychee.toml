@@ -1,0 +1,13 @@
+# Link checking rules for vulpi-apps/vulpi documentation.
+exclude = [
+  '^https://vulpi\.dev(?:/.*)?$',
+  '^https://api\.nuget\.org/v3-flatcontainer/microsoft\.web\.webview2/\$',
+]
+
+timeout = 30
+max_retries = 5
+retry_wait_time = 10
+
+[hosts."github.com"]
+concurrency = 1
+request_interval = "1s"

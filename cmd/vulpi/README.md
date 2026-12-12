@@ -1,8 +1,9 @@
 # cmd/vulpi
 
-Entry point for the `vulpi` command, written in pure V. The `doctor`, `build`, `dev`, and `check` commands execute external
-programs via `os.exec` argument arrays (never shell strings); `info`,
-`capabilities`, and `help` print static framework information.
+Entry point for the `vulpi` command, written in pure V. The `doctor`,
+`build`, `dev`, and `check` commands execute external programs via `os.exec`
+argument arrays (never shell strings); `info`, `capabilities`, and `help` print
+static framework information.
 
 ## Build
 
