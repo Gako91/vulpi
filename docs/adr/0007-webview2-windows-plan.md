@@ -58,8 +58,12 @@ unchanged bridge script. `bridge.v` and the wire format stay untouched.
 
 Fetch the pinned official `Microsoft.Web.WebView2` NuGet package in a
 setup or CI step (exact version plus SHA-256), extract under
-`vulpi/webview/thirdparty/webview2/<version>/`, and prefer
-`WebView2LoaderStatic.lib` so no loader DLL ships beside the exe. The
+`vulpi/webview/thirdparty/webview2/<version>/`. Revision after the
+first windows-2022 CI run: `WebView2LoaderStatic.lib` is MSVC-ABI only
+(MSVC-mangled STL symbols, duplicate IID definitions) and cannot link
+under mingw, so the shim loads `CreateCoreWebView2EnvironmentWithOptions`
+dynamically from `WebView2Loader.dll`, which applications must ship
+beside the executable. The
 SDK is redistributable under Microsoft's WebView2 SDK license, not MIT;
 keep Microsoft's license file with any vendored copy and never relicense
 it under Vulpi's MIT license.

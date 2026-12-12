@@ -246,6 +246,54 @@ struct EnvironmentHandler final : ICoreWebView2CreateCoreWebView2EnvironmentComp
 
 const wchar_t kWindowClass[] = L"VulpiWebView2Window";
 
+// WebView2LoaderStatic.lib is built for the MSVC ABI and cannot link
+// under mingw (MSVC-mangled STL symbols, duplicate IID definitions).
+// Load CreateCoreWebView2EnvironmentWithOptions dynamically from
+// WebView2Loader.dll instead: it searches beside the executable
+// first, then the current directory, then the default DLL search
+// path. Applications must ship WebView2Loader.dll beside the exe.
+using CreateEnvFn = HRESULT(STDAPICALLTYPE *)(
+    PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
+
+CreateEnvFn load_create_env(HRESULT *out_hr) {
+    static CreateEnvFn fn = nullptr;
+    static HRESULT cached_hr = S_OK;
+    if (fn != nullptr || cached_hr != S_OK) {
+        if (out_hr != nullptr) *out_hr = cached_hr;
+        return fn;
+    }
+    HMODULE mod = nullptr;
+    wchar_t exe_dir[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        for (DWORD i = n; i > 0; --i) {
+            if (exe_dir[i - 1] == L'\\' || exe_dir[i - 1] == L'/') {
+                exe_dir[i - 1] = L'\0';
+                break;
+            }
+        }
+        std::wstring candidate = std::wstring(exe_dir) + L"\\WebView2Loader.dll";
+        mod = LoadLibraryW(candidate.c_str());
+    }
+    if (mod == nullptr) mod = LoadLibraryW(L"WebView2Loader.dll");
+    if (mod == nullptr) {
+        cached_hr = HRESULT_FROM_WIN32(GetLastError());
+        if (out_hr != nullptr) *out_hr = cached_hr;
+        return nullptr;
+    }
+    fn = reinterpret_cast<CreateEnvFn>(
+        GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions"));
+    if (fn == nullptr) {
+        cached_hr = HRESULT_FROM_WIN32(GetLastError());
+        if (out_hr != nullptr) *out_hr = cached_hr;
+        return nullptr;
+    }
+    cached_hr = S_OK;
+    if (out_hr != nullptr) *out_hr = S_OK;
+    return fn;
+}
+
 } // namespace
 
 extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
@@ -288,8 +336,16 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
+    HRESULT load_hr = S_OK;
+    CreateEnvFn create_env = load_create_env(&load_hr);
+    if (create_env == nullptr) {
+        if (out_hresult != nullptr) *out_hresult = static_cast<long>(load_hr);
+        DestroyWindow(hwnd);
+        delete handle;
+        return nullptr;
+    }
     auto *env_handler = new EnvironmentHandler(handle, hwnd);
-    hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, nullptr, nullptr, env_handler);
+    hr = create_env(nullptr, nullptr, nullptr, env_handler);
     env_handler->Release();
     if (FAILED(hr)) {
         if (out_hresult != nullptr) *out_hresult = static_cast<long>(hr);

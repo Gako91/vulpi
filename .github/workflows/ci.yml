@@ -94,6 +94,9 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'vulpi-bridge-probe.exe'
           & v -cc gcc -o $out examples/bridge-probe/
           if ($LASTEXITCODE -ne 0) { throw 'bridge-probe build failed' }
+          # The shim loads WebView2Loader.dll beside the exe at runtime.
+          $dll = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
+          Copy-Item $dll (Join-Path $env:RUNNER_TEMP 'WebView2Loader.dll')
   compile:
     name: compile (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

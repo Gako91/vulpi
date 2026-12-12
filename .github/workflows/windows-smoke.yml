@@ -1,0 +1,75 @@
+name: Windows runtime smoke
+# Manual only: runs the real bridge-probe GUI on a windows-2022 runner
+# (ADR 0007 Tier 3). Not part of push CI because it needs a live
+# WebView2 runtime and a window station; the runner provides both,
+# but this stays opt-in until it proves stable.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-smoke:
+    name: windows runtime smoke (windows-2022)
+    runs-on: windows-2022
+    env:
+      VJOBS: '1'
+      WEBVIEW2_VERSION: '1.0.4370.26'
+      WEBVIEW2_NUPKG_SHA256: '1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version: 'master'
+          check-latest: true
+          stable: false
+      - name: Fetch pinned WebView2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:WEBVIEW2_VERSION
+          $dest = "vulpi/webview/thirdparty/webview2/$ver"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.web.webview2.$ver.nupkg"
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg" -OutFile $nupkg
+          $hash = (Get-FileHash $nupkg -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:WEBVIEW2_NUPKG_SHA256) { throw "WebView2 nupkg SHA-256 mismatch: $hash" }
+          $zip = Join-Path $env:RUNNER_TEMP "webview2.$ver.zip"
+          Copy-Item $nupkg $zip
+          Expand-Archive $zip -DestinationPath $dest -Force
+          if (-not (Test-Path (Join-Path $dest 'build/native/include/WebView2.h'))) { throw 'WebView2.h missing after extract' }
+      - name: Precompile WebView2 shim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inc = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
+          & g++ -std=c++17 -c vulpi/webview/webview_windows_shim.cpp -o vulpi/webview/webview_windows_shim.o -I $inc
+          if ($LASTEXITCODE -ne 0) { throw 'g++ shim precompile failed' }
+      - name: Build bridge-probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'vulpi-bridge-probe.exe'
+          & v -cc gcc -o $out examples/bridge-probe/
+          if ($LASTEXITCODE -ne 0) { throw 'bridge-probe build failed' }
+          $dll = "vulpi/webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
+          Copy-Item $dll (Join-Path $env:RUNNER_TEMP 'WebView2Loader.dll')
+          echo "PROBE_EXE=$out" >> $env:GITHUB_ENV
+      - name: Run bridge-probe (60s budget)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # probe writes /tmp/vulpi-bridge-probe.json (C:\tmp on Windows)
+          New-Item -ItemType Directory -Force 'C:\tmp' | Out-Null
+          $result = 'C:\tmp\vulpi-bridge-probe.json'
+          if (Test-Path $result) { Remove-Item $result }
+          $p = Start-Process -FilePath $env:PROBE_EXE -PassThru -WorkingDirectory (Get-Location)
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Get-Date) -lt $deadline -and -not (Test-Path $result)) { Start-Sleep -Seconds 2 }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          if (-not (Test-Path $result)) { throw 'bridge-probe produced no result file in 60s' }
+          $json = Get-Content $result -Raw
+          Write-Host "probe result: $json"
+          $data = $json | ConvertFrom-Json
+          if (-not $data.granted -or $data.granted -like 'ERROR:*') { throw "granted os.info failed: $($data.granted)" }
+          if (-not ($data.denied -like 'DENIED:*')) { throw "deny-by-default failed: $($data.denied)" }
+          Write-Host 'windows runtime smoke: PASS'

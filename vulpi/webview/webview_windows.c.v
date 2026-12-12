@@ -14,7 +14,9 @@ module webview
 $if windows {
 	#flag windows @VMODROOT/webview_windows_shim.o
 	#flag windows -lstdc++
-	#flag windows @VMODROOT/thirdparty/webview2/1.0.4370.26/build/native/x64/WebView2LoaderStatic.lib
+	// No WebView2LoaderStatic.lib: it is MSVC-ABI only and cannot link
+	// under mingw. The shim loads WebView2Loader.dll dynamically;
+	// applications must ship that DLL beside the executable.
 	#flag windows -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lshell32 -lversion -lshlwapi -ladvapi32
 	#include "@VMODROOT/webview_windows_shim.h"
 
