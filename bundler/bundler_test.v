@@ -281,6 +281,134 @@ fn test_materialize_bundle_rejects_invalid_config() {
 	assert false, 'expected invalid config to be denied'
 }
 
+// windows_config returns a well-formed Windows package configuration.
+fn windows_config() PackageConfig {
+	return PackageConfig{
+		name:            'my-app'
+		version:         '1.2.3'
+		binary:          'build/my-app'
+		webview2_loader: 'assets/WebView2Loader.dll'
+	}
+}
+
+// test_windows_bundle_plan_with_loader covers the loader plan.
+fn test_windows_bundle_plan_with_loader() {
+	plan := windows_config().windows_bundle_plan()!
+	assert plan == ['my-app.exe', 'WebView2Loader.dll']
+	for file in plan {
+		assert !file.starts_with('/')
+		assert !file.contains('..')
+		assert !file.contains('/')
+	}
+}
+
+// test_windows_bundle_plan_without_loader covers the loader-free plan.
+fn test_windows_bundle_plan_without_loader() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool.exe'
+	}
+	plan := cfg.windows_bundle_plan()!
+	assert plan == ['tool.exe']
+}
+
+// test_validate_rejects_invalid_webview2_loader covers loader path denial.
+fn test_validate_rejects_invalid_webview2_loader() {
+	for loader in ['/tmp/WebView2Loader.dll', '../WebView2Loader.dll', 'assets/../WebView2Loader.dll',
+		'~/WebView2Loader.dll', 'C:\\WebView2Loader.dll', 'assets\\WebView2Loader.dll'] {
+		cfg := PackageConfig{
+			name:            'app'
+			version:         '1.0.0'
+			binary:          'app'
+			webview2_loader: loader
+		}
+		cfg.validate() or {
+			cfg.windows_bundle_plan() or { continue }
+			assert false, 'expected invalid loader "${loader}" to be denied by windows plan'
+		}
+		assert false, 'expected loader "${loader}" to be denied'
+	}
+}
+
+// test_materialize_windows_bundle_copies_files covers the happy path:
+// exe copied byte-for-byte to the bundle root and the loader copied
+// as WebView2Loader.dll beside it.
+fn test_materialize_windows_bundle_copies_files() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-windows-happy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'deps'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'exe-bytes')!
+	os.write_file(os.join_path(src, 'deps', 'custom-loader.dll'), 'loader-bytes')!
+	cfg := PackageConfig{
+		name:            'my-app'
+		version:         '1.2.3'
+		binary:          'build/my-app'
+		webview2_loader: 'deps/custom-loader.dll'
+	}
+	written := cfg.materialize_windows_bundle(src, out)!
+	assert written == ['my-app.exe', 'WebView2Loader.dll']
+	assert written == cfg.windows_bundle_plan()!
+	exe_out := os.join_path(out, 'my-app.exe')
+	assert os.read_file(exe_out)! == 'exe-bytes'
+	$if !windows {
+		assert os.is_executable(exe_out)
+	}
+	assert os.read_file(os.join_path(out, 'WebView2Loader.dll'))! == 'loader-bytes'
+}
+
+// test_materialize_windows_bundle_without_loader covers the loader-free
+// path: exactly the exe is written.
+fn test_materialize_windows_bundle_without_loader() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-windows-no-loader')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'dist', 'tool.exe'), 'tool-bytes')!
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool.exe'
+	}
+	written := cfg.materialize_windows_bundle(src, out)!
+	assert written == ['tool.exe']
+	assert os.read_file(os.join_path(out, 'tool.exe'))! == 'tool-bytes'
+	assert !os.exists(os.join_path(out, 'WebView2Loader.dll'))
+}
+
+// test_materialize_windows_bundle_missing_loader covers the denial
+// path: a missing loader errors and writes nothing.
+fn test_materialize_windows_bundle_missing_loader() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-windows-missing-loader')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'exe-bytes')!
+	cfg := windows_config()
+	cfg.materialize_windows_bundle(src, out) or {
+		assert err.msg().contains('does not exist')
+		assert !os.exists(os.join_path(out, 'my-app.exe'))
+		assert !os.exists(os.join_path(out, 'WebView2Loader.dll'))
+		assert !os.exists(out)
+		return
+	}
+	assert false, 'expected missing loader to be denied'
+}
+
 // test_bundle_plan_rejects_invalid_config covers validation
 // being applied before planning.
 fn test_bundle_plan_rejects_invalid_config() {

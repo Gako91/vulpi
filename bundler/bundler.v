@@ -1,8 +1,8 @@
-// Module vulpi.bundler provides bundle planning and Linux
-// bundle materialization for Vulpi. It validates a package
-// description, renders a Linux desktop entry, returns the
-// relative files a bundle contains, and can copy those files
-// into an output directory. It never executes an installer.
+// Module vulpi.bundler provides bundle planning and Linux and
+// Windows bundle materialization for Vulpi. It validates a
+// package description, renders a Linux desktop entry, returns
+// the relative files a bundle contains, and can copy those
+// files into an output directory. It never executes an installer.
 module bundler
 
 import os
@@ -30,6 +30,12 @@ pub:
 	// must not contain a newline, because it is rendered as the
 	// desktop entry `Comment`.
 	description string
+	// webview2_loader is the optional relative path to a
+	// WebView2 loader DLL. When set, it must not be absolute and
+	// must not contain a `..` traversal segment. It is only used
+	// by the Windows bundle, where it is copied as
+	// `WebView2Loader.dll` beside the executable.
+	webview2_loader string
 }
 
 // validate reports whether the package configuration is well formed.
@@ -56,6 +62,9 @@ pub fn (c PackageConfig) validate() ! {
 	}
 	if c.description.contains('\n') || c.description.contains('\r') {
 		return error('package description must be a single line')
+	}
+	if c.webview2_loader != '' {
+		validate_relative_path('webview2_loader', c.webview2_loader)!
 	}
 }
 
@@ -129,6 +138,66 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 		written << rel
 	}
 	return written
+}
+
+// windows_bundle_plan returns the relative destination files a
+// Windows bundle for the package would contain, in install
+// order. It always contains the executable as `<base>.exe` at
+// the bundle root, where `<base>` is the binary basename without
+// any `.exe` suffix, and it contains `WebView2Loader.dll` at
+// the bundle root only when a WebView2 loader is configured.
+// The configuration is validated first. No files are created.
+pub fn (c PackageConfig) windows_bundle_plan() ![]string {
+	c.validate()!
+	mut plan := []string{}
+	plan << windows_exe_name(c.binary)
+	if c.webview2_loader != '' {
+		plan << 'WebView2Loader.dll'
+	}
+	return plan
+}
+
+// materialize_windows_bundle writes the Windows bundle into
+// `out_dir`, copying the executable and, when configured, the
+// WebView2 loader from `source_dir`. It returns the written
+// relative paths in Windows bundle plan order. The executable
+// and loader sources must exist before any file is written, so
+// a missing source never leaves a partial bundle that looks
+// complete. Destination paths come only from the validated
+// configuration, so they cannot escape `out_dir`.
+pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir string) ![]string {
+	plan := c.windows_bundle_plan()!
+	exe_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut loader_src := ''
+	if c.webview2_loader != '' {
+		loader_src = resolve_bundle_source(source_dir, 'webview2_loader', c.webview2_loader)!
+	}
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel.ends_with('.dll') {
+			os.cp(loader_src, dest)!
+		} else {
+			os.cp(exe_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		}
+		written << rel
+	}
+	return written
+}
+
+// windows_exe_name returns the Windows executable file name for
+// `binary`: its basename with any `.exe` suffix removed, plus
+// `.exe`.
+fn windows_exe_name(binary string) string {
+	base := base_name(binary)
+	if base.to_lower().ends_with('.exe') {
+		return base[..base.len - 4] + '.exe'
+	}
+	return base + '.exe'
 }
 
 // resolve_bundle_source finds a configured source file inside
