@@ -1,7 +1,8 @@
-// Module vulpi.bundler provides bundle planning and Linux
-// bundle materialization for Vulpi. It validates a package
-// description, renders a Linux desktop entry, returns the
-// relative files a bundle contains, and can copy those files
+// Module vulpi.bundler provides bundle planning and Linux,
+// Windows, and macOS bundle materialization for Vulpi. It
+// validates a package description, renders a Linux desktop
+// entry, a Debian control file, and a macOS Info.plist, returns
+// the relative files a bundle contains, and can copy those files
 // into an output directory. It never executes an installer.
 module bundler
 
@@ -30,6 +31,22 @@ pub:
 	// must not contain a newline, because it is rendered as the
 	// desktop entry `Comment`.
 	description string
+	// webview2_loader is the optional relative path to a
+	// WebView2 loader DLL. When set, it must not be absolute and
+	// must not contain a `..` traversal segment. It is only used
+	// by the Windows bundle, where it is copied as
+	// `WebView2Loader.dll` beside the executable.
+	webview2_loader string
+	// architecture is the optional Debian architecture for the
+	// package, such as `amd64` or `arm64`. When empty, the Debian
+	// control file defaults it to `amd64`. It must be a single
+	// token with no whitespace.
+	architecture string
+	// maintainer is the optional Debian maintainer for the
+	// package, such as `Jane Doe <jane@example.com>`. When set,
+	// it is rendered in the Debian control file; it must be a
+	// single line.
+	maintainer string
 }
 
 // validate reports whether the package configuration is well formed.
@@ -56,6 +73,15 @@ pub fn (c PackageConfig) validate() ! {
 	}
 	if c.description.contains('\n') || c.description.contains('\r') {
 		return error('package description must be a single line')
+	}
+	if c.webview2_loader != '' {
+		validate_relative_path('webview2_loader', c.webview2_loader)!
+	}
+	if c.architecture != '' && !is_valid_architecture(c.architecture) {
+		return error('package architecture "${c.architecture}" is invalid (want a single token of lowercase letters, digits, and hyphens)')
+	}
+	if c.maintainer.contains('\n') || c.maintainer.contains('\r') {
+		return error('package maintainer must be a single line')
 	}
 }
 
@@ -131,6 +157,261 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 	return written
 }
 
+// deb_control returns the text of a Debian `DEBIAN/control`
+// file for the package. It renders `Package`, `Version`,
+// `Architecture`, `Maintainer`, and `Description` in that
+// order. `Architecture` is the configured architecture, or
+// `amd64` when none is configured. `Maintainer` is rendered
+// only when a maintainer is configured. The configuration is
+// validated first, so an invalid configuration never produces
+// a control file.
+pub fn (c PackageConfig) deb_control() !string {
+	c.validate()!
+	arch := if c.architecture != '' { c.architecture } else { 'amd64' }
+	mut lines := []string{}
+	lines << 'Package: ${c.name}'
+	lines << 'Version: ${c.version}'
+	lines << 'Architecture: ${arch}'
+	if c.maintainer != '' {
+		lines << 'Maintainer: ${c.maintainer}'
+	}
+	lines << 'Description: ${c.description}'
+	return lines.join('\n') + '\n'
+}
+
+// deb_stage_plan returns the relative destination files a
+// Debian staging tree for the package would contain, in install
+// order. It always contains the binary as `usr/bin/<name>`,
+// the desktop entry as `usr/share/applications/<name>.desktop`,
+// and the control file as `DEBIAN/control`, and it contains
+// the icon as `usr/share/icons/hicolor/256x256/apps/<iconbase>`
+// only when an icon is configured, where `<name>` is the
+// package name and `<iconbase>` is the icon basename. The
+// configuration is validated first. No files are created.
+pub fn (c PackageConfig) deb_stage_plan() ![]string {
+	c.validate()!
+	mut plan := []string{}
+	plan << 'usr/bin/${c.name}'
+	plan << 'usr/share/applications/${c.name}.desktop'
+	if c.icon != '' {
+		plan << 'usr/share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
+	}
+	plan << 'DEBIAN/control'
+	return plan
+}
+
+// materialize_deb_staging writes a Debian staging tree into
+// `out_dir`, copying the binary and, when configured, the icon
+// from `source_dir` and writing the desktop entry and the
+// `DEBIAN/control` file. It returns the written relative paths
+// in Debian stage plan order. The binary and icon sources must
+// exist before any file is written, and the desktop entry and
+// control file are rendered before any write, so a missing
+// source never leaves a partial staging tree that looks
+// complete. The copied binary is made executable. Destination
+// paths come only from the validated configuration, so they
+// cannot escape `out_dir`.
+//
+// This stages a `.deb` layout only: it does NOT invoke
+// `dpkg-deb` and does NOT produce or claim a built `.deb`
+// file. Building a `.deb` from this staging tree is a separate
+// step that this function never performs.
+pub fn (c PackageConfig) materialize_deb_staging(source_dir string, out_dir string) ![]string {
+	plan := c.deb_stage_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	entry := c.desktop_entry()!
+	control := c.deb_control()!
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel == 'DEBIAN/control' {
+			os.write_file(dest, control)!
+		} else if rel.ends_with('.desktop') {
+			os.write_file(dest, entry)!
+		} else if rel.starts_with('usr/bin/') {
+			os.cp(bin_src, dest)!
+			os.chmod(dest, 0o755)!
+		} else {
+			os.cp(icon_src, dest)!
+		}
+		written << rel
+	}
+	return written
+}
+
+// windows_bundle_plan returns the relative destination files a
+// Windows bundle for the package would contain, in install
+// order. It always contains the executable as `<base>.exe` at
+// the bundle root, where `<base>` is the binary basename without
+// any `.exe` suffix, and it contains `WebView2Loader.dll` at
+// the bundle root only when a WebView2 loader is configured.
+// The configuration is validated first. No files are created.
+pub fn (c PackageConfig) windows_bundle_plan() ![]string {
+	c.validate()!
+	mut plan := []string{}
+	plan << windows_exe_name(c.binary)
+	if c.webview2_loader != '' {
+		plan << 'WebView2Loader.dll'
+	}
+	return plan
+}
+
+// materialize_windows_bundle writes the Windows bundle into
+// `out_dir`, copying the executable and, when configured, the
+// WebView2 loader from `source_dir`. It returns the written
+// relative paths in Windows bundle plan order. The executable
+// and loader sources must exist before any file is written, so
+// a missing source never leaves a partial bundle that looks
+// complete. Destination paths come only from the validated
+// configuration, so they cannot escape `out_dir`.
+pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir string) ![]string {
+	plan := c.windows_bundle_plan()!
+	exe_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut loader_src := ''
+	if c.webview2_loader != '' {
+		loader_src = resolve_bundle_source(source_dir, 'webview2_loader', c.webview2_loader)!
+	}
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel.ends_with('.dll') {
+			os.cp(loader_src, dest)!
+		} else {
+			os.cp(exe_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		}
+		written << rel
+	}
+	return written
+}
+
+// macos_bundle_plan returns the relative destination files a
+// macOS `.app` bundle for the package would contain, in install
+// order. It always contains the executable as
+// `<Name>.app/Contents/MacOS/<name>` and the property list as
+// `<Name>.app/Contents/Info.plist`, where `<Name>` is the
+// package name with its first letter uppercased and `<name>` is
+// the package name as-is, and it contains the icon as
+// `<Name>.app/Contents/Resources/<iconbase>` only when an icon
+// is configured. The configuration is validated first. No files
+// are created.
+pub fn (c PackageConfig) macos_bundle_plan() ![]string {
+	c.validate()!
+	app := '${macos_display_name(c.name)}.app'
+	mut plan := []string{}
+	plan << '${app}/Contents/MacOS/${c.name}'
+	plan << '${app}/Contents/Info.plist'
+	if c.icon != '' {
+		plan << '${app}/Contents/Resources/${base_name(c.icon)}'
+	}
+	return plan
+}
+
+// info_plist returns the text of a valid macOS `Info.plist` for
+// the package. All rendered values are XML-escaped. The
+// `CFBundleIconFile` entry is present only when an icon is
+// configured. The configuration is validated first, so an
+// invalid configuration never produces a plist.
+pub fn (c PackageConfig) info_plist() !string {
+	c.validate()!
+	mut lines := []string{}
+	lines << '<?xml version="1.0" encoding="UTF-8"?>'
+	lines << '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+	lines << '<plist version="1.0">'
+	lines << '<dict>'
+	lines << '\t<key>CFBundleName</key>'
+	lines << '\t<string>${xml_escape(macos_display_name(c.name))}</string>'
+	lines << '\t<key>CFBundleExecutable</key>'
+	lines << '\t<string>${xml_escape(c.name)}</string>'
+	lines << '\t<key>CFBundleIdentifier</key>'
+	lines << '\t<string>${xml_escape('dev.vulpi.' + c.name)}</string>'
+	lines << '\t<key>CFBundleShortVersionString</key>'
+	lines << '\t<string>${xml_escape(c.version)}</string>'
+	lines << '\t<key>CFBundlePackageType</key>'
+	lines << '\t<string>APPL</string>'
+	if c.icon != '' {
+		lines << '\t<key>CFBundleIconFile</key>'
+		lines << '\t<string>${xml_escape(base_name(c.icon))}</string>'
+	}
+	lines << '</dict>'
+	lines << '</plist>'
+	return lines.join('\n') + '\n'
+}
+
+// materialize_macos_bundle writes the macOS `.app` bundle into
+// `out_dir`, copying the binary and, when configured, the icon
+// from `source_dir` and writing the Info.plist. It returns the
+// written relative paths in macOS bundle plan order. The binary
+// and icon sources must exist before any file is written, so a
+// missing source never leaves a partial bundle that looks
+// complete. Destination paths come only from the validated
+// configuration, so they cannot escape `out_dir`.
+pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir string) ![]string {
+	plan := c.macos_bundle_plan()!
+	bin_src := resolve_bundle_source(source_dir, 'binary', c.binary)!
+	mut icon_src := ''
+	if c.icon != '' {
+		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
+	}
+	plist := c.info_plist()!
+	mut written := []string{}
+	for rel in plan {
+		dest := os.join_path(out_dir, rel)
+		os.mkdir_all(os.dir(dest))!
+		if rel.ends_with('/Info.plist') {
+			os.write_file(dest, plist)!
+		} else if rel.contains('/Contents/MacOS/') {
+			os.cp(bin_src, dest)!
+			$if !windows {
+				os.chmod(dest, 0o755)!
+			}
+		} else {
+			os.cp(icon_src, dest)!
+		}
+		written << rel
+	}
+	return written
+}
+
+// macos_display_name returns `name` with its first letter
+// uppercased. The name is validated before this is called, so
+// it starts with a lowercase ASCII letter.
+fn macos_display_name(name string) string {
+	if name == '' {
+		return name
+	}
+	return name[..1].to_upper() + name[1..]
+}
+
+// xml_escape escapes a value for use in XML text content.
+fn xml_escape(value string) string {
+	mut escaped := value.replace('&', '&amp;')
+	escaped = escaped.replace('<', '&lt;')
+	escaped = escaped.replace('>', '&gt;')
+	escaped = escaped.replace('"', '&quot;')
+	escaped = escaped.replace("'", '&apos;')
+	return escaped
+}
+
+// windows_exe_name returns the Windows executable file name for
+// `binary`: its basename with any `.exe` suffix removed, plus
+// `.exe`.
+fn windows_exe_name(binary string) string {
+	base := base_name(binary)
+	if base.to_lower().ends_with('.exe') {
+		return base[..base.len - 4] + '.exe'
+	}
+	return base + '.exe'
+}
+
 // resolve_bundle_source finds a configured source file inside
 // `source_dir`: first at its configured relative path, then by
 // basename directly in `source_dir`. This lets callers pass
@@ -160,6 +441,23 @@ fn is_valid_name(name string) bool {
 				return false
 			}
 		} else if !is_lower && !is_digit && ch != `-` && ch != `_` {
+			return false
+		}
+	}
+	return true
+}
+
+// is_valid_architecture reports whether `architecture` is a
+// single Debian architecture token: lowercase letters, digits,
+// and hyphens, starting with a lowercase letter or digit.
+fn is_valid_architecture(architecture string) bool {
+	if architecture == '' {
+		return false
+	}
+	for ch in architecture {
+		is_digit := ch >= `0` && ch <= `9`
+		is_lower := ch >= `a` && ch <= `z`
+		if !is_lower && !is_digit && ch != `-` {
 			return false
 		}
 	}

@@ -281,6 +281,433 @@ fn test_materialize_bundle_rejects_invalid_config() {
 	assert false, 'expected invalid config to be denied'
 }
 
+// windows_config returns a well-formed Windows package configuration.
+fn windows_config() PackageConfig {
+	return PackageConfig{
+		name:            'my-app'
+		version:         '1.2.3'
+		binary:          'build/my-app'
+		webview2_loader: 'assets/WebView2Loader.dll'
+	}
+}
+
+// test_windows_bundle_plan_with_loader covers the loader plan.
+fn test_windows_bundle_plan_with_loader() {
+	plan := windows_config().windows_bundle_plan()!
+	assert plan == ['my-app.exe', 'WebView2Loader.dll']
+	for file in plan {
+		assert !file.starts_with('/')
+		assert !file.contains('..')
+		assert !file.contains('/')
+	}
+}
+
+// test_windows_bundle_plan_without_loader covers the loader-free plan.
+fn test_windows_bundle_plan_without_loader() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool.exe'
+	}
+	plan := cfg.windows_bundle_plan()!
+	assert plan == ['tool.exe']
+}
+
+// test_validate_rejects_invalid_webview2_loader covers loader path denial.
+fn test_validate_rejects_invalid_webview2_loader() {
+	for loader in ['/tmp/WebView2Loader.dll', '../WebView2Loader.dll', 'assets/../WebView2Loader.dll',
+		'~/WebView2Loader.dll', 'C:\\WebView2Loader.dll', 'assets\\WebView2Loader.dll'] {
+		cfg := PackageConfig{
+			name:            'app'
+			version:         '1.0.0'
+			binary:          'app'
+			webview2_loader: loader
+		}
+		cfg.validate() or {
+			cfg.windows_bundle_plan() or { continue }
+			assert false, 'expected invalid loader "${loader}" to be denied by windows plan'
+		}
+		assert false, 'expected loader "${loader}" to be denied'
+	}
+}
+
+// test_materialize_windows_bundle_copies_files covers the happy path:
+// exe copied byte-for-byte to the bundle root and the loader copied
+// as WebView2Loader.dll beside it.
+fn test_materialize_windows_bundle_copies_files() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-windows-happy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'deps'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'exe-bytes')!
+	os.write_file(os.join_path(src, 'deps', 'custom-loader.dll'), 'loader-bytes')!
+	cfg := PackageConfig{
+		name:            'my-app'
+		version:         '1.2.3'
+		binary:          'build/my-app'
+		webview2_loader: 'deps/custom-loader.dll'
+	}
+	written := cfg.materialize_windows_bundle(src, out)!
+	assert written == ['my-app.exe', 'WebView2Loader.dll']
+	assert written == cfg.windows_bundle_plan()!
+	exe_out := os.join_path(out, 'my-app.exe')
+	assert os.read_file(exe_out)! == 'exe-bytes'
+	$if !windows {
+		assert os.is_executable(exe_out)
+	}
+	assert os.read_file(os.join_path(out, 'WebView2Loader.dll'))! == 'loader-bytes'
+}
+
+// test_materialize_windows_bundle_without_loader covers the loader-free
+// path: exactly the exe is written.
+fn test_materialize_windows_bundle_without_loader() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-windows-no-loader')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'dist', 'tool.exe'), 'tool-bytes')!
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool.exe'
+	}
+	written := cfg.materialize_windows_bundle(src, out)!
+	assert written == ['tool.exe']
+	assert os.read_file(os.join_path(out, 'tool.exe'))! == 'tool-bytes'
+	assert !os.exists(os.join_path(out, 'WebView2Loader.dll'))
+}
+
+// test_materialize_windows_bundle_missing_loader covers the denial
+// path: a missing loader errors and writes nothing.
+fn test_materialize_windows_bundle_missing_loader() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-windows-missing-loader')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'exe-bytes')!
+	cfg := windows_config()
+	cfg.materialize_windows_bundle(src, out) or {
+		assert err.msg().contains('does not exist')
+		assert !os.exists(os.join_path(out, 'my-app.exe'))
+		assert !os.exists(os.join_path(out, 'WebView2Loader.dll'))
+		assert !os.exists(out)
+		return
+	}
+	assert false, 'expected missing loader to be denied'
+}
+
+// test_macos_bundle_plan_with_icon covers the icon plan shape.
+fn test_macos_bundle_plan_with_icon() {
+	plan := valid_config().macos_bundle_plan()!
+	assert plan == ['My-app.app/Contents/MacOS/my-app', 'My-app.app/Contents/Info.plist',
+		'My-app.app/Contents/Resources/my-app.png']
+	for file in plan {
+		assert !file.starts_with('/')
+		assert !file.contains('..')
+	}
+}
+
+// test_macos_bundle_plan_without_icon covers the icon-free plan.
+fn test_macos_bundle_plan_without_icon() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	plan := cfg.macos_bundle_plan()!
+	assert plan == ['Tool.app/Contents/MacOS/tool', 'Tool.app/Contents/Info.plist']
+}
+
+// test_info_plist_contents covers plist generation.
+fn test_info_plist_contents() {
+	plist := valid_config().info_plist()!
+	assert plist.starts_with('<?xml version="1.0" encoding="UTF-8"?>\n')
+	assert plist.contains('<plist version="1.0">')
+	assert plist.contains('<key>CFBundleName</key>')
+	assert plist.contains('<string>My-app</string>')
+	assert plist.contains('<key>CFBundleExecutable</key>')
+	assert plist.contains('<string>my-app</string>')
+	assert plist.contains('<key>CFBundleIdentifier</key>')
+	assert plist.contains('<string>dev.vulpi.my-app</string>')
+	assert plist.contains('<key>CFBundleShortVersionString</key>')
+	assert plist.contains('<string>1.2.3</string>')
+	assert plist.contains('<key>CFBundlePackageType</key>')
+	assert plist.contains('<string>APPL</string>')
+	assert plist.contains('<key>CFBundleIconFile</key>')
+	assert plist.contains('<string>my-app.png</string>')
+	assert plist.ends_with('</plist>\n')
+}
+
+// test_info_plist_without_icon covers icon omission in the plist.
+fn test_info_plist_without_icon() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	plist := cfg.info_plist()!
+	assert !plist.contains('CFBundleIconFile')
+	assert plist.contains('<string>Tool</string>')
+	assert plist.contains('<string>dev.vulpi.tool</string>')
+}
+
+// test_info_plist_escapes_values covers XML escaping: the icon
+// basename is the one plist value a valid config can make
+// contain markup characters.
+fn test_info_plist_escapes_values() {
+	cfg := PackageConfig{
+		name:    'app'
+		version: '1.0.0'
+		binary:  'app'
+		icon:    'assets/a&<b>.png'
+	}
+	plist := cfg.info_plist()!
+	assert plist.contains('<string>a&amp;&lt;b&gt;.png</string>')
+	assert !plist.contains('<string>a&<b>.png</string>')
+}
+
+// test_materialize_macos_bundle_writes_files covers the happy
+// path: binary copied byte-for-byte into Contents/MacOS and made
+// executable, Info.plist written, icon copied into Resources.
+fn test_materialize_macos_bundle_writes_files() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-macos-happy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'binary-bytes')!
+	os.write_file(os.join_path(src, 'assets', 'my-app.png'), 'icon-bytes')!
+	cfg := valid_config()
+	written := cfg.materialize_macos_bundle(src, out)!
+	assert written == cfg.macos_bundle_plan()!
+	bin_out := os.join_path(out, 'My-app.app', 'Contents', 'MacOS', 'my-app')
+	assert os.read_file(bin_out)! == 'binary-bytes'
+	$if !windows {
+		assert os.is_executable(bin_out)
+	}
+	plist := os.read_file(os.join_path(out, 'My-app.app', 'Contents', 'Info.plist'))!
+	assert plist == cfg.info_plist()!
+	assert os.read_file(os.join_path(out, 'My-app.app', 'Contents', 'Resources', 'my-app.png'))! == 'icon-bytes'
+}
+
+// test_materialize_macos_bundle_without_icon covers the icon-free
+// path: exactly the binary and Info.plist are written.
+fn test_materialize_macos_bundle_without_icon() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-macos-no-icon')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'dist', 'tool'), 'tool-bytes')!
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	written := cfg.materialize_macos_bundle(src, out)!
+	assert written == ['Tool.app/Contents/MacOS/tool', 'Tool.app/Contents/Info.plist']
+	assert os.read_file(os.join_path(out, 'Tool.app', 'Contents', 'MacOS', 'tool'))! == 'tool-bytes'
+	assert !os.exists(os.join_path(out, 'Tool.app', 'Contents', 'Resources'))
+}
+
+// test_materialize_macos_bundle_missing_binary covers the denial
+// path: a missing binary errors and writes nothing.
+fn test_materialize_macos_bundle_missing_binary() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-macos-missing')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(src)!
+	cfg := valid_config()
+	cfg.materialize_macos_bundle(src, out) or {
+		assert err.msg().contains('does not exist')
+		assert !os.exists(os.join_path(out, 'My-app.app', 'Contents', 'Info.plist'))
+		assert !os.exists(out)
+		return
+	}
+	assert false, 'expected missing binary to be denied'
+}
+
+// test_deb_control_contents covers control rendering with a
+// configured architecture and maintainer.
+fn test_deb_control_contents() {
+	cfg := PackageConfig{
+		name:         'my-app'
+		version:      '1.2.3'
+		binary:       'build/my-app'
+		description:  'My test application'
+		architecture: 'arm64'
+		maintainer:   'Jane Doe <jane@example.com>'
+	}
+	control := cfg.deb_control()!
+	assert control == 'Package: my-app\nVersion: 1.2.3\nArchitecture: arm64\nMaintainer: Jane Doe <jane@example.com>\nDescription: My test application\n'
+}
+
+// test_deb_control_defaults covers the `amd64` default when no
+// architecture is set and omission of `Maintainer` when unset.
+fn test_deb_control_defaults() {
+	control := valid_config().deb_control()!
+	assert control == 'Package: my-app\nVersion: 1.2.3\nArchitecture: amd64\nDescription: My test application\n'
+	assert !control.contains('Maintainer:')
+}
+
+// test_validate_rejects_bad_deb_fields covers architecture and
+// maintainer denial.
+fn test_validate_rejects_bad_deb_fields() {
+	for arch in ['AMD64', 'amd 64', 'amd_64', 'amd/64', 'amd64\n'] {
+		cfg := PackageConfig{
+			name:         'app'
+			version:      '1.0.0'
+			binary:       'app'
+			architecture: arch
+		}
+		cfg.validate() or { continue }
+		assert false, 'expected architecture "${arch}" to be denied'
+	}
+	PackageConfig{
+		name:       'app'
+		version:    '1.0.0'
+		binary:     'app'
+		maintainer: 'Jane\nDoe'
+	}.validate() or {
+		assert err.msg().contains('maintainer')
+		return
+	}
+	assert false, 'expected multiline maintainer to be denied'
+}
+
+// test_deb_stage_plan_with_icon covers the staged file list.
+fn test_deb_stage_plan_with_icon() {
+	plan := valid_config().deb_stage_plan()!
+	assert plan == ['usr/bin/my-app', 'usr/share/applications/my-app.desktop',
+		'usr/share/icons/hicolor/256x256/apps/my-app.png', 'DEBIAN/control']
+	for file in plan {
+		assert !file.starts_with('/')
+		assert !file.contains('..')
+	}
+}
+
+// test_deb_stage_plan_without_icon covers the icon-free plan.
+fn test_deb_stage_plan_without_icon() {
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	plan := cfg.deb_stage_plan()!
+	assert plan == ['usr/bin/tool', 'usr/share/applications/tool.desktop', 'DEBIAN/control']
+}
+
+// test_materialize_deb_staging_writes_files covers the happy
+// path: binary copied byte-for-byte under `usr/bin` and made
+// executable, desktop entry and control written, icon copied.
+// This stages a layout only; no `.deb` file is produced.
+fn test_materialize_deb_staging_writes_files() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-deb-happy')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'build'))!
+	os.mkdir_all(os.join_path(src, 'assets'))!
+	os.write_file(os.join_path(src, 'build', 'my-app'), 'binary-bytes')!
+	os.write_file(os.join_path(src, 'assets', 'my-app.png'), 'icon-bytes')!
+	cfg := PackageConfig{
+		name:        'my-app'
+		version:     '1.2.3'
+		binary:      'build/my-app'
+		icon:        'assets/my-app.png'
+		description: 'My test application'
+		maintainer:  'Jane Doe <jane@example.com>'
+	}
+	written := cfg.materialize_deb_staging(src, out)!
+	assert written == cfg.deb_stage_plan()!
+	bin_out := os.join_path(out, 'usr', 'bin', 'my-app')
+	assert os.read_file(bin_out)! == 'binary-bytes'
+	$if !windows {
+		assert os.is_executable(bin_out)
+	}
+	desktop := os.read_file(os.join_path(out, 'usr', 'share', 'applications', 'my-app.desktop'))!
+	assert desktop == cfg.desktop_entry()!
+	assert os.read_file(os.join_path(out, 'usr', 'share', 'icons', 'hicolor', '256x256',
+		'apps', 'my-app.png'))! == 'icon-bytes'
+	control := os.read_file(os.join_path(out, 'DEBIAN', 'control'))!
+	assert control == cfg.deb_control()!
+	assert control.contains('Maintainer: Jane Doe <jane@example.com>\n')
+	assert !os.exists(os.join_path(out, 'my-app.deb'))
+}
+
+// test_materialize_deb_staging_without_icon covers the icon-free
+// path: exactly the binary, desktop, and control files are written.
+fn test_materialize_deb_staging_without_icon() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-deb-no-icon')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(os.join_path(src, 'dist'))!
+	os.write_file(os.join_path(src, 'dist', 'tool'), 'tool-bytes')!
+	cfg := PackageConfig{
+		name:    'tool'
+		version: '2.0.0'
+		binary:  'dist/tool'
+	}
+	written := cfg.materialize_deb_staging(src, out)!
+	assert written == ['usr/bin/tool', 'usr/share/applications/tool.desktop', 'DEBIAN/control']
+	assert os.read_file(os.join_path(out, 'usr', 'bin', 'tool'))! == 'tool-bytes'
+	assert os.read_file(os.join_path(out, 'DEBIAN', 'control'))! == cfg.deb_control()!
+	assert !os.exists(os.join_path(out, 'usr', 'share', 'icons'))
+}
+
+// test_materialize_deb_staging_missing_binary covers the denial
+// path: a missing binary errors and writes nothing.
+fn test_materialize_deb_staging_missing_binary() {
+	root := os.join_path(os.temp_dir(), 'vulpi-bundler-test-deb-missing')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	out := os.join_path(root, 'out')
+	os.mkdir_all(src)!
+	cfg := valid_config()
+	cfg.materialize_deb_staging(src, out) or {
+		assert err.msg().contains('does not exist')
+		assert !os.exists(os.join_path(out, 'DEBIAN', 'control'))
+		assert !os.exists(os.join_path(out, 'usr', 'bin', 'my-app'))
+		assert !os.exists(out)
+		return
+	}
+	assert false, 'expected missing binary to be denied'
+}
+
 // test_bundle_plan_rejects_invalid_config covers validation
 // being applied before planning.
 fn test_bundle_plan_rejects_invalid_config() {
