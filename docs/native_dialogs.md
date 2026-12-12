@@ -3,7 +3,7 @@
 Use the trusted V host API from `vulpi.webview` on the main desktop UI
 thread, outside a WebView2 script-message callback:
 
-```v
+```v ignore
 import vulpi.webview
 
 fn main() {
