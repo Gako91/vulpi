@@ -26,7 +26,7 @@ fn validate_instance_id(app_id string) ! {
 			return error('single instance: empty application identifier segment')
 		}
 		for ch in part {
-			if !(ch >= `a` && ch <= `z` || ch >= `0` && ch <= `9` || ch == `_` || ch == `-`) {
+			if !((ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) || ch == `_` || ch == `-`) {
 				return error('single instance: invalid application identifier')
 			}
 		}
