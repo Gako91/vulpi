@@ -158,14 +158,14 @@ jobs:
           persist-credentials: false
           path: vulpi
 
-      - name: Setup pinned V (x86_64/Darwin via setup-v)
-        if: matrix.kind != 'windows' && matrix.arch != 'aarch64'
+      - name: Setup pinned V (Linux x86_64 / Darwin arm64 via setup-v)
+        if: matrix.kind != 'windows' && matrix.arch != 'aarch64' && matrix.target != 'darwin-x86_64'
         uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
         with:
           version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
 
-      - name: Checkout pinned V compiler source (Linux arm64 / Windows)
-        if: matrix.kind == 'windows' || matrix.arch == 'aarch64'
+      - name: Checkout pinned V compiler source (Linux arm64 / Darwin x86_64 / Windows)
+        if: matrix.kind == 'windows' || matrix.arch == 'aarch64' || matrix.target == 'darwin-x86_64'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vlang/v
@@ -173,8 +173,8 @@ jobs:
           persist-credentials: false
           path: _v_bootstrap
 
-      - name: Checkout V bootstrap C source (Linux arm64 / Windows)
-        if: matrix.kind == 'windows' || matrix.arch == 'aarch64'
+      - name: Checkout V bootstrap C source (Linux arm64 / Darwin x86_64 / Windows)
+        if: matrix.kind == 'windows' || matrix.arch == 'aarch64' || matrix.target == 'darwin-x86_64'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vlang/vc
@@ -191,15 +191,16 @@ jobs:
           persist-credentials: false
           path: _v_bootstrap/thirdparty/tcc
 
-      - name: Build pinned V compiler (Linux arm64)
-        if: matrix.arch == 'aarch64' && matrix.kind != 'windows' && matrix.kind != 'darwin'
+      - name: Build pinned V compiler (Linux arm64 / Darwin x86_64)
+        if: (matrix.arch == 'aarch64' && matrix.kind != 'windows' && matrix.kind != 'darwin') || matrix.target == 'darwin-x86_64'
         shell: bash
         run: |
           set -euo pipefail
           v_dir="${RUNNER_TEMP}/v"
           rm -rf "$v_dir"
           mv _v_bootstrap "$v_dir"
-          make -C "$v_dir" local=1 -j"$(nproc)"
+          jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+          make -C "$v_dir" local=1 -j"$jobs"
           echo "$v_dir" >> "$GITHUB_PATH"
           "${v_dir}/v" version
 
@@ -285,7 +286,7 @@ jobs:
               grep -q "x86_64" <<< "$file_out"
             fi
             otool -L "${stage}/vulpi"
-            if otool -L "${stage}/vulpi" | grep -E '/Users/runner|/home/runner|thirdparty/tcc|@rpath/libgc'; then
+            if otool -L "${stage}/vulpi" | tail -n +2 | grep -E '/Users/runner|/home/runner|thirdparty/tcc|@rpath/libgc'; then
               echo "::error::Non-portable macOS dylib linkage detected" >&2
               exit 1
             fi
