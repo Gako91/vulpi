@@ -26,8 +26,7 @@ pub fn (mut r Registry) register(cmd Command) ! {
 		return error('sidecar: invalid or duplicate command name')
 	}
 	for ch in cmd.name {
-		if !(ch >= `a` && ch <= `z` || ch >= `A` && ch <= `Z` || ch >= `0`
-			&& ch <= `9` || ch == `_` || ch == `-`) {
+		if !((ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`) || ch == `_` || ch == `-`) {
 			return error('sidecar: invalid command name')
 		}
 	}
