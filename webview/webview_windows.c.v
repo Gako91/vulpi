@@ -55,6 +55,15 @@ $if windows {
 	// vulpi_wv2_run runs the Win32 message loop until close.
 	fn C.vulpi_wv2_run(handle voidptr)
 
+	// vulpi_wv2_menu_set installs or clears the Win32 menu bar.
+	fn C.vulpi_wv2_menu_set(handle voidptr, entries voidptr, count int) int
+
+	// vulpi_wv2_menu_popup queues a Win32 context menu at the pointer.
+	fn C.vulpi_wv2_menu_popup(handle voidptr, entries voidptr, count int) int
+
+	// vulpi_wv2_run_tray runs the native tray loop; 0 means setup failed.
+	fn C.vulpi_wv2_run_tray(handle voidptr, icon_name &char, tooltip &char) int
+
 	// vulpi_wv2_dispatch_main posts `cb(data)` to the main-thread message loop.
 	fn C.vulpi_wv2_dispatch_main(cb voidptr, data voidptr)
 }
