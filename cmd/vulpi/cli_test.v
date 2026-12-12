@@ -63,6 +63,82 @@ fn test_doctor_json_escapes_and_reports() {
 	assert doctor_ok(checks) == false
 }
 
+fn test_parse_args_build_dev_check() {
+	assert parse_args(['build'])!.command == 'build'
+	assert parse_args(['build'])!.path == '.'
+	assert parse_args(['dev'])!.command == 'dev'
+	assert parse_args(['check'])!.command == 'check'
+	b := parse_args(['build', '/tmp/myapp', '--json'])!
+	assert b.command == 'build' && b.json && b.path == '/tmp/myapp'
+	d := parse_args(['--json', 'dev', 'examples/minimal'])!
+	assert d.command == 'dev' && d.json && d.path == 'examples/minimal'
+	c := parse_args(['check', '.'])!
+	assert c.command == 'check' && !c.json && c.path == '.'
+}
+
+fn test_parse_args_extra_arg_rejected() {
+	parse_args(['build', 'a', 'b']) or {
+		assert err.msg().contains('unexpected argument')
+		return
+	}
+	assert false, 'expected unexpected argument error'
+}
+
+fn test_parse_args_project_path_rejected_for_info() {
+	parse_args(['info', 'somewhere']) or {
+		assert err.msg().contains('unexpected argument')
+		return
+	}
+	assert false, 'expected unexpected argument error'
+}
+
+fn test_vmod_and_sanitize_names() {
+	assert parse_vmod_name("Module {\n\tname: 'my-app'\n\tversion: '0.1.0'\n}\n") == 'my-app'
+	assert parse_vmod_name('Module {\n\tname: "cool_app"\n}\n') == 'cool_app'
+	assert parse_vmod_name('Module {\n}\n') == ''
+	assert sanitize_project_name('my-app') == 'my_app'
+	assert sanitize_project_name('9lives') == 'app_9lives'
+	assert sanitize_project_name('') == 'app'
+	assert project_name_from("Module {\n\tname: 'vulpi.platform'\n}\n", '/tmp/x') == 'platform'
+	assert project_name_from('', '/tmp/my-app') == 'my_app'
+}
+
+fn test_build_plan_json() {
+	plan := make_build_plan('/tmp/myapp', 'myapp')
+	assert plan.output == 'target/release/myapp'
+	assert plan.build_cmd == ['v', '-o', 'target/release/myapp', '.']
+	out := build_plan_json(plan)
+	assert out.contains('"command":"build"')
+	assert out.contains('"project_name":"myapp"')
+	assert out.contains('"output":"target/release/myapp"')
+	assert out.contains('"build_cmd":["v","-o","target/release/myapp","."]')
+	assert build_result_json(plan, true, 0).contains('"ok":true')
+}
+
+fn test_dev_plan_json_is_plan_only() {
+	plan := make_dev_plan('/tmp/myapp', 'myapp')
+	assert plan.run_cmd == ['./target/release/myapp']
+	out := dev_plan_json(plan)
+	assert out.contains('"command":"dev"')
+	assert out.contains('"plan_only":true')
+	assert out.contains('"run_cmd":["./target/release/myapp"]')
+}
+
+fn test_check_plan_json() {
+	plan := make_check_plan('/tmp/myapp', 'myapp')
+	assert plan.fmt_cmd == ['v', 'fmt', '-verify', '.']
+	assert plan.test_cmd == ['v', 'test', '.']
+	out := check_plan_json(plan)
+	assert out.contains('"command":"check"')
+	assert out.contains('"fmt_cmd":["v","fmt","-verify","."]')
+	assert out.contains('"test_cmd":["v","test","."]')
+}
+
+fn test_has_main_entry() {
+	assert has_main_entry(['v.mod', 'main.v'])
+	assert !has_main_entry(['v.mod', 'app.v'])
+}
+
 fn test_text_outputs_cover_policy() {
 	assert help_text().contains('doctor')
 	assert info_text().contains('WebKitGTK 4.1')

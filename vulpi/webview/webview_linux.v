@@ -55,6 +55,10 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 				message: 'webview: webkit_web_view_new returned nil'
 			}
 		}
+		install_bridge(view) or {
+			C.gtk_widget_destroy(window)
+			return err
+		}
 		C.gtk_window_set_title(window, cfg.title.str)
 		C.gtk_window_set_default_size(window, cfg.width, cfg.height)
 		C.gtk_container_add(window, view)
@@ -71,6 +75,53 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 			}
 		}
 		return wv
+	}
+}
+
+// on_bridge_message_received is the safe no-op placeholder for the
+// native side of the JS bridge. It deliberately ignores every message.
+//
+// TODO(bridge): connect the WebKitUserContentManager
+// `script-message-received::vulpi` signal to a real handler. That
+// handler must parse the JSON `{id, command, payload}` message, run
+// the capability check for the command/window/origin, and only then
+// dispatch through the `Router` in `vulpi.ipc`. Do not invent a C
+// callback ABI here beyond a plain handler that ignores its input
+// until that wiring is designed and tested; until then, registering
+// the handler name without a connected receiver drops messages, which
+// is the same safe no-op this function documents.
+fn on_bridge_message_received() {
+}
+
+// install_bridge registers the `vulpi` script message handler on the
+// view's user content manager and injects bridge_script_source at document
+// start, so `window.__vulpi__` exists before page scripts run. It
+// returns BackendError when any native step fails. Main thread only.
+fn install_bridge(view voidptr) ! {
+	unsafe {
+		manager := C.webkit_web_view_get_user_content_manager(view)
+		if manager == nil {
+			return BackendError{
+				message: 'webview: webkit_web_view_get_user_content_manager returned nil'
+			}
+		}
+		if !C.webkit_user_content_manager_register_script_message_handler(manager,
+			bridge_handler_name.str)
+		{
+			return BackendError{
+				message: 'webview: failed to register script message handler "${bridge_handler_name}"'
+			}
+		}
+		// 0 = WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+		// 0 = WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START.
+		script := C.webkit_user_script_new(bridge_script().str, 0, 0, nil, nil)
+		if script == nil {
+			return BackendError{
+				message: 'webview: webkit_user_script_new returned nil for the bridge script'
+			}
+		}
+		C.webkit_user_content_manager_add_script(manager, script)
+		C.webkit_user_script_unref(script)
 	}
 }
 

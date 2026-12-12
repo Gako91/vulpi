@@ -1,8 +1,8 @@
 # cmd/vulpi
 
-Entry point for the `vulpi` command, written in pure V. Only the
-`doctor` command executes external programs (via `os.execute`); the
-other commands print static framework information.
+Entry point for the `vulpi` command, written in pure V. The `doctor`, `build`, `dev`, and `check` commands execute external
+programs via `os.exec` argument arrays (never shell strings); `info`,
+`capabilities`, and `help` print static framework information.
 
 ## Build
 
@@ -23,7 +23,23 @@ vulpi doctor [--json]   Check v version, pkg-config gtk+-3.0 and
 vulpi info              Framework, license, and system-webview facts.
 vulpi capabilities      Deny-by-default capability policy.
 vulpi help              Usage text (also -h / --help / no arguments).
+vulpi build [path] [--json]
+                        Validate v.mod and a main entry point in the
+                        project (default: current directory), then run
+                        `v -o target/release/<name> .` in that directory.
+                        <name> comes from v.mod, sanitized to an
+                        identifier-safe name. --json prints a result object.
+vulpi dev [path] [--json]
+                        Build as above, then run ./target/release/<name>.
+                        --json prints the plan only and does not build
+                        or run the binary (no GUI is started).
+vulpi check [path] [--json]
+                        Run `v fmt -verify .` then `v test .` in the
+                        project. --json prints a result object after the run.
 ```
+
+Missing project directories, missing `v.mod`, and missing main entry
+points (`main.v` or a `.v` file declaring `fn main`) fail with exit 1.
 
 Unknown commands or flags exit with code 2 and print usage to stderr.
 

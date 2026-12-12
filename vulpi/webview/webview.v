@@ -22,6 +22,28 @@
 //     webkit_web_view_load_uri, webkit_web_view_evaluate_javascript).
 //   - Errors: backends never abort on a missing display or a failed
 //     native call. They return a typed error (see below) instead.
+//
+// JS bridge (see bridge_script_source):
+//   - Injected at document start, it defines `window.__vulpi__` with
+//     `invoke(command, args)`, `listen(event, callback)`, and
+//     `emit(event, payload)`. `invoke` posts one JSON message through
+//     `window.webkit.messageHandlers.vulpi`, the WebKitGTK script
+//     message handler registered by the Linux backend.
+//   - Wire format: every message is a JSON object
+//     `{"id": "...", "command": "...", "payload": "..."}`. The `id`
+//     correlates a response with its request, `command` names the
+//     native handler, and `payload` is the string payload. This matches
+//     `vulpi.ipc.Message` (`id` / `command` / `payload`).
+//   - Native side: the `Router` in `vulpi.ipc` is the native
+//     dispatcher. It is not wired to the WebKitGTK signal yet (see the
+//     TODO in webview_linux.v), so posted messages are currently
+//     dropped by a safe no-op instead of reaching native code.
+//   - Capability gate: when dispatch is wired, the native handler
+//     must check the caller's capability (for example
+//     `vulpi.capabilities.PermissionSet.check` for the message
+//     `command`, window, and origin) before calling
+//     `Router.dispatch`. A message whose capability check fails must
+//     never be dispatched; the bridge itself grants no capability.
 module webview
 
 import os
@@ -39,6 +61,98 @@ pub:
 	url string
 	// debug enables developer tooling where the backend supports it.
 	debug bool
+}
+
+// bridge_script_source is the JavaScript injected at document start by the
+// Linux backend. It defines `window.__vulpi__`:
+//
+//   - `invoke(command, args)` builds a message
+//     `{"id": "...", "command": "...", "payload": "..."}`, posts its
+//     JSON text through `window.webkit.messageHandlers.vulpi`, and
+//     returns the generated `id`. A non-string `args` value is encoded
+//     with `JSON.stringify`; a string `args` is used as the payload
+//     unchanged. It throws when the handler is unavailable.
+//   - `listen(event, callback)` registers a local listener and returns
+//     a cleanup function that removes exactly that registration.
+//   - `emit(event, payload)` is a local stub: it synchronously calls
+//     the listeners registered for `event` and returns how many ran.
+//     Native-to-JS event delivery is not wired yet.
+//
+// The script never evaluates arbitrary code: it contains no dynamic
+// code execution and only posts the fixed-shape JSON message above.
+// Native dispatch (the `Router` in `vulpi.ipc`) must be gated by a
+// capability check before any command runs; see the module docs.
+pub const bridge_script_source = '(function () {
+  "use strict";
+  if (window.__vulpi__) {
+    return;
+  }
+  var nextId = 0;
+  var listeners = Object.create(null);
+  function invoke(command, args) {
+    if (typeof command !== "string" || command.length === 0) {
+      throw new TypeError("vulpi: invoke requires a non-empty command string");
+    }
+    nextId += 1;
+    var id = "vulpi-" + Date.now().toString(36) + "-" + nextId.toString(36);
+    var payload = typeof args === "string" ? args : JSON.stringify(args === undefined ? null : args);
+    var message = { id: id, command: command, payload: payload };
+    var handlers = window.webkit && window.webkit.messageHandlers;
+    var handler = handlers && handlers.vulpi;
+    if (!handler || typeof handler.postMessage !== "function") {
+      throw new Error("vulpi: vulpi message handler is not available");
+    }
+    handler.postMessage(JSON.stringify(message));
+    return id;
+  }
+  function listen(event, callback) {
+    if (typeof event !== "string" || event.length === 0) {
+      throw new TypeError("vulpi: listen requires a non-empty event string");
+    }
+    if (typeof callback !== "function") {
+      throw new TypeError("vulpi: listen requires a callback function");
+    }
+    if (!listeners[event]) {
+      listeners[event] = [];
+    }
+    listeners[event].push(callback);
+    var active = true;
+    return function cleanup() {
+      if (!active) {
+        return;
+      }
+      active = false;
+      var list = listeners[event] || [];
+      var index = list.indexOf(callback);
+      if (index >= 0) {
+        list.splice(index, 1);
+      }
+      if (list.length === 0) {
+        delete listeners[event];
+      }
+    };
+  }
+  function emit(event, payload) {
+    var list = (listeners[event] || []).slice();
+    for (var i = 0; i < list.length; i += 1) {
+      list[i](payload);
+    }
+    return list.length;
+  }
+  window.__vulpi__ = Object.freeze({ invoke: invoke, listen: listen, emit: emit });
+})();
+'
+
+// bridge_handler_name is the script message handler name registered
+// for the JS bridge. JS posts through
+// `window.webkit.messageHandlers.vulpi`, matching this name.
+pub const bridge_handler_name = 'vulpi'
+
+// bridge_script returns bridge_script_source, the document-start JS bridge.
+// It is the single source for the script the Linux backend injects,
+// so tests and backends never carry their own copy of the JS.
+pub fn bridge_script() string {
+	return bridge_script_source
 }
 
 // WebView is a system webview instance.

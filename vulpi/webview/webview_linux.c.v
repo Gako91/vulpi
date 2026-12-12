@@ -74,3 +74,40 @@ fn C.webkit_web_view_load_uri(web_view voidptr, uri &char)
 // webkit_web_view_evaluate_javascript evaluates `script` (UTF-8).
 // A length of -1 means NUL-terminated; nil callback means fire-and-forget.
 fn C.webkit_web_view_evaluate_javascript(web_view voidptr, script &char, length i64, world_name voidptr, source_uri voidptr, cancellable voidptr, callback voidptr, user_data voidptr)
+
+// C.WebKitUserContentManager is an opaque WebKitGTK user content
+// manager handle borrowed from the web view that owns it.
+@[typedef]
+pub struct C.WebKitUserContentManager {
+}
+
+// C.WebKitUserScript is an opaque WebKitGTK user script handle.
+// It is reference counted; see webkit_user_script_unref.
+@[typedef]
+pub struct C.WebKitUserScript {
+}
+
+// webkit_web_view_get_user_content_manager returns the user content
+// manager borrowed from `web_view`; the view owns it, so callers must
+// not free it.
+fn C.webkit_web_view_get_user_content_manager(web_view voidptr) voidptr
+
+// webkit_user_content_manager_register_script_message_handler
+// registers a script message handler under `name` (UTF-8,
+// NUL-terminated, copied synchronously). After registration, JS posts
+// through `window.webkit.messageHandlers.<name>`. It returns false
+// when the name is already registered.
+fn C.webkit_user_content_manager_register_script_message_handler(manager voidptr, name &char) bool
+
+// webkit_user_content_manager_add_script adds a user `script` to
+// `manager`; the manager takes its own reference.
+fn C.webkit_user_content_manager_add_script(manager voidptr, script voidptr)
+
+// webkit_user_script_new creates a user script from `source` (UTF-8,
+// NUL-terminated). `injected_frames` 0 means all frames and
+// `injection_time` 0 means inject at document start (the WebKitGTK
+// enum values). Nil allow/deny lists mean all origins.
+fn C.webkit_user_script_new(source &char, injected_frames int, injection_time int, allow_list voidptr, deny_list voidptr) voidptr
+
+// webkit_user_script_unref drops one reference to a user script.
+fn C.webkit_user_script_unref(script voidptr)

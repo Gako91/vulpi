@@ -115,6 +115,62 @@ fn test_create_without_display_returns_typed_error() {
 	})!
 }
 
+// test_bridge_script_returns_constant checks bridge_script is bridge_script_source.
+fn test_bridge_script_returns_constant() {
+	assert bridge_script() == bridge_script_source
+	assert bridge_script().len > 0
+}
+
+// test_bridge_script_defines_vulpi_global checks the JS global shape.
+fn test_bridge_script_defines_vulpi_global() {
+	script := bridge_script()
+	assert script.contains('window.__vulpi__')
+	assert script.contains('__vulpi__')
+	assert script.contains('function invoke(command, args)')
+	assert script.contains('function listen(event, callback)')
+	assert script.contains('function emit(event, payload)')
+	assert script.contains('function cleanup()')
+}
+
+// test_bridge_script_posts_via_message_handlers checks the transport.
+fn test_bridge_script_posts_via_message_handlers() {
+	script := bridge_script()
+	assert script.contains('window.webkit.messageHandlers')
+	assert script.contains('messageHandlers')
+	assert script.contains('handlers.vulpi')
+	assert script.contains('postMessage(JSON.stringify(message))')
+}
+
+// test_bridge_script_message_shape checks the JSON wire format fields.
+fn test_bridge_script_message_shape() {
+	script := bridge_script()
+	assert script.contains('id: id')
+	assert script.contains('command: command')
+	assert script.contains('payload: payload')
+	assert script.contains('JSON.stringify')
+}
+
+// test_bridge_script_has_no_dynamic_code_execution checks the script
+// never evaluates arbitrary code supplied as a string.
+fn test_bridge_script_has_no_dynamic_code_execution() {
+	script := bridge_script()
+	assert !script.contains('eval(')
+	assert !script.contains('eval (')
+	assert !script.contains('Function(')
+	assert !script.contains('new Function')
+	assert !script.contains('setTimeout("')
+	assert !script.contains("setTimeout('")
+	assert !script.contains('document.write')
+}
+
+// test_bridge_noop_handler_is_safe checks the placeholder handler runs.
+fn test_bridge_noop_handler_is_safe() {
+	$if linux {
+		on_bridge_message_received()
+	}
+	assert bridge_handler_name == 'vulpi'
+}
+
 // test_create_validates_config_before_display_check checks validation wins.
 fn test_create_validates_config_before_display_check() {
 	with_no_display(fn () ! {
