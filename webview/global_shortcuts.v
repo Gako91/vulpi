@@ -58,8 +58,8 @@ fn (opts ShortcutOptions) validate() ! {
 		}
 	}
 	for ch in opts.id {
-		if !(ch >= `a` && ch <= `z` || ch >= `A` && ch <= `Z`
-			|| ch >= `0` && ch <= `9` || ch == `_` || ch == `-`) {
+		if !((ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`)
+			|| (ch >= `0` && ch <= `9`) || ch == `_` || ch == `-`) {
 			return InvalidConfigError{
 				message: 'webview: invalid shortcut id'
 			}
