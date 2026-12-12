@@ -20,7 +20,7 @@ $if windows {
 	fn C.vulpi_wv2_scheme_reply(req_ctx voidptr, status int, reason &char, mime_type &char, csp &char, body voidptr, body_len int)
 
 	// vulpi_wv2_create builds the Win32 window and WebView2 controller.
-	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, debug int, visible int, exit_on_last int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &int) voidptr
+	fn C.vulpi_wv2_create(title &char, width int, height int, adapter_and_bridge_script &char, user_data_folder &char, app_id &char, debug int, visible int, exit_on_last int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, ctx voidptr, timeout_ms int, out_hresult &i32) voidptr
 
 	// vulpi_wv2_destroy closes the controller/window and releases the handle.
 	fn C.vulpi_wv2_destroy(handle voidptr)

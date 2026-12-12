@@ -143,7 +143,7 @@ $if windows {
 				combined_script += 'window.__vulpi_allow_subframe__=true;\n'
 			}
 			combined_script += bridge_script()
-			mut hresult := 0
+			mut hresult := i32(0)
 			handle := C.vulpi_wv2_create(cfg.title.str, cfg.width, cfg.height,
 				combined_script.str, cfg.user_data_folder.str, cfg.app_id.str,
 				debug_flag, visible_flag, exit_flag, limit,

@@ -3,11 +3,11 @@ module webview
 $if linux || darwin || windows {
 	#include "@VMODROOT/single_instance_native.h"
 
-	fn C.vulpi_instance_claim(app &char, status &int) voidptr
+	fn C.vulpi_instance_claim(app &char, status &i32) voidptr
 	fn C.vulpi_instance_close(handle voidptr)
 
 	fn native_instance_claim(app_id string) !InstanceClaim {
-		mut status := -1
+		mut status := i32(-1)
 		handle := C.vulpi_instance_claim(app_id.str, &status)
 		if handle != unsafe { nil } {
 			return InstanceClaim{

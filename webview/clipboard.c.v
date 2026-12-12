@@ -12,12 +12,12 @@ $if linux {
 }
 
 $if linux || darwin || windows {
-	fn C.vulpi_clipboard_read(limit int, status &int) &char
+	fn C.vulpi_clipboard_read(limit int, status &i32) &char
 	fn C.vulpi_clipboard_write(text &char) int
 	fn C.vulpi_clipboard_free(text &char)
 
 	fn native_clipboard_read() !ClipboardText {
-		mut status := -1
+		mut status := i32(-1)
 		unsafe {
 			text := C.vulpi_clipboard_read(clipboard_max_bytes, &status)
 			if text != nil {

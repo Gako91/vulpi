@@ -9,7 +9,7 @@
 static void *vulpi_instance_claim(const char *app, int *status) {
     *status = -1;
     wchar_t name[160] = L"Local\\Vulpi.Instance.";
-    size_t prefix = wcslen(name);
+    size_t prefix = wcsnlen(name, 160);
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, app, -1,
         name + prefix, (int)(160 - prefix))) return NULL;
     // Presence of the kernel object (not recursive thread ownership)
@@ -63,7 +63,7 @@ static void *vulpi_instance_claim(const char *app, int *status) {
         if (errno == EWOULDBLOCK || errno == EAGAIN) *status = 0;
         close(fd); return NULL;
     }
-    int *guard = (int *)malloc(sizeof(int));
+    int *guard = (int *)calloc(1, sizeof(int));
     if (!guard) { close(fd); return NULL; }
     *guard = fd;
     *status = 1;
