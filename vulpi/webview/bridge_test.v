@@ -1,0 +1,142 @@
+module webview
+
+import vulpi.capabilities
+import vulpi.ipc
+
+// bridge_echo_handler returns the payload prefixed with `echo:`.
+fn bridge_echo_handler(msg ipc.Message) !string {
+	return 'echo:${msg.payload}'
+}
+
+// bridge_fail_handler always returns an error.
+fn bridge_fail_handler(_msg ipc.Message) !string {
+	return error('handler failed')
+}
+
+// granted_router returns a router and a set granting echo on main.
+fn granted_router() (ipc.Router, capabilities.PermissionSet) {
+	mut router := ipc.new_router()
+	router.register('echo', bridge_echo_handler)
+	mut perms := capabilities.new_permission_set()
+	perms.grant(capabilities.Capability{
+		window:  'main'
+		command: 'echo'
+	})
+	return router, perms
+}
+
+// test_parse_bridge_message_accepts_wire_format covers the happy path.
+fn test_parse_bridge_message_accepts_wire_format() {
+	msg := parse_bridge_message('{"id":"req-1","command":"echo","payload":"hi"}')!
+	assert msg.id == 'req-1'
+	assert msg.command == 'echo'
+	assert msg.payload == 'hi'
+}
+
+// test_parse_bridge_message_rejects_bad_input covers fail-closed parsing.
+fn test_parse_bridge_message_rejects_bad_input() {
+	parse_bridge_message('') or {
+		assert err.msg().contains('empty')
+		parse_bridge_message('not json') or {
+			assert err.msg().contains('not valid JSON')
+			parse_bridge_message('{"id":"","command":"echo","payload":""}') or {
+				assert err.msg().contains('empty id')
+				parse_bridge_message('{"id":"1","command":"","payload":""}') or {
+					assert err.msg().contains('empty command')
+					return
+				}
+				assert false, 'expected empty command error'
+				return
+			}
+			assert false, 'expected empty id error'
+			return
+		}
+		assert false, 'expected JSON error'
+		return
+	}
+	assert false, 'expected empty message error'
+}
+
+// test_handle_bridge_message_dispatches_when_granted covers allow.
+fn test_handle_bridge_message_dispatches_when_granted() {
+	router, perms := granted_router()
+	outcome := handle_bridge_message('{"id":"1","command":"echo","payload":"hello"}',
+		router, perms, 'main', '')
+	assert outcome.ok
+	assert outcome.id == '1'
+	assert outcome.result == 'echo:hello'
+	assert outcome.error_msg == ''
+}
+
+// test_handle_bridge_message_denies_without_capability covers the gate:
+// a registered handler must not run when the capability check fails.
+fn test_handle_bridge_message_denies_without_capability() {
+	router, _ := granted_router()
+	empty_perms := capabilities.new_permission_set()
+	outcome := handle_bridge_message('{"id":"2","command":"echo","payload":"hello"}',
+		router, empty_perms, 'main', '')
+	assert !outcome.ok
+	assert outcome.id == '2'
+	assert outcome.result == ''
+	assert outcome.error_msg.contains('capability denied')
+	// A wrong window is denied too.
+	_, perms := granted_router()
+	other := handle_bridge_message('{"id":"3","command":"echo","payload":"hello"}',
+		router, perms, 'other', '')
+	assert !other.ok
+	assert other.error_msg.contains('capability denied')
+}
+
+// test_handle_bridge_message_unknown_and_handler_error covers dispatch errors.
+fn test_handle_bridge_message_unknown_and_handler_error() {
+	mut router := ipc.new_router()
+	router.register('fail', bridge_fail_handler)
+	mut perms := capabilities.new_permission_set()
+	perms.grant(capabilities.Capability{
+		window:  '*'
+		command: '*'
+	})
+	unknown := handle_bridge_message('{"id":"4","command":"nope","payload":""}',
+		router, perms, 'main', '')
+	assert !unknown.ok
+	assert unknown.error_msg.contains('unknown command')
+	failed := handle_bridge_message('{"id":"5","command":"fail","payload":""}',
+		router, perms, 'main', '')
+	assert !failed.ok
+	assert failed.error_msg.contains('handler failed')
+}
+
+// test_handle_bridge_message_malformed_has_no_id covers unparseable input.
+fn test_handle_bridge_message_malformed_has_no_id() {
+	router, perms := granted_router()
+	outcome := handle_bridge_message('{broken', router, perms, 'main', '')
+	assert !outcome.ok
+	assert outcome.id == ''
+	assert bridge_response_script(outcome) == ''
+}
+
+// test_bridge_response_script_escapes_values covers JS string safety.
+fn test_bridge_response_script_escapes_values() {
+	script := bridge_resolve_script('a"b', 'line1\nline2\\end')
+	assert script.contains('window.__vulpi__._resolve(')
+	assert script.contains('a\\"b')
+	assert script.contains('line1\\nline2')
+	reject := bridge_reject_script('1', 'bad "news"')
+	assert reject.contains('window.__vulpi__._reject(')
+	assert reject.contains('bad \\"news\\"')
+	ok_script := bridge_response_script(BridgeOutcome{
+		id:     '9'
+		ok:     true
+		result: 'done'
+	})
+	assert ok_script.contains('_resolve("9", "done")')
+}
+
+// test_bridge_script_exposes_resolve_hooks checks the JS response hooks.
+fn test_bridge_script_exposes_resolve_hooks() {
+	script := bridge_script()
+	assert script.contains('function _resolve(id, result)')
+	assert script.contains('function _reject(id, message)')
+	assert script.contains('_resolve: _resolve')
+	assert script.contains('return promise;')
+}

@@ -163,10 +163,13 @@ fn test_bridge_script_has_no_dynamic_code_execution() {
 	assert !script.contains('document.write')
 }
 
-// test_bridge_noop_handler_is_safe checks the placeholder handler runs.
+// test_bridge_noop_handler_is_safe checks the native callback drops
+// nil input without touching GTK or WebKitGTK.
 fn test_bridge_noop_handler_is_safe() {
 	$if linux {
-		on_bridge_message_received()
+		unsafe {
+			on_script_message_received(nil, nil, nil)
+		}
 	}
 	assert bridge_handler_name == 'vulpi'
 }

@@ -34,16 +34,20 @@
 //     correlates a response with its request, `command` names the
 //     native handler, and `payload` is the string payload. This matches
 //     `vulpi.ipc.Message` (`id` / `command` / `payload`).
-//   - Native side: the `Router` in `vulpi.ipc` is the native
-//     dispatcher. It is not wired to the WebKitGTK signal yet (see the
-//     TODO in webview_linux.v), so posted messages are currently
-//     dropped by a safe no-op instead of reaching native code.
-//   - Capability gate: when dispatch is wired, the native handler
-//     must check the caller's capability (for example
+//   - Native side: on Linux the backend connects the
+//     WebKitUserContentManager `script-message-received::vulpi`
+//     signal (see webview_linux.v). The callback reads the JSON text
+//     from the signal's WebKitJavascriptResult, then calls
+//     `handle_bridge_message` in bridge.v, which parses it, checks
 //     `vulpi.capabilities.PermissionSet.check` for the message
-//     `command`, window, and origin) before calling
-//     `Router.dispatch`. A message whose capability check fails must
-//     never be dispatched; the bridge itself grants no capability.
+//     `command`, window, and origin, and only then calls
+//     `Router.dispatch` in `vulpi.ipc`. A message whose capability
+//     check fails is never dispatched; the bridge itself grants no
+//     capability. Until `LinuxWebView.attach_bridge` supplies a
+//     router, posted messages are dropped by a safe no-op.
+//   - Response: the native side settles the pending `invoke` promise
+//     by evaluating `window.__vulpi__._resolve(id, result)` (or
+//     `_reject(id, message)`) built by `bridge_response_script`.
 module webview
 
 import os
@@ -69,9 +73,12 @@ pub:
 //   - `invoke(command, args)` builds a message
 //     `{"id": "...", "command": "...", "payload": "..."}`, posts its
 //     JSON text through `window.webkit.messageHandlers.vulpi`, and
-//     returns the generated `id`. A non-string `args` value is encoded
-//     with `JSON.stringify`; a string `args` is used as the payload
-//     unchanged. It throws when the handler is unavailable.
+//     returns a Promise for the native result. A non-string `args`
+//     value is encoded with `JSON.stringify`; a string `args` is used
+//     as the payload unchanged. It throws when the handler is
+//     unavailable. `_resolve(id, result)` and `_reject(id, message)`
+//     are the native response entry points: they settle the pending
+//     promise for `id` and report whether one was pending.
 //   - `listen(event, callback)` registers a local listener and returns
 //     a cleanup function that removes exactly that registration.
 //   - `emit(event, payload)` is a local stub: it synchronously calls
@@ -89,6 +96,7 @@ pub const bridge_script_source = '(function () {
   }
   var nextId = 0;
   var listeners = Object.create(null);
+  var pending = Object.create(null);
   function invoke(command, args) {
     if (typeof command !== "string" || command.length === 0) {
       throw new TypeError("vulpi: invoke requires a non-empty command string");
@@ -102,8 +110,34 @@ pub const bridge_script_source = '(function () {
     if (!handler || typeof handler.postMessage !== "function") {
       throw new Error("vulpi: vulpi message handler is not available");
     }
-    handler.postMessage(JSON.stringify(message));
-    return id;
+    var promise = new Promise(function (resolve, reject) {
+      pending[id] = { resolve: resolve, reject: reject };
+    });
+    try {
+      handler.postMessage(JSON.stringify(message));
+    } catch (err) {
+      delete pending[id];
+      throw err;
+    }
+    return promise;
+  }
+  function _resolve(id, result) {
+    var entry = pending[id];
+    if (!entry) {
+      return false;
+    }
+    delete pending[id];
+    entry.resolve(result);
+    return true;
+  }
+  function _reject(id, message) {
+    var entry = pending[id];
+    if (!entry) {
+      return false;
+    }
+    delete pending[id];
+    entry.reject(new Error(String(message)));
+    return true;
   }
   function listen(event, callback) {
     if (typeof event !== "string" || event.length === 0) {
@@ -139,7 +173,7 @@ pub const bridge_script_source = '(function () {
     }
     return list.length;
   }
-  window.__vulpi__ = Object.freeze({ invoke: invoke, listen: listen, emit: emit });
+  window.__vulpi__ = Object.freeze({ invoke: invoke, listen: listen, emit: emit, _resolve: _resolve, _reject: _reject });
 })();
 '
 

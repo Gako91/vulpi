@@ -111,3 +111,58 @@ fn C.webkit_user_script_new(source &char, injected_frames int, injection_time in
 
 // webkit_user_script_unref drops one reference to a user script.
 fn C.webkit_user_script_unref(script voidptr)
+
+// C.WebKitJavascriptResult is an opaque WebKitGTK javascript result
+// handle. It is the `script-message-received` signal argument; the
+// signal emission owns it, so callers must not free it.
+// Header evidence: WebKitJavascriptResult.h typedefs
+// `struct _WebKitJavascriptResult` and declares
+// `webkit_javascript_result_get_js_value` returning `JSCValue *`.
+@[typedef]
+pub struct C.WebKitJavascriptResult {
+}
+
+// C.JSCValue is an opaque JavaScriptCore value handle borrowed from
+// its WebKitJavascriptResult; callers must not free it.
+// Header evidence: jsc/JSCValue.h declares
+// `gboolean jsc_value_is_string(JSCValue *)` and
+// `char *jsc_value_to_string(JSCValue *)` (caller frees with g_free).
+@[typedef]
+pub struct C.JSCValue {
+}
+
+// g_signal_connect_data connects a signal handler and returns its
+// handler id (0 on failure in practice for a bad signal name).
+// Header evidence: glib-2.0/gobject/gsignal.h declares
+// `gulong g_signal_connect_data(gpointer, const gchar *, GCallback,
+// gpointer, GClosureNotify, GConnectFlags)`, and the
+// `g_signal_connect` macro expands to it with nil destroy_data and
+// flags 0. WebKitUserContentManager.h documents connecting
+// `"script-message-received::foobar"` with `G_CALLBACK(...)` before
+// registering the handler name. The GIR WebKit2-4.1 entry for
+// `script-message-received` (detailed, since 2.8) shows one
+// `JavascriptResult` parameter, so the V callback takes
+// (manager, js_result, user_data).
+fn C.g_signal_connect_data(instance voidptr, detailed_signal &char, c_handler voidptr, data voidptr, destroy_data voidptr, connect_flags int) u64
+
+// webkit_javascript_result_get_js_value returns the JSCValue borrowed
+// from `js_result`; the result owns it.
+// Header evidence: WebKitJavascriptResult.h declares
+// `JSCValue *webkit_javascript_result_get_js_value(WebKitJavascriptResult *)`.
+fn C.webkit_javascript_result_get_js_value(js_result voidptr) voidptr
+
+// jsc_value_is_string reports whether `value` is a JS string.
+// Header evidence: jsc/JSCValue.h declares
+// `gboolean jsc_value_is_string(JSCValue *)`.
+fn C.jsc_value_is_string(value voidptr) bool
+
+// jsc_value_to_string converts `value` to a newly allocated UTF-8
+// string. The caller owns it and must release it with `g_free`.
+// Header evidence: jsc/JSCValue.h declares
+// `char *jsc_value_to_string(JSCValue *)`.
+fn C.jsc_value_to_string(value voidptr) &char
+
+// g_free releases memory allocated by GLib/JavaScriptCore, such as
+// the string returned by `jsc_value_to_string`.
+// Header evidence: glib-2.0/glib/gmem.h declares `void g_free(gpointer)`.
+fn C.g_free(mem voidptr)
