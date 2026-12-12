@@ -14,12 +14,12 @@ jobs:
     env:
       VJOBS: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: vlang/setup-v@v1.7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 'master'
-          check-latest: true
-          stable: false
+          persist-credentials: false
+      - uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
       - name: Build bridge-probe
         shell: bash
         run: |

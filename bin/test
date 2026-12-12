@@ -1,11 +1,140 @@
 #!/usr/bin/env bash
+
+## Copyright (C) 2026 The Vulpi Team
+## Licensed under MIT
+##
+## Usage: bin/test [OPTIONS]
+##
+## Options:
+##   -h, --help            Print usage and exit
+##       --prod            Build and test with -prod (-cflags -fno-lto on Linux)
+##       --stats           Run V test runner with -stats
+##       --skip-examples   Skip compiling cmd/vulpi and examples/*/main.v
+##       --examples-only   Compile cmd/vulpi and examples/*/main.v without running tests
+
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export VJOBS="${VJOBS:-1}"
-v fmt -verify bundler capabilities ipc platform runtime updater webview window plugins cmd examples
-for m in capabilities ipc platform window runtime webview plugins updater bundler; do v test "$m/"; done
-v test cmd/vulpi/
-v -o /tmp/vulpi-cli-test cmd/vulpi/
-v -o /tmp/vulpi-minimal-test examples/minimal/
-v -o /tmp/vulpi-tray-test examples/tray/
+
+prod=0
+stats=0
+skip_examples=0
+examples_only=0
+
+for arg in "$@"; do
+	case "${arg}" in
+		-h|--help)
+			sed -n '3,13p' "$0" | sed 's/^## \{0,1\}//'
+			exit 0
+			;;
+		--prod)
+			prod=1
+			;;
+		--stats)
+			stats=1
+			;;
+		--skip-examples)
+			skip_examples=1
+			;;
+		--examples-only)
+			examples_only=1
+			;;
+		*)
+			echo "Unknown option: ${arg}" >&2
+			exit 2
+			;;
+	esac
+done
+
+if [[ "${examples_only}" -eq 1 && "${skip_examples}" -eq 1 ]]; then
+	echo "Error: --examples-only cannot be combined with --skip-examples" >&2
+	exit 2
+fi
+
+flags=("-no-parallel")
+if [[ "$(uname -s)" == "Darwin" ]]; then
+	flags+=("-cc" "clang")
+else
+	flags+=("-cc" "gcc")
+fi
+if [[ "${stats}" -eq 1 ]]; then
+	flags+=("-stats")
+fi
+if [[ "${prod}" -eq 1 ]]; then
+	flags+=("-prod")
+	if [[ "$(uname -s)" == "Linux" ]]; then
+		flags+=("-cflags" "-fno-lto")
+	fi
+fi
+
+compile_examples() {
+	echo "Compiling cmd/vulpi and examples..."
+	local tmp_bin
+	tmp_bin="$(mktemp -d "${TMPDIR:-/tmp}/vulpi-bin-test.XXXXXX")"
+	trap 'rm -rf "${tmp_bin}"' RETURN
+
+	v "${flags[@]}" -o "${tmp_bin}/vulpi-cli" "${ROOT}/cmd/vulpi/"
+	while IFS= read -r -d '' main_file; do
+		local ex_dir ex_name
+		ex_dir="$(dirname "${main_file}")"
+		ex_name="$(basename "${ex_dir}")"
+		echo "Compiling example: ${ex_name}"
+		v "${flags[@]}" -o "${tmp_bin}/vulpi-ex-${ex_name}" "${ex_dir}/"
+	done < <(find "${ROOT}/examples" -mindepth 2 -maxdepth 2 -name 'main.v' -print0 | sort -z)
+}
+
+if [[ "${examples_only}" -eq 1 ]]; then
+	compile_examples
+	echo "all examples compiled"
+	exit 0
+fi
+
+cd "${ROOT}"
+
+fmt_dirs=()
+for dir in bundler capabilities ipc platform runtime updater webview window plugins cmd examples; do
+	if [[ -d "${ROOT}/${dir}" ]]; then
+		fmt_dirs+=("${dir}")
+	fi
+done
+v -no-parallel fmt -verify "${fmt_dirs[@]}"
+
+module_dirs=(
+	capabilities
+	ipc
+	platform
+	window
+	runtime
+	webview
+)
+if [[ -f "${ROOT}/plugins/plugins_test.v" ]]; then
+	module_dirs+=("plugins/plugins_test.v")
+fi
+while IFS= read -r -d '' plugin_dir; do
+	if find "${plugin_dir}" -maxdepth 1 -name '*_test.v' -print -quit | grep -q .; then
+		module_dirs+=("plugins/$(basename "${plugin_dir}")")
+	fi
+done < <(find "${ROOT}/plugins" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+module_dirs+=(updater bundler cmd/vulpi)
+
+for mod_target in "${module_dirs[@]}"; do
+	echo "Testing ${mod_target}"
+	if [[ -d "${ROOT}/${mod_target}" ]]; then
+		v "${flags[@]}" test "${ROOT}/${mod_target}/"
+	else
+		v "${flags[@]}" test "${ROOT}/${mod_target}"
+	fi
+done
+
+while IFS= read -r -d '' test_binary; do
+	rm -f "${test_binary}"
+done < <(find "${ROOT}" -type f \( -name '*_test' -o -name '*_test.exe' \) -print0)
+
+if [[ "${skip_examples}" -eq 0 ]]; then
+	compile_examples
+else
+	echo "Skipping examples compilation"
+fi
+
 echo "all gates passed"

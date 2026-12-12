@@ -12,6 +12,35 @@ pub enum OS {
 	linux
 	macos
 	windows
+	android
+	ios
+}
+
+// RendererKind identifies a rendering backend strategy (ADR 0002).
+pub enum RendererKind {
+	system_webview
+	cef
+	mock
+}
+
+// RendererCapabilities describes the discovered capabilities of a renderer
+// backend on a target operating system (ADR 0002 & ADR 0009).
+pub struct RendererCapabilities {
+pub:
+	// kind identifies the renderer backend family.
+	kind RendererKind
+	// engine_name is the underlying rendering engine name.
+	engine_name string
+	// engine_version is the target engine version or `'system'`/`'optional'`.
+	engine_version string
+	// supports_custom_protocol reports whether `vulpi://` custom URI schemes work.
+	supports_custom_protocol bool
+	// supports_per_frame_origin reports whether per-message/frame origin checks work.
+	supports_per_frame_origin bool
+	// supports_devtools reports whether developer tooling can be enabled.
+	supports_devtools bool
+	// available reports whether this renderer has a live implementation on the OS.
+	available bool
 }
 
 // Capability identifies a native capability an application may request.
@@ -27,10 +56,14 @@ pub enum Capability {
 }
 
 // detect returns the operating system selected at compile time via
-// `$if linux`, `$if macos`, or `$if windows`. Any other target is
-// reported as `.unknown`.
+// `$if android`, `$if ios`, `$if linux`, `$if macos`, or `$if windows`.
+// Any other target is reported as `.unknown`.
 pub fn detect() OS {
-	$if linux {
+	$if android {
+		return .android
+	} $else $if ios {
+		return .ios
+	} $else $if linux {
 		return .linux
 	} $else $if macos {
 		return .macos
@@ -47,13 +80,14 @@ pub fn supports(cap Capability) bool {
 }
 
 // supports_on reports whether `os` supports `cap`. It is the testable
-// core of `supports`: `.unknown` supports no capability, while every
-// known desktop OS supports the capabilities Vulpi is built on.
+// core of `supports`: `.unknown` and unimplemented mobile targets
+// (`.android`, `.ios`) fail closed, while every known desktop OS supports
+// the capabilities Vulpi is built on.
 // A true tray result does not guarantee an available desktop tray host.
 pub fn supports_on(os OS, cap Capability) bool {
 	return match os {
 		.linux, .macos, .windows { true }
-		.unknown { false }
+		.android, .ios, .unknown { false }
 	}
 }
 
@@ -76,13 +110,104 @@ pub fn webview_engine() !string {
 }
 
 // webview_engine_for returns the system webview engine for `os`:
-// WebKitGTK 4.1 on Linux, WKWebView on macOS, and WebView2 on Windows.
-// It returns an explicit error for `.unknown`.
+// WebKitGTK 4.1 on Linux, WKWebView on macOS/iOS, WebView2 on Windows,
+// and Android WebView on Android. It returns an explicit error for `.unknown`.
 pub fn webview_engine_for(os OS) !string {
 	return match os {
 		.linux { 'WebKitGTK 4.1' }
 		.macos { 'WKWebView' }
 		.windows { 'WebView2' }
+		.android { 'Android WebView' }
+		.ios { 'WKWebView' }
 		.unknown { return error('vulpi.platform: no system webview for ${os}') }
+	}
+}
+
+// renderer_capabilities discovers the capabilities of the default
+// system webview renderer on the current host OS.
+pub fn renderer_capabilities() RendererCapabilities {
+	return renderer_capabilities_for(detect(), .system_webview)
+}
+
+// renderer_capabilities_for discovers the capabilities of `kind` on `os`.
+// Desktop `system_webview` targets report live capabilities, `mock` reports
+// test-double capabilities, `cef` reports an optional unimplemented backend,
+// and mobile/unknown targets fail closed (`available: false`).
+pub fn renderer_capabilities_for(os OS, kind RendererKind) RendererCapabilities {
+	return match kind {
+		.system_webview {
+			match os {
+				.linux {
+					RendererCapabilities{
+						kind:                      .system_webview
+						engine_name:               'WebKitGTK'
+						engine_version:            '4.1'
+						supports_custom_protocol:  true
+						supports_per_frame_origin: true
+						supports_devtools:         true
+						available:                 true
+					}
+				}
+				.macos {
+					RendererCapabilities{
+						kind:                      .system_webview
+						engine_name:               'WKWebView'
+						engine_version:            'system'
+						supports_custom_protocol:  true
+						supports_per_frame_origin: true
+						supports_devtools:         true
+						available:                 true
+					}
+				}
+				.windows {
+					RendererCapabilities{
+						kind:                      .system_webview
+						engine_name:               'WebView2'
+						engine_version:            '1.0.4370.26'
+						supports_custom_protocol:  true
+						supports_per_frame_origin: true
+						supports_devtools:         true
+						available:                 true
+					}
+				}
+				.android {
+					RendererCapabilities{
+						kind:           .system_webview
+						engine_name:    'Android WebView'
+						engine_version: 'system'
+					}
+				}
+				.ios {
+					RendererCapabilities{
+						kind:           .system_webview
+						engine_name:    'WKWebView'
+						engine_version: 'system'
+					}
+				}
+				.unknown {
+					RendererCapabilities{
+						kind:        .system_webview
+						engine_name: 'none'
+					}
+				}
+			}
+		}
+		.cef {
+			RendererCapabilities{
+				kind:           .cef
+				engine_name:    'Chromium Embedded Framework'
+				engine_version: 'optional'
+			}
+		}
+		.mock {
+			RendererCapabilities{
+				kind:                      .mock
+				engine_name:               'MockRenderer'
+				engine_version:            'test'
+				supports_custom_protocol:  true
+				supports_per_frame_origin: true
+				available:                 true
+			}
+		}
 	}
 }

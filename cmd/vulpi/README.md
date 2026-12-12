@@ -1,8 +1,9 @@
 # cmd/vulpi
 
-Entry point for the `vulpi` command, written in pure V. The `doctor`, `build`, `dev`, and `check` commands execute external
-programs via `os.exec` argument arrays (never shell strings); `info`,
-`capabilities`, and `help` print static framework information.
+Entry point for the `vulpi` command, written in pure V. The `doctor`,
+`build`, `dev`, and `check` commands execute external programs via `os.exec`
+argument arrays (never shell strings); `info`, `capabilities`, and `help` print
+static framework information.
 
 ## Build
 
@@ -42,6 +43,12 @@ vulpi bundle [path] [--json]
 vulpi check [path] [--json]
                         Run `v fmt -verify .` then `v test .` in the
                         project. --json prints a result object after the run.
+vulpi inspect [path] [--json]
+                        Print project name/version, granted capabilities
+                        from the project config (none = deny-by-default),
+                        the bundle plan summary, and the platform webview
+                        backend. --json prints one JSON object. Writes
+                        nothing; outside a project it exits nonzero.
 ```
 
 Missing project directories, missing `v.mod`, and missing main entry

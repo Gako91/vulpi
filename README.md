@@ -12,9 +12,9 @@ for native logic, without a Rust or Go core.
 |------|--------|
 | Design | 2 Designed |
 | Implementation | 3 Implemented, 4 Unit tested (Linux) |
-| Release | v0.1.0–v0.12.0 (Linux CLI tarballs, per STATUS.md) |
+| Release | v0.1.0–v0.13.0 (Linux CLI tarballs, per STATUS.md) |
 
-Vulpi has tagged releases (v0.1.0–v0.12.0, Linux CLI tarballs) but no
+Vulpi has tagged releases (v0.1.0–v0.13.0, Linux CLI tarballs) but no
 production-ready guarantee yet. Core modules (capabilities, ipc,
 platform, window, runtime, Linux WebKitGTK webview) and the `vulpi`
 CLI are implemented with unit tests on Linux. The macOS WKWebView and
@@ -67,7 +67,9 @@ Breaking change: existing `~/.vmodules/vulpi` links that pointed at the
 old nested `vulpi/` directory inside the checkout must be re-pointed at
 the repository root, or replaced by `v install --git` above.
 
-CLI commands: `doctor`, `info`, `capabilities`, `build`, `dev`, `check`, and `bundle [path]` (bundles a built project into `target/bundle/`; run `build` first, `--json` prints the plan only).
+CLI commands: `doctor`, `info`, `capabilities`, `build`, `dev`, `check`, and
+`bundle [path]` (bundles a built project into `target/bundle/`; run `build`
+first, `--json` prints the plan only).
 
 ## Repository layout
 

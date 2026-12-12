@@ -1,0 +1,374 @@
+// Binary IPC payload envelope, chunked binary transport, and bounded
+// in-memory `BinaryStore` (`vulpi://ipc-bin/<id>`) for high-throughput
+// binary transfers without open localhost TCP ports.
+module ipc
+
+import encoding.base64
+import sync
+import x.json2
+
+// command_ipc_bin is the IPC command used to transfer binary chunks.
+pub const command_ipc_bin = 'ipc.bin'
+
+// ipc_bin_prefix is the custom-protocol URI prefix for binary payloads.
+pub const ipc_bin_prefix = 'vulpi://ipc-bin/'
+
+// default_max_binary_bytes is the default cap on a binary payload: 16 MiB.
+pub const default_max_binary_bytes = 16 * 1024 * 1024
+
+// default_binary_chunk_bytes is the default chunk size for binary splits: 64 KiB.
+pub const default_binary_chunk_bytes = 64 * 1024
+
+// BinaryPayload represents a typed binary IPC payload.
+pub struct BinaryPayload {
+pub:
+	// id correlates the binary payload or chunked stream.
+	id string
+	// mime_type describes the binary content (for example `application/octet-stream`).
+	mime_type string = 'application/octet-stream'
+	// data holds the raw binary bytes.
+	data []u8
+}
+
+// BinaryEnvelope is the JSON-serializable single-frame binary wire format.
+pub struct BinaryEnvelope {
+pub:
+	// id correlates the binary payload.
+	id string
+	// mime_type describes the binary content.
+	mime_type string
+	// total_bytes records the decoded byte length.
+	total_bytes int
+	// data_b64 holds canonical base64-encoded bytes.
+	data_b64 string
+}
+
+// BinaryChunk represents one chunk of a split binary transfer.
+pub struct BinaryChunk {
+pub:
+	// id correlates all chunks of the same transfer.
+	id string
+	// index is the 0-based chunk index.
+	index int
+	// total_chunks is the total number of chunks in the transfer.
+	total_chunks int
+	// total_bytes is the total decoded byte count across all chunks.
+	total_bytes int
+	// mime_type describes the binary content.
+	mime_type string
+	// data_b64 holds canonical base64-encoded bytes for this chunk.
+	data_b64 string
+	// is_last is true on the final chunk (`index == total_chunks - 1`).
+	is_last bool
+}
+
+// encode_binary_envelope serializes `payload` into a JSON `BinaryEnvelope`.
+pub fn encode_binary_envelope(payload BinaryPayload) !string {
+	if payload.id.trim_space() == '' {
+		return error('ipc: binary payload id must not be empty')
+	}
+	mime := if payload.mime_type.trim_space() == '' {
+		'application/octet-stream'
+	} else {
+		payload.mime_type
+	}
+	env := BinaryEnvelope{
+		id:          payload.id
+		mime_type:   mime
+		total_bytes: payload.data.len
+		data_b64:    base64.encode(payload.data)
+	}
+	return json2.encode(env)
+}
+
+// decode_binary_envelope parses a JSON `BinaryEnvelope`, enforcing
+// `max_bytes` before base64 decoding to bound memory allocation.
+pub fn decode_binary_envelope(raw string, max_bytes int) !BinaryPayload {
+	limit := if max_bytes > 0 { max_bytes } else { default_max_binary_bytes }
+	// Base64 expands 3 bytes into 4 chars; allow envelope overhead while
+	// bounding raw JSON input prior to decoding.
+	max_wire := (limit / 3 + 1) * 4 + 4096
+	if raw.len > max_wire {
+		return error('ipc: binary envelope exceeds wire size limit ${max_wire}')
+	}
+	if raw.trim_space() == '' {
+		return error('ipc: binary envelope is empty')
+	}
+	env := json2.decode[BinaryEnvelope](raw) or {
+		return error('ipc: invalid binary envelope JSON: ${err.msg()}')
+	}
+	if env.id.trim_space() == '' {
+		return error('ipc: binary envelope missing id')
+	}
+	if env.total_bytes < 0 || env.total_bytes > limit {
+		return error('ipc: binary payload size ${env.total_bytes} exceeds max_bytes ${limit}')
+	}
+	decoded := base64.decode_strict(env.data_b64) or {
+		return error('ipc: invalid base64 in binary envelope: ${err.msg()}')
+	}
+	if decoded.len > limit {
+		return error('ipc: decoded binary payload ${decoded.len} exceeds max_bytes ${limit}')
+	}
+	if env.total_bytes > 0 && decoded.len != env.total_bytes {
+		return error('ipc: binary payload size mismatch: declared ${env.total_bytes}, got ${decoded.len}')
+	}
+	mime := if env.mime_type.trim_space() == '' {
+		'application/octet-stream'
+	} else {
+		env.mime_type
+	}
+	return BinaryPayload{
+		id:        env.id
+		mime_type: mime
+		data:      decoded
+	}
+}
+
+// chunk_binary_payload splits `payload` into ordered `BinaryChunk`s of at
+// most `chunk_size` raw bytes (`<= 0` uses `default_binary_chunk_bytes`).
+pub fn chunk_binary_payload(payload BinaryPayload, chunk_size int) ![]BinaryChunk {
+	if payload.id.trim_space() == '' {
+		return error('ipc: binary payload id must not be empty')
+	}
+	csize := if chunk_size > 0 { chunk_size } else { default_binary_chunk_bytes }
+	mime := if payload.mime_type.trim_space() == '' {
+		'application/octet-stream'
+	} else {
+		payload.mime_type
+	}
+	if payload.data.len == 0 {
+		return [
+			BinaryChunk{
+				id:           payload.id
+				index:        0
+				total_chunks: 1
+				total_bytes:  0
+				mime_type:    mime
+				data_b64:     ''
+				is_last:      true
+			},
+		]
+	}
+	total_chunks := (payload.data.len + csize - 1) / csize
+	mut chunks := []BinaryChunk{cap: total_chunks}
+	for i := 0; i < total_chunks; i++ {
+		start := i * csize
+		mut end := start + csize
+		if end > payload.data.len {
+			end = payload.data.len
+		}
+		chunks << BinaryChunk{
+			id:           payload.id
+			index:        i
+			total_chunks: total_chunks
+			total_bytes:  payload.data.len
+			mime_type:    mime
+			data_b64:     base64.encode(payload.data[start..end])
+			is_last:      i == total_chunks - 1
+		}
+	}
+	return chunks
+}
+
+// assemblyBuffer tracks in-progress chunks for one transfer id.
+struct AssemblyBuffer {
+	total_chunks int
+	total_bytes  int
+	mime_type    string
+mut:
+	chunks        map[int][]u8
+	received_size int
+}
+
+// BinaryAssembler reassembles chunked binary transfers with strict
+// bounds, duplicate/out-of-order validation, and clean eviction.
+pub struct BinaryAssembler {
+pub:
+	// max_bytes caps the total bytes accepted per assembled payload.
+	max_bytes int = default_max_binary_bytes
+mut:
+	mu      &sync.Mutex = sync.new_mutex()
+	pending map[string]AssemblyBuffer
+}
+
+// new_binary_assembler returns a BinaryAssembler capped at `max_bytes`
+// (`<= 0` uses `default_max_binary_bytes`).
+pub fn new_binary_assembler(max_bytes int) BinaryAssembler {
+	limit := if max_bytes > 0 { max_bytes } else { default_max_binary_bytes }
+	return BinaryAssembler{
+		max_bytes: limit
+		mu:        sync.new_mutex()
+	}
+}
+
+// AssemblyResult reports the outcome of adding one chunk to a `BinaryAssembler`.
+pub struct AssemblyResult {
+pub:
+	// complete is true once all chunks have arrived and `payload` is populated.
+	complete bool
+	// payload holds the reassembled `BinaryPayload` when `complete` is true.
+	payload BinaryPayload
+}
+
+// add_chunk validates and buffers `chunk`, returning an `AssemblyResult`
+// with `complete == true` once all chunks have arrived (and evicting the entry).
+pub fn (mut a BinaryAssembler) add_chunk(chunk BinaryChunk) !AssemblyResult {
+	if chunk.id.trim_space() == '' {
+		return error('ipc: binary chunk id must not be empty')
+	}
+	if chunk.total_chunks <= 0 {
+		return error('ipc: invalid total_chunks ${chunk.total_chunks}')
+	}
+	if chunk.index < 0 || chunk.index >= chunk.total_chunks {
+		return error('ipc: chunk index ${chunk.index} out of bounds [0, ${chunk.total_chunks})')
+	}
+	if chunk.total_bytes < 0 || chunk.total_bytes > a.max_bytes {
+		return error('ipc: binary transfer size ${chunk.total_bytes} exceeds max_bytes ${a.max_bytes}')
+	}
+	decoded := if chunk.data_b64 == '' {
+		[]u8{}
+	} else {
+		base64.decode_strict(chunk.data_b64) or {
+			return error('ipc: invalid base64 in binary chunk: ${err.msg()}')
+		}
+	}
+	a.mu.lock()
+	defer { a.mu.unlock() }
+	mut buf := a.pending[chunk.id] or {
+		AssemblyBuffer{
+			total_chunks: chunk.total_chunks
+			total_bytes:  chunk.total_bytes
+			mime_type:    if chunk.mime_type == '' {
+				'application/octet-stream'
+			} else {
+				chunk.mime_type
+			}
+		}
+	}
+	if buf.total_chunks != chunk.total_chunks || buf.total_bytes != chunk.total_bytes {
+		return error('ipc: inconsistent chunk metadata for "${chunk.id}"')
+	}
+	if chunk.index in buf.chunks {
+		return error('ipc: duplicate chunk index ${chunk.index} for "${chunk.id}"')
+	}
+	if buf.received_size + decoded.len > a.max_bytes {
+		a.pending.delete(chunk.id)
+		return error('ipc: assembled binary payload exceeds max_bytes ${a.max_bytes}')
+	}
+	buf.chunks[chunk.index] = decoded
+	buf.received_size += decoded.len
+	if buf.chunks.len < buf.total_chunks {
+		a.pending[chunk.id] = buf
+		return AssemblyResult{}
+	}
+	a.pending.delete(chunk.id)
+	if buf.received_size != buf.total_bytes {
+		return error('ipc: assembled size ${buf.received_size} != declared ${buf.total_bytes}')
+	}
+	mut assembled := []u8{cap: buf.received_size}
+	for i := 0; i < buf.total_chunks; i++ {
+		part := buf.chunks[i] or {
+			return error('ipc: missing chunk ${i} for "${chunk.id}"')
+		}
+		assembled << part
+	}
+	return AssemblyResult{
+		complete: true
+		payload:  BinaryPayload{
+			id:        chunk.id
+			mime_type: buf.mime_type
+			data:      assembled
+		}
+	}
+}
+
+// abort discards any buffered chunks for `id`.
+pub fn (mut a BinaryAssembler) abort(id string) {
+	a.mu.lock()
+	defer { a.mu.unlock() }
+	a.pending.delete(id)
+}
+
+// pending_count returns the number of incomplete binary transfers.
+pub fn (mut a BinaryAssembler) pending_count() int {
+	a.mu.lock()
+	defer { a.mu.unlock() }
+	return a.pending.len
+}
+
+// BinaryStore is a thread-safe, memory-bounded store for `vulpi://ipc-bin/<id>`
+// zero-port binary transfers.
+pub struct BinaryStore {
+pub:
+	// max_total_bytes caps total buffered bytes across all entries.
+	max_total_bytes int = default_max_binary_bytes
+mut:
+	mu          &sync.RwMutex = sync.new_rwmutex()
+	entries     map[string]BinaryPayload
+	total_bytes int
+}
+
+// new_binary_store returns a BinaryStore bounded by `max_total_bytes`
+// (`<= 0` uses `default_max_binary_bytes`).
+pub fn new_binary_store(max_total_bytes int) BinaryStore {
+	limit := if max_total_bytes > 0 { max_total_bytes } else { default_max_binary_bytes }
+	return BinaryStore{
+		max_total_bytes: limit
+		mu:              sync.new_rwmutex()
+	}
+}
+
+// put stores `payload` under `payload.id`, enforcing `max_total_bytes`
+// and returning its `vulpi://ipc-bin/<id>` URI.
+pub fn (mut s BinaryStore) put(payload BinaryPayload) !string {
+	if payload.id.trim_space() == '' {
+		return error('ipc: binary store id must not be empty')
+	}
+	if payload.id.contains('/') || payload.id.contains('\\') || payload.id.contains('..') {
+		return error('ipc: unsafe binary store id "${payload.id}"')
+	}
+	s.mu.lock()
+	defer { s.mu.unlock() }
+	prev_len := if prev := s.entries[payload.id] { prev.data.len } else { 0 }
+	next_total := s.total_bytes - prev_len + payload.data.len
+	if next_total > s.max_total_bytes {
+		return error('ipc: binary store capacity ${s.max_total_bytes} exceeded')
+	}
+	s.entries[payload.id] = payload
+	s.total_bytes = next_total
+	return '${ipc_bin_prefix}${payload.id}'
+}
+
+// get returns a copy of the binary payload stored at `id`.
+pub fn (mut s BinaryStore) get(id string) !BinaryPayload {
+	s.mu.rlock()
+	defer { s.mu.runlock() }
+	return s.entries[id] or { return error('ipc: unknown binary payload "${id}"') }
+}
+
+// take returns and removes the binary payload stored at `id`.
+pub fn (mut s BinaryStore) take(id string) !BinaryPayload {
+	s.mu.lock()
+	defer { s.mu.unlock() }
+	payload := s.entries[id] or { return error('ipc: unknown binary payload "${id}"') }
+	s.entries.delete(id)
+	s.total_bytes -= payload.data.len
+	return payload
+}
+
+// delete removes any entry stored at `id`.
+pub fn (mut s BinaryStore) delete(id string) {
+	s.mu.lock()
+	defer { s.mu.unlock() }
+	if prev := s.entries[id] {
+		s.total_bytes -= prev.data.len
+		s.entries.delete(id)
+	}
+}
+
+// total_bytes_used returns the total buffered byte size in the store.
+pub fn (mut s BinaryStore) total_bytes_used() int {
+	s.mu.rlock()
+	defer { s.mu.runlock() }
+	return s.total_bytes
+}

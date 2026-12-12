@@ -7,29 +7,67 @@ import os
 pub struct ParsedArgs {
 pub:
 	// command is the subcommand name: doctor, info, capabilities, build,
-	// dev, check, bundle, or help.
+	// dev, check, bundle, completion, inspect, or help.
 	command string
 	// json requests machine-readable output where the subcommand supports it.
 	json bool
-	// path is the optional project directory for build, dev, check, and bundle.
+	// path is the optional project directory for build, dev, check,
+	// bundle, and inspect.
 	// It defaults to the current directory.
 	path string = '.'
+	// format is the optional bundle format: '' or 'bundle' for the
+	// default bundle, or 'deb' for a Debian package. It is only valid
+	// with the bundle command.
+	format string
+	// shell is the shell for completion: 'bash' or 'zsh'. It is only
+	// valid with the completion command.
+	shell string
 }
 
 // parse_args parses arguments after the program name into a ParsedArgs.
 //
 // It accepts no arguments (help), a subcommand, and the --json flag in any
 // position. Build, dev, check, and bundle also accept one optional project path.
+// Bundle also accepts --format <bundle|deb> (or --format=<bundle|deb>).
+// Completion accepts one shell argument: bash or zsh.
 // Unknown commands and unknown flags are errors.
 pub fn parse_args(args []string) !ParsedArgs {
 	mut command := ''
 	mut json := false
 	mut path := '.'
 	mut has_path := false
-	for arg in args {
+	mut format := ''
+	mut shell := ''
+	mut i := 0
+	for i < args.len {
+		arg := args[i]
+		i++
+		if arg.starts_with('--format=') {
+			if format != '' {
+				return error('unexpected argument: ${arg}')
+			}
+			format = arg['--format='.len..]
+			if format !in ['bundle', 'deb'] {
+				return error('unknown format: ${format} (want bundle or deb)')
+			}
+			continue
+		}
 		match arg {
 			'--json' {
 				json = true
+			}
+			'--format' {
+				if format != '' {
+					return error('unexpected argument: ${arg}')
+				}
+				if i >= args.len {
+					return error('--format requires a value (bundle or deb)')
+				}
+				format = args[i]
+				i++
+				if format !in ['bundle', 'deb'] {
+					return error('unknown format: ${format} (want bundle or deb)')
+				}
 			}
 			'--help', '-h' {
 				if command != '' {
@@ -37,7 +75,8 @@ pub fn parse_args(args []string) !ParsedArgs {
 				}
 				command = 'help'
 			}
-			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check', 'bundle' {
+			'doctor', 'info', 'capabilities', 'help', 'build', 'dev', 'check', 'bundle',
+			'completion', 'inspect' {
 				if command != '' {
 					return error('unexpected argument: ${arg}')
 				}
@@ -47,9 +86,16 @@ pub fn parse_args(args []string) !ParsedArgs {
 				if arg.starts_with('-') {
 					return error('unknown flag: ${arg}')
 				}
-				if command in ['build', 'dev', 'check', 'bundle'] && !has_path {
+				if command in ['build', 'dev', 'check', 'bundle', 'inspect'] && !has_path {
 					path = arg
 					has_path = true
+					continue
+				}
+				if command == 'completion' && shell == '' {
+					if arg !in ['bash', 'zsh'] {
+						return error('unknown shell: ${arg} (want bash or zsh: vulpi completion bash or vulpi completion zsh)')
+					}
+					shell = arg
 					continue
 				}
 				if command == '' {
@@ -62,10 +108,18 @@ pub fn parse_args(args []string) !ParsedArgs {
 	if command == '' {
 		command = 'help'
 	}
+	if format != '' && command != 'bundle' {
+		return error('--format is only valid with bundle')
+	}
+	if command == 'completion' && shell == '' {
+		return error('completion requires a shell (bash or zsh: vulpi completion bash or vulpi completion zsh)')
+	}
 	return ParsedArgs{
 		command: command
 		json:    json
 		path:    path
+		format:  format
+		shell:   shell
 	}
 }
 
@@ -81,16 +135,20 @@ pub fn help_text() string {
 		'  dev [path]    Build a project, then run its binary\n' +
 		'  check [path]  Verify formatting and run project tests\n' +
 		'  bundle [path] Bundle a built project into target/bundle (run build first)\n' +
+		'  bundle --format deb [path]  Build a .deb into target/package (Linux, run build first)\n' +
+		'  completion <bash|zsh>  Print a shell completion script (no project required)\n' +
+		'  inspect [path]  Print project name/version, granted capabilities, bundle plan, and webview backend\n' +
 		'  help          Print this help text\n' +
 		'\nFlags:\n' +
-		'  --json        Print machine-readable JSON (doctor, build, dev, check, bundle); dev/bundle --json prints the plan only\n' +
+		'  --format <bundle|deb>  Bundle format for bundle (default bundle)\n' +
+		'  --json        Print machine-readable JSON (doctor, build, dev, check, bundle, inspect); dev/bundle --json prints the plan only\n' +
 		'  -h, --help    Print this help text\n'
 }
 
 // info_text returns framework information for the info command.
 pub fn info_text() string {
 	return 'name: vulpi\n' +
-		'version: 0.12.0\n' +
+		'version: 0.13.0\n' +
 		'license: MIT\n' +
 		'language: V (no Rust or Go core)\n' +
 		'maturity: pre-1.0; Linux CLI released, desktop backends platform-verified on CI runners\n' +
@@ -123,6 +181,14 @@ pub fn run_cli(argv []string) int {
 		return 2
 	}
 	match parsed.command {
+		'completion' {
+			script := completion_script(parsed.shell) or {
+				eprintln('error: ${err.msg()}')
+				return 2
+			}
+			print(script)
+			return 0
+		}
 		'help' {
 			print(help_text())
 			return 0
@@ -168,12 +234,21 @@ pub fn run_cli(argv []string) int {
 			return run_exec_in(plan.project_dir, plan.run_cmd)
 		}
 		'bundle' {
-			plan := bundle_plan(parsed.path) or {
+			format := if parsed.format == '' { 'bundle' } else { parsed.format }
+			plan := bundle_plan_format(parsed.path, format) or {
 				eprintln('error: ${err.msg()}')
 				return 1
 			}
 			if parsed.json {
 				println(bundle_plan_json(plan))
+				return 0
+			}
+			if plan.format == 'deb' {
+				deb_path := run_deb_package_plan(plan) or {
+					eprintln('error: ${err.msg()}')
+					return 1
+				}
+				println(deb_path)
 				return 0
 			}
 			written := run_bundle_plan(plan) or {
@@ -206,6 +281,18 @@ pub fn run_cli(argv []string) int {
 				println('{"command":"check","ok":${test_code == 0},"stage":"test","exit_code":${test_code},"project_dir":"${json_escape(plan.project_dir)}","project_name":"${json_escape(plan.project_name)}"}')
 			}
 			return test_code
+		}
+		'inspect' {
+			plan := inspect_plan(parsed.path) or {
+				eprintln('error: ${err.msg()}')
+				return 1
+			}
+			if parsed.json {
+				println(inspect_json(plan))
+			} else {
+				print(inspect_text(plan))
+			}
+			return 0
 		}
 		'doctor' {
 			checks := run_doctor()

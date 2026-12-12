@@ -32,7 +32,7 @@ beside the executable. Use `v -cc gcc` when compiling on Windows.
 V's trailing-struct argument syntax lets callers omit the configuration
 type and braces. Omitted fields use their defaults.
 
-```v
+```v ignore
 mut view := webview.create(title: 'My app', url: 'https://example.com') or { panic(err) }
 webview.run_with_tray(mut view, tooltip: 'My app') or { panic(err) }
 ```
