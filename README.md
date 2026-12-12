@@ -12,15 +12,15 @@ for native logic, without a Rust or Go core.
 |------|--------|
 | Design | 2 Designed |
 | Implementation | 3 Implemented, 4 Unit tested (Linux) |
-| Release | v0.1.0–v0.14.0 (cross-platform CLI archives, per STATUS.md) |
+| Release | v0.1.0–v0.15.0 (cross-platform CLI archives, per STATUS.md) |
 
-Vulpi has tagged releases (v0.1.0–v0.14.0, with cross-platform CLI archives,
-`SHA256SUMS`, CycloneDX SBOM, and build provenance attestations starting in
-`v0.14.0`) but no production-ready guarantee yet. Core modules (capabilities,
-ipc, platform, window, runtime, Linux WebKitGTK webview) and the `vulpi` CLI
-are implemented with unit tests on Linux. The macOS WKWebView and Windows
-WebView2 backends are platform-verified in CI and manual smokes per STATUS.md;
-physical Windows hardware is not yet verified.
+Vulpi has tagged releases (v0.1.0–v0.15.0, with cross-platform CLI archives,
+`SHA256SUMS`, CycloneDX SBOM, and build provenance attestations) but no
+production-ready guarantee yet. Core modules (capabilities, ipc, platform,
+window, runtime, Linux WebKitGTK webview) and the `vulpi` CLI are implemented
+with unit tests on Linux. The macOS WKWebView and Windows WebView2 backends are
+platform-verified in CI and manual smokes per STATUS.md; physical Windows
+hardware is not yet verified.
 
 ## Design principles
 
