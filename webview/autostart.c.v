@@ -19,7 +19,9 @@ $if linux || darwin || windows {
 			0 { AutostartState.disabled }
 			1 { AutostartState.enabled }
 			2 { AutostartState.requires_approval }
-			else { error('autostart: startup registration unavailable, failed or belongs to another executable') }
+			else {
+				error('autostart: startup registration unavailable, failed or belongs to another executable')
+			}
 		}
 	}
 }
