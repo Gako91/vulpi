@@ -13,37 +13,6 @@ module webview
 import vulpi.capabilities
 import vulpi.ipc
 
-// BridgeContext is the heap state shared with the native
-// `script-message-received` callback.
-//
-// It lives on the heap because the C signal connection keeps the
-// pointer as user_data after `install_bridge` returns; `LinuxWebView`
-// owns it for the life of the view. `enabled` is false until
-// `attach_bridge` supplies a router, so messages posted before that
-// are dropped without dispatch. `origin` is caller-supplied at attach
-// time and is passed to the capability check as-is.
-//
-// TODO(bridge-origin): derive the origin from the sending frame
-// instead of trusting the attach-time value. The installed headers
-// expose the view URI (`webkit_web_view_get_uri` in WebKitWebView.h),
-// but not a verified per-message frame origin on this signal, so no
-// stronger origin is claimed here.
-struct BridgeContext {
-mut:
-	// view is the WebKitWebView that responses are evaluated on.
-	view voidptr
-	// router dispatches gated messages; nil until attached.
-	router &ipc.Router
-	// perms gates every command before dispatch.
-	perms capabilities.PermissionSet
-	// window is the window name passed to the capability check.
-	window string
-	// origin is the origin passed to the capability check.
-	origin string
-	// enabled records whether a router has been attached.
-	enabled bool
-}
-
 // LinuxWebView is the Linux WebView backend (GTK 3 + WebKitGTK 4.1).
 // Its native handles are borrowed from GTK/WebKitGTK and are released
 // only by `close`; do not copy this struct after creation.

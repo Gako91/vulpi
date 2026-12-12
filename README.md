@@ -18,7 +18,7 @@ Vulpi is **not released**. There is no stable release, no published
 package, and no production-ready guarantee yet. Core modules
 (capabilities, ipc, platform, window, runtime, Linux WebKitGTK webview)
 and the `vulpi` CLI are implemented with unit tests on Linux.
-macOS and Windows backends return explicit unsupported errors.
+Windows backend returns an explicit unsupported error; the macOS WKWebView backend is implemented but not yet platform-verified.
 
 ## Design principles
 

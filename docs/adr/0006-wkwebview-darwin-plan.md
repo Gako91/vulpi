@@ -1,6 +1,6 @@
 # ADR 0006: macOS WKWebView backend plan
 
-Status: Proposed (research only, baseline `main@79f9b9f`; not implemented)
+Status: Implemented in code (Darwin backend + Objective-C shim + macOS CI build/test job); pending macOS CI platform verification (no local macOS host)
 
 Step 0 spike resolved on 2026-12-12: the manual `darwin-spike.yml`
 workflow (run 48924674009, macos-15) reported `objc: PASS` and

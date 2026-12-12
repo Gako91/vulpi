@@ -13,6 +13,36 @@ import x.json2
 import vulpi.capabilities
 import vulpi.ipc
 
+// BridgeContext is the heap state shared with the native script
+// message callback of a platform backend.
+//
+// It lives on the heap because the native registration keeps the
+// pointer after `attach_bridge` returns; the backend value owns it for
+// the life of the view. `enabled` is false until `attach_bridge`
+// supplies a router, so messages posted before that are dropped
+// without dispatch. `origin` is caller-supplied at attach time and is
+// passed to the capability check as-is.
+//
+// TODO(bridge-origin): derive the origin from the sending frame
+// instead of trusting the attach-time value. Neither backend exposes a
+// verified per-message frame origin on its message signal, so no
+// stronger origin is claimed here.
+struct BridgeContext {
+mut:
+	// view is the native view (or backend handle) that responses are evaluated on.
+	view voidptr
+	// router dispatches gated messages; nil until attached.
+	router &ipc.Router
+	// perms gates every command before dispatch.
+	perms capabilities.PermissionSet
+	// window is the window name passed to the capability check.
+	window string
+	// origin is the origin passed to the capability check.
+	origin string
+	// enabled records whether a router has been attached.
+	enabled bool
+}
+
 // parse_bridge_message parses one raw bridge message.
 //
 // The wire format is the JSON object posted by the injected bridge

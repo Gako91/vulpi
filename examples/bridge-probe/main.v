@@ -1,6 +1,6 @@
 // Example bridge-probe verifies native bridge dispatch on a live display.
 //
-// It opens a WebKitGTK window, loads page.html, grants only `os.info`
+// It opens a system webview window, loads page.html, grants only `os.info`
 // and `probe.done`, and lets the page invoke both. The `probe.done`
 // handler writes the page's report to /tmp/vulpi-bridge-probe.json so an
 // outer harness can verify granted dispatch and deny-by-default without
@@ -43,10 +43,21 @@ fn main() {
 		title: 'Vulpi Bridge Probe'
 		url:   'file://' + os.abs_path('examples/bridge-probe/page.html')
 	}) or { panic(err) }
-	if mut view is webview.LinuxWebView {
-		view.attach_bridge(mut router, perms, 'main', 'file://')
-		view.run()
-	} else {
-		panic('bridge-probe: Linux backend required')
+	$if darwin {
+		if mut view is webview.DarwinWebView {
+			view.attach_bridge(mut router, perms, 'main', 'file://')
+			view.run()
+		} else {
+			panic('bridge-probe: Darwin backend required')
+		}
+	} $else $if linux {
+		if mut view is webview.LinuxWebView {
+			view.attach_bridge(mut router, perms, 'main', 'file://')
+			view.run()
+		} else {
+			panic('bridge-probe: Linux backend required')
+		}
+	} $else {
+		panic('bridge-probe: no webview backend on this platform')
 	}
 }

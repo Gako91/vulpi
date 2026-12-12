@@ -14,6 +14,31 @@ jobs:
           stable: false
       - run: sudo apt-get update || true; sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
       - run: ./bin/test
+  darwin-webview:
+    name: darwin webview (macos-15)
+    runs-on: macos-15
+    env:
+      VJOBS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version: 'master'
+          check-latest: true
+          stable: false
+      # Build + unit tests only: never runs a GUI (no bridge-probe run,
+      # no `run()`). macOS runners have a live WindowServer, so the
+      # webview tests must not depend on display absence.
+      - name: Test vulpi/webview on Darwin
+        shell: bash
+        run: |
+          set -euo pipefail
+          v test vulpi/webview/
+      - name: Build bridge-probe example (link check only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          v -o "${RUNNER_TEMP}/vulpi-bridge-probe" examples/bridge-probe/
   compile:
     name: compile (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -32,11 +57,12 @@ jobs:
           stable: false
       # This job intentionally covers only platform-independent modules.
       # vulpi/webview and vulpi/window (the GUI backends, via vulpi/runtime
-      # and examples/minimal) are NOT built or tested here: on macOS and
-      # Windows there is no implemented webview backend (see
+      # and examples/minimal) are NOT built or tested here: Windows has
+      # no implemented webview backend yet (see
       # vulpi/webview/webview_unsupported.v), and no GTK/WebKitGTK system
-      # packages are installed. The Linux `test` job above remains the
-      # only job that exercises the GUI backends, via ./bin/test.
+      # packages are installed. The Linux `test` job exercises the Linux
+      # GUI backend via ./bin/test; the `darwin-webview` job above covers
+      # vulpi/webview and examples/bridge-probe on macOS (build + tests).
       - name: Note skipped GUI backends
         shell: bash
         run: echo "Skipping vulpi/webview, vulpi/window, vulpi/runtime and examples (GUI backends) on ${{ matrix.os }}; compiling platform-independent modules only."

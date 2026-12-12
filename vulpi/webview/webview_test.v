@@ -101,15 +101,24 @@ fn test_create_without_display_returns_typed_error() {
 		ensure_display() or {
 			assert err is NoDisplayError
 			assert err.msg().contains('no display')
-			create(Config{}) or {
-				$if linux {
+			mut view := create(Config{}) or {
+				$if linux || darwin {
 					assert err is NoDisplayError, 'expected NoDisplayError, got ${err}'
 				} $else {
 					assert err is UnsupportedError, 'expected UnsupportedError, got ${err}'
 				}
 				return
 			}
-			return error('create should fail without a display')
+			$if darwin {
+				// macOS runners have a live WindowServer even with DISPLAY
+				// cleared, so creation may succeed; close without run().
+				if mut view is DarwinWebView {
+					view.close()
+				}
+				return
+			} $else {
+				return error('create should fail without a display')
+			}
 		}
 		return error('ensure_display should fail without a display')
 	})!
@@ -169,6 +178,11 @@ fn test_bridge_noop_handler_is_safe() {
 	$if linux {
 		unsafe {
 			on_script_message_received(nil, nil, nil)
+		}
+	}
+	$if darwin {
+		unsafe {
+			on_darwin_script_message(nil, nil)
 		}
 	}
 	assert bridge_handler_name == 'vulpi'
