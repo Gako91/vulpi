@@ -45,6 +45,24 @@ fn posix_readlink_at(dir_fd i32, name string) !string {
 	return buf[..int(n)].bytestr()
 }
 
+// normalize_abs_lexical collapses `.` and `..` segments in an absolute path.
+fn normalize_abs_lexical(path string) string {
+	mut stack := []string{}
+	for seg in path.split('/') {
+		if seg == '' || seg == '.' {
+			continue
+		}
+		if seg == '..' {
+			if stack.len > 0 {
+				stack.pop()
+			}
+			continue
+		}
+		stack << seg
+	}
+	return '/' + stack.join('/')
+}
+
 // resolve_symlink_in_root resolves a symlink `target` encountered at
 // `dir_parts` inside `resolved_root`. Returns the new root-relative
 // path segments, or an error if the symlink escapes `resolved_root`.
@@ -53,22 +71,13 @@ fn resolve_symlink_in_root(resolved_root string, dir_parts []string, target stri
 		return error('vulpi.plugins.fs: empty symlink target in "${orig_path}"')
 	}
 	if target.starts_with('/') {
-		mut abs_stack := []string{}
-		for seg in target.split('/') {
-			if seg == '' || seg == '.' {
-				continue
-			}
-			if seg == '..' {
-				if abs_stack.len > 0 {
-					abs_stack.pop()
-				}
-				continue
-			}
-			abs_stack << seg
-		}
-		canon := '/' + abs_stack.join('/')
+		norm_target := normalize_abs_lexical(target)
+		canon := normalize_abs_lexical(resolved_existing(norm_target))
 		if resolved_root == '/' {
-			return abs_stack
+			if canon == '/' {
+				return []string{}
+			}
+			return canon.trim_left('/').split('/')
 		}
 		if canon == resolved_root {
 			return []string{}
