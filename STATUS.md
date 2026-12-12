@@ -1,5 +1,7 @@
 # STATUS
-Maturity scale: 1 Not started 2 Designed 3 Implemented 4 Unit tested 5 Integration tested 6 Platform verified 7 Security reviewed 8 Documented 9 Released 10 Production validated.
+Maturity scale: 1 Not started 2 Designed 3 Implemented 4 Unit tested
+5 Integration tested 6 Platform verified 7 Security reviewed 8 Documented
+9 Released 10 Production validated.
 
 | Area | Level | Evidence |
 |---|---|---|

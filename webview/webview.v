@@ -51,8 +51,12 @@
 module webview
 
 import os
+import vulpi.capabilities
+import vulpi.ipc
 
-// Config configures a WebView created by `create`.
+// Config configures a WebView created by `create`. Pass it explicitly
+// or use V trailing-struct arguments such as `create(title: 'My app')`.
+@[params]
 pub struct Config {
 pub:
 	// title is the initial window title. It may be empty.
@@ -65,25 +69,51 @@ pub:
 	url string
 	// debug enables developer tooling where the backend supports it.
 	debug bool
+	// visible controls whether the window is initially visible (default true).
+	visible bool = true
+	// exit_on_last_window_closed terminates the event loop when the last
+	// window closes (default true).
+	exit_on_last_window_closed bool = true
+	// max_payload_bytes caps incoming bridge message JSON size in bytes
+	// before decoding (default 1 MiB).
+	max_payload_bytes int = 1024 * 1024
+	// allow_subframe_origins opts specific iframe origins into receiving
+	// the injected bridge. Empty (default) injects top-frame only.
+	allow_subframe_origins []string
+	// navigation_allowlist lists explicitly permitted external URLs/origins
+	// when `allow_remote_navigation` is enabled.
+	navigation_allowlist []string
+	// allow_remote_navigation permits top-level navigation to allowlisted
+	// remote http(s) URLs. Defaults to false (deny external navigations).
+	allow_remote_navigation bool
+	// allow_insecure_http permits plain http:// for allowlisted non-loopback
+	// hosts when `allow_remote_navigation` is enabled.
+	allow_insecure_http bool
+	// csp specifies an optional Content-Security-Policy header/meta string.
+	csp string
+	// user_data_folder overrides the Windows WebView2 user data directory.
+	// Empty defaults to `%LOCALAPPDATA%\<app_id>\WebView2`.
+	user_data_folder string
+	// app_id identifies the application for WebView2 user data storage.
+	app_id string = 'vulpi'
 }
 
 // bridge_script_source is the JavaScript injected at document start by the
-// Linux backend. It defines `window.__vulpi__`:
+// platform backends. It defines `window.__vulpi__`:
 //
-//   - `invoke(command, args)` builds a message
+//   - `invoke(command, args, options)` builds a message
 //     `{"id": "...", "command": "...", "payload": "..."}`, posts its
 //     JSON text through `window.webkit.messageHandlers.vulpi`, and
-//     returns a Promise for the native result. A non-string `args`
-//     value is encoded with `JSON.stringify`; a string `args` is used
-//     as the payload unchanged. It throws when the handler is
-//     unavailable. `_resolve(id, result)` and `_reject(id, message)`
-//     are the native response entry points: they settle the pending
-//     promise for `id` and report whether one was pending.
-//   - `listen(event, callback)` registers a local listener and returns
-//     a cleanup function that removes exactly that registration.
-//   - `emit(event, payload)` is a local stub: it synchronously calls
-//     the listeners registered for `event` and returns how many ran.
-//     Native-to-JS event delivery is not wired yet.
+//     returns a Promise for the native result (supporting `timeoutMs`
+//     and `AbortSignal`). `_resolve(id, result)` and `_reject(id, message)`
+//     settle pending promises.
+//   - `cancel(id)` sends `ipc.cancel` for an in-flight request or channel.
+//   - `invokeBinary(command, bytes, mimeType)` encodes binary payloads into
+//     a `BinaryEnvelope` and invokes `command`.
+//   - `listen(event, callback)` registers a listener and returns a cleanup fn.
+//   - `listenChannel(id, handlers)` subscribes to `channel:<id>:{data,end,error}`.
+//   - `emit(event, payload)` dispatches events to listeners (used by both
+//     local JS emitters and native-to-JS `bridge_emit_script` / PR #8).
 //
 // The script never evaluates arbitrary code: it contains no dynamic
 // code execution and only posts the fixed-shape JSON message above.
@@ -94,12 +124,46 @@ pub const bridge_script_source = '(function () {
   if (window.__vulpi__) {
     return;
   }
+  if (window !== window.top && !window.__vulpi_allow_subframe__) {
+    return;
+  }
   var nextId = 0;
   var listeners = Object.create(null);
   var pending = Object.create(null);
+  function postRaw(message) {
+    var handlers = window.webkit && window.webkit.messageHandlers;
+    var handler = handlers && handlers.vulpi;
+    if (!handler || typeof handler.postMessage !== "function") {
+      throw new Error("vulpi: vulpi message handler is not available");
+    }
+    handler.postMessage(JSON.stringify(message));
+  }
+  function cancel(id) {
+    if (typeof id !== "string" || id.length === 0) {
+      return false;
+    }
+    var entry = pending[id];
+    if (entry) {
+      delete pending[id];
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+      }
+      entry.reject(new Error("vulpi: request cancelled"));
+    }
+    try {
+      postRaw({ id: "cancel-" + id, command: "ipc.cancel", payload: id });
+    } catch (_err) {
+      return false;
+    }
+    return true;
+  }
   function invoke(command, args) {
     if (typeof command !== "string" || command.length === 0) {
       throw new TypeError("vulpi: invoke requires a non-empty command string");
+    }
+    var opts = arguments.length > 2 && arguments[2] ? arguments[2] : {};
+    if (opts.signal && opts.signal.aborted) {
+      return Promise.reject(new Error("vulpi: request aborted"));
     }
     nextId += 1;
     var id = "vulpi-" + Date.now().toString(36) + "-" + nextId.toString(36);
@@ -111,15 +175,53 @@ pub const bridge_script_source = '(function () {
       throw new Error("vulpi: vulpi message handler is not available");
     }
     var promise = new Promise(function (resolve, reject) {
-      pending[id] = { resolve: resolve, reject: reject };
+      var entry = { resolve: resolve, reject: reject, timer: null };
+      if (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) {
+        entry.timer = setTimeout(function () {
+          if (pending[id]) {
+            delete pending[id];
+            cancel(id);
+            reject(new Error("vulpi: request timed out"));
+          }
+        }, opts.timeoutMs);
+      }
+      if (opts.signal && typeof opts.signal.addEventListener === "function") {
+        opts.signal.addEventListener("abort", function () {
+          cancel(id);
+        }, { once: true });
+      }
+      pending[id] = entry;
     });
     try {
       handler.postMessage(JSON.stringify(message));
     } catch (err) {
+      if (pending[id] && pending[id].timer) {
+        clearTimeout(pending[id].timer);
+      }
       delete pending[id];
       throw err;
     }
     return promise;
+  }
+  function toBase64(bytes) {
+    var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var binary = "";
+    for (var i = 0; i < arr.length; i += 1) {
+      binary += String.fromCharCode(arr[i]);
+    }
+    return btoa(binary);
+  }
+  function invokeBinary(command, bytes, mimeType) {
+    var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    nextId += 1;
+    var binId = "bin-" + Date.now().toString(36) + "-" + nextId.toString(36);
+    var envelope = JSON.stringify({
+      id: binId,
+      mime_type: mimeType || "application/octet-stream",
+      total_bytes: arr.length,
+      data_b64: toBase64(arr)
+    });
+    return invoke(command, envelope);
   }
   function _resolve(id, result) {
     var entry = pending[id];
@@ -127,6 +229,9 @@ pub const bridge_script_source = '(function () {
       return false;
     }
     delete pending[id];
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+    }
     entry.resolve(result);
     return true;
   }
@@ -136,6 +241,9 @@ pub const bridge_script_source = '(function () {
       return false;
     }
     delete pending[id];
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+    }
     entry.reject(new Error(String(message)));
     return true;
   }
@@ -166,6 +274,24 @@ pub const bridge_script_source = '(function () {
       }
     };
   }
+  function listenChannel(id, handlers) {
+    var opts = handlers || {};
+    var unsubs = [];
+    if (typeof opts.onData === "function") {
+      unsubs.push(listen("channel:" + id + ":data", opts.onData));
+    }
+    if (typeof opts.onEnd === "function") {
+      unsubs.push(listen("channel:" + id + ":end", opts.onEnd));
+    }
+    if (typeof opts.onError === "function") {
+      unsubs.push(listen("channel:" + id + ":error", opts.onError));
+    }
+    return function closeChannel() {
+      for (var i = 0; i < unsubs.length; i += 1) {
+        unsubs[i]();
+      }
+    };
+  }
   function emit(event, payload) {
     var list = (listeners[event] || []).slice();
     for (var i = 0; i < list.length; i += 1) {
@@ -173,7 +299,16 @@ pub const bridge_script_source = '(function () {
     }
     return list.length;
   }
-  window.__vulpi__ = Object.freeze({ invoke: invoke, listen: listen, emit: emit, _resolve: _resolve, _reject: _reject });
+  window.__vulpi__ = Object.freeze({
+    invoke: invoke,
+    invokeBinary: invokeBinary,
+    cancel: cancel,
+    listen: listen,
+    listenChannel: listenChannel,
+    emit: emit,
+    _resolve: _resolve,
+    _reject: _reject
+  });
 })();
 '
 
@@ -194,12 +329,56 @@ pub fn bridge_script() string {
 // All methods must be called on the main thread (see module docs) and
 // return an error instead of panicking on backend failure.
 pub interface WebView {
-	// navigate loads `url` (UTF-8, http/https/file/about schemes only).
+	// navigate loads `url` (UTF-8, http/https/file/about/vulpi schemes only).
 	navigate(url string) !
 	// eval evaluates `js` (UTF-8, non-empty) in the current page.
 	eval(js string) !
 	// set_title sets the window title to `title` (UTF-8).
 	set_title(title string) !
+}
+
+// BridgeHost is an optional sub-interface implemented by backends that
+// support attaching an IPC router and capability set without `$if` casts.
+pub interface BridgeHost {
+mut:
+	// attach_bridge binds `router` and `perms` for `window` at `origin`.
+	attach_bridge(mut router ipc.Router, perms capabilities.PermissionSet, window string, origin string)
+}
+
+// ClosableWebView is an optional sub-interface implemented by backends that
+// support explicit window/view teardown.
+pub interface ClosableWebView {
+mut:
+	// close releases native handles and decrements the window refcount.
+	close()
+}
+
+// RunnableWebView is an optional sub-interface implemented by backends that
+// host a blocking GUI event loop.
+pub interface RunnableWebView {
+	// run enters the platform event loop until the last window closes.
+	run()
+}
+
+// HtmlLoader is an optional sub-interface implemented by backends that
+// support loading raw HTML documents directly (`load_html`).
+pub interface HtmlLoader {
+	// load_html loads an in-memory HTML document into the webview.
+	load_html(html string) !
+}
+
+// EvalResultHost is an optional sub-interface implemented by backends that
+// support returning JavaScript evaluation results asynchronously.
+pub interface EvalResultHost {
+	// eval_result evaluates `js` and delivers the result or error to `cb`.
+	eval_result(js string, cb EvalCallback) !
+}
+
+// EventEmitterHost is an optional sub-interface implemented by backends
+// that support pushing native events to `window.__vulpi__.emit`.
+pub interface EventEmitterHost {
+	// emit dispatches an event to JS listeners via `window.__vulpi__.emit`.
+	emit(event string, payload_json string) !
 }
 
 // UnsupportedError is returned on platforms without a webview backend,
@@ -284,19 +463,31 @@ pub fn (cfg Config) validate() ! {
 			message: 'webview: height must be between 1 and 16384, got ${cfg.height}'
 		}
 	}
+	if cfg.max_payload_bytes < 0 {
+		return InvalidConfigError{
+			message: 'webview: max_payload_bytes must be non-negative, got ${cfg.max_payload_bytes}'
+		}
+	}
 	if cfg.url != '' {
 		validate_url(cfg.url)!
 	}
 }
 
-// validate_url checks that `url` uses an allowed scheme.
+// validate_url checks that `url` uses an allowed scheme (`http://`,
+// `https://`, `file://`, `about:`, or `vulpi://`).
 pub fn validate_url(url string) ! {
+	if url.contains('\0') {
+		return InvalidConfigError{
+			message: 'webview: url must not contain null bytes'
+		}
+	}
 	if url.starts_with('https://') || url.starts_with('http://')
-		|| url.starts_with('file://') || url.starts_with('about:') {
+		|| url.starts_with('file://') || url.starts_with('about:')
+		|| url.starts_with('vulpi://') {
 		return
 	}
 	return InvalidConfigError{
-		message: 'webview: url must use http://, https://, file:// or about: scheme, got "${url}"'
+		message: 'webview: url must use http://, https://, file://, about: or vulpi:// scheme, got "${url}"'
 	}
 }
 
@@ -333,12 +524,140 @@ pub fn unsupported_error(platform string) UnsupportedError {
 }
 
 // create validates `cfg`, checks for a display, and creates a WebView
-// using the platform backend.
+// using the platform backend. Use `create(title: 'My app', url: 'about:blank')`
+// or `create(Config{...})`; omitted fields retain their defaults.
 //
 // On unsupported platforms it returns UnsupportedError. On Linux with
 // no display it returns NoDisplayError before any GTK call, so it is
 // safe to call from headless processes, CI, and tests.
 pub fn create(cfg Config) !WebView {
 	cfg.validate()!
+	record_main_thread(false)
 	return create_backend(cfg)
+}
+
+// attach_view_bridge attaches `router`, `perms`, `window`, and `origin`
+// to `view` without requiring platform `$if` casting in callers.
+pub fn attach_view_bridge(mut view WebView, mut router ipc.Router, perms capabilities.PermissionSet, window string, origin string) ! {
+	$if linux {
+		if mut view is LinuxWebView {
+			view.attach_bridge(mut router, perms, window, origin)
+			return
+		}
+	} $else $if darwin {
+		if mut view is DarwinWebView {
+			view.attach_bridge(mut router, perms, window, origin)
+			return
+		}
+	} $else $if windows {
+		if mut view is WindowsWebView {
+			view.attach_bridge(mut router, perms, window, origin)
+			return
+		}
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement BridgeHost'
+	}
+}
+
+// run_view enters the platform event loop on `view`.
+pub fn run_view(view WebView) ! {
+	$if linux {
+		if view is LinuxWebView {
+			view.run()
+			return
+		}
+	} $else $if darwin {
+		if view is DarwinWebView {
+			view.run()
+			return
+		}
+	} $else $if windows {
+		if view is WindowsWebView {
+			view.run()
+			return
+		}
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement RunnableWebView'
+	}
+}
+
+// close_view closes `view` and releases its native resources.
+pub fn close_view(mut view WebView) ! {
+	$if linux {
+		if mut view is LinuxWebView {
+			view.close()
+			return
+		}
+	} $else $if darwin {
+		if mut view is DarwinWebView {
+			view.close()
+			return
+		}
+	} $else $if windows {
+		if mut view is WindowsWebView {
+			view.close()
+			return
+		}
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement ClosableWebView'
+	}
+}
+
+// load_html loads `html` directly into `view`.
+pub fn load_html(view WebView, html string) ! {
+	$if linux {
+		if view is LinuxWebView {
+			view.load_html(html)!
+			return
+		}
+	} $else $if darwin {
+		if view is DarwinWebView {
+			view.load_html(html)!
+			return
+		}
+	} $else $if windows {
+		if view is WindowsWebView {
+			view.load_html(html)!
+			return
+		}
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement HtmlLoader'
+	}
+}
+
+// eval_result evaluates `js` in `view` and passes the outcome to `cb`.
+pub fn eval_result(view WebView, js string, cb EvalCallback) ! {
+	$if linux {
+		if view is LinuxWebView {
+			view.eval_result(js, cb)!
+			return
+		}
+	} $else $if darwin {
+		if view is DarwinWebView {
+			view.eval_result(js, cb)!
+			return
+		}
+	} $else $if windows {
+		if view is WindowsWebView {
+			view.eval_result(js, cb)!
+			return
+		}
+	}
+	return UnsupportedError{
+		message: 'webview: backend does not implement EvalResultHost'
+	}
+}
+
+// emit_event pushes a native-to-JS event via `window.__vulpi__.emit`.
+pub fn emit_event(view WebView, event string, payload_json string) ! {
+	if event.trim_space() == '' {
+		return InvalidConfigError{
+			message: 'webview: emit_event requires a non-empty event name'
+		}
+	}
+	view.eval(bridge_emit_script(event, payload_json))!
 }
