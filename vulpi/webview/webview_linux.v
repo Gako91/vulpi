@@ -170,7 +170,9 @@ fn on_script_message_received(_manager voidptr, js_result voidptr, user_data voi
 		if c_text == nil {
 			return
 		}
-		raw := c_text.vstring()
+		// Clone before freeing: vstring() wraps the C buffer without
+		// copying, so the V string must own its bytes before g_free.
+		raw := c_text.vstring().clone()
 		C.g_free(voidptr(c_text))
 		outcome := handle_bridge_message(raw, *ctx.router, ctx.perms, ctx.window,
 			ctx.origin)

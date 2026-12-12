@@ -1,0 +1,13 @@
+<!doctype html>
+<title>Bridge Probe</title>
+<h1>Bridge probe</h1>
+<script>
+window.addEventListener('load', async () => {
+  const out = { granted: null, denied: null };
+  try { out.granted = await window.__vulpi__.invoke('os.info', ''); }
+  catch (e) { out.granted = 'ERROR:' + e.message; }
+  try { out.denied = await window.__vulpi__.invoke('fs.read', '/etc/passwd'); }
+  catch (e) { out.denied = 'DENIED:' + e.message; }
+  await window.__vulpi__.invoke('probe.done', JSON.stringify(out));
+});
+</script>
