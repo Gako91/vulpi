@@ -6,7 +6,8 @@ cmd/vulpi/vulpi
 examples/minimal/minimal
 
 # Binaries and executables produced by `v .` / `v run`
-/bin/
+/bin/*
+!/bin/test
 *.exe
 
 # Editor and OS noise

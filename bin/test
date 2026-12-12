@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export VJOBS="${VJOBS:-1}"
+v fmt -verify vulpi cmd examples
+for m in capabilities ipc platform window runtime webview plugins updater bundler; do v test "vulpi/$m/"; done
+v test cmd/vulpi/
+v -o /tmp/vulpi-cli-test cmd/vulpi/
+v -o /tmp/vulpi-minimal-test examples/minimal/
+echo "all gates passed"
