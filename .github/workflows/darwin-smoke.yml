@@ -1,0 +1,76 @@
+name: Darwin runtime smoke
+# Manual only: runs the real bridge-probe GUI on a macos-15 runner
+# (ADR 0007 Tier 3). Not part of push CI because it needs a live
+# WKWebView runtime and a window server; the runner provides both,
+# but this stays opt-in until it proves stable.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  darwin-smoke:
+    name: darwin runtime smoke (macos-15)
+    runs-on: macos-15
+    env:
+      VJOBS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version: 'master'
+          check-latest: true
+          stable: false
+      - name: Build bridge-probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          v -o "${RUNNER_TEMP}/vulpi-bridge-probe" examples/bridge-probe/
+      - name: Run bridge-probe (60s budget)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # probe writes <temp>/vulpi-bridge-probe.json via os.temp_dir();
+          # V's os.temp_dir() on macOS returns /tmp unconditionally (it
+          # does not honour TMPDIR), so poll /tmp and $TMPDIR.
+          result="/tmp/vulpi-bridge-probe.json"
+          alt_result="${TMPDIR:-/tmp}/vulpi-bridge-probe.json"
+          rm -f "$result" "$alt_result"
+          log="${RUNNER_TEMP}/probe.log"
+          err="${RUNNER_TEMP}/probe.log.err"
+          # Run from the repo root: the probe resolves
+          # examples/bridge-probe/page.html relative to the cwd.
+          "${RUNNER_TEMP}/vulpi-bridge-probe" >"$log" 2>"$err" &
+          pid=$!
+          deadline=$((SECONDS + 60))
+          while [ "$SECONDS" -lt "$deadline" ] && [ ! -f "$result" ] && [ ! -f "$alt_result" ] && kill -0 "$pid" 2>/dev/null; do
+            sleep 2
+          done
+          if [ -f "$alt_result" ] && [ ! -f "$result" ]; then result="$alt_result"; fi
+          if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            sleep 2
+            kill -9 "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          fi
+          if [ -f "$log" ]; then echo '--- probe stdout ---'; cat "$log"; fi
+          if [ -f "$err" ]; then echo '--- probe stderr ---'; cat "$err"; fi
+          if [ ! -f "$result" ]; then
+            echo "bridge-probe produced no result file in 60s" >&2
+            exit 1
+          fi
+          echo '--- probe result ---'
+          cat "$result"
+          python3 - "$result" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding='utf-8') as f:
+              data = json.load(f)
+          granted = data.get('granted')
+          denied = data.get('denied')
+          assert granted and not str(granted).startswith('ERROR:'), \
+              f'granted os.info failed: {granted}'
+          assert isinstance(denied, str) and denied.startswith('DENIED:'), \
+              f'deny-by-default failed: {denied}'
+          PY
+          echo 'darwin runtime smoke: PASS'
