@@ -67,7 +67,9 @@ Breaking change: existing `~/.vmodules/vulpi` links that pointed at the
 old nested `vulpi/` directory inside the checkout must be re-pointed at
 the repository root, or replaced by `v install --git` above.
 
-CLI commands: `doctor`, `info`, `capabilities`, `build`, `dev`, `check`, and `bundle [path]` (bundles a built project into `target/bundle/`; run `build` first, `--json` prints the plan only).
+CLI commands: `doctor`, `info`, `capabilities`, `build`, `dev`, `check`, and
+`bundle [path]` (bundles a built project into `target/bundle/`; run `build`
+first, `--json` prints the plan only).
 
 ## Repository layout
 
@@ -82,11 +84,13 @@ repository root is a submodule. Each submodule also keeps its own
 ├── cmd/
 │   └── vulpi/            # vulpi command entry point
 ├── docs/
+│   ├── system_tray.md    # Desktop tray guide
 │   └── adr/              # Architecture Decision Records
 ├── examples/
 │   ├── bridge-probe/     # Bridge dispatch probe
 │   ├── minimal/          # Minimal example application
-│   └── notes/            # Notes example (headless MockBackend, storage-plugin persistence verified headless; live GUI not verified)
+│   ├── notes/            # Notes example (headless MockBackend, storage-plugin persistence verified headless; live GUI not verified)
+│   └── tray/             # Desktop system tray and background lifecycle
 ├── capabilities/         # vulpi.capabilities — deny-by-default capability model
 ├── ipc/                  # vulpi.ipc — typed IPC between web UI and V
 ├── platform/             # vulpi.platform — OS platform abstraction
@@ -110,6 +114,30 @@ module from the checkout when the checkout directory is named `vulpi`
 (as in CI). A checkout under a different name needs the install or the
 `~/.vmodules/vulpi` link above.
 
+## System tray (desktop)
+
+Opt in with `webview.run_with_tray` to keep a window alive when it is
+closed, restore it from a native tray menu and quit explicitly. Linux
+uses GTK 3 XEmbed on X11 and StatusNotifierItem/dbusmenu on Wayland,
+macOS uses NSStatusItem, and Windows uses Shell_NotifyIconW.
+Linux requires a compatible tray host; without one, closing the window
+exits normally (a missing Wayland session bus is a setup error).
+
+```v ignore
+import vulpi.webview
+
+fn main() {
+	mut view := webview.create(title: 'Vulpi Tray', url: 'about:blank') or { panic(err) }
+	webview.run_with_tray(mut view, tooltip: 'Vulpi Tray') or { panic(err) }
+}
+```
+
+Run the complete example with `v run examples/tray/` (see Windows build
+requirements in the example). See the [system tray guide](docs/system_tray.md)
+for API defaults, platform requirements, ownership and errors, and the
+[tray example](examples/tray/README.md) for manual acceptance steps.
+The new backends have not yet been live GUI verified.
+
 ## Website
 
 There is no `vulpi.dev` site. A project site is TBD; when it exists it
@@ -119,3 +147,8 @@ canonical source of information.
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Vulpi Contributors.
+
+## Native menus
+
+See [Native menus](webview/MENUS.md) for the application and context menu
+API, selection events, limitations, and desktop verification instructions.

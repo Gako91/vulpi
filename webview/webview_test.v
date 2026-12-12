@@ -1,6 +1,7 @@
 module webview
 
 import os
+import vulpi.ipc
 
 // test_config_defaults_are_valid checks default Config passes validation.
 fn test_config_defaults_are_valid() {
@@ -46,7 +47,9 @@ fn test_config_accepts_allowed_urls() {
 	Config{ url: 'http://localhost:8080/index.html' }.validate()!
 	Config{ url: 'file:///tmp/index.html' }.validate()!
 	Config{ url: 'about:blank' }.validate()!
+	Config{ url: 'vulpi://app/index.html' }.validate()!
 	validate_url('https://example.com/path?q=1')!
+	validate_url('vulpi://app/assets/main.js')!
 }
 
 // test_validate_url_rejects_empty_and_relative checks relative URLs fail.
@@ -101,7 +104,7 @@ fn test_create_without_display_returns_typed_error() {
 		ensure_display() or {
 			assert err is NoDisplayError
 			assert err.msg().contains('no display')
-			mut view := create(Config{}) or {
+			mut view := create() or {
 				$if linux || darwin {
 					assert err is NoDisplayError, 'expected NoDisplayError, got ${err}'
 				} $else $if windows {
@@ -113,6 +116,21 @@ fn test_create_without_display_returns_typed_error() {
 				}
 				return
 			}
+			// Live desktop runners can also exercise native installation,
+			// replacement, and removal without entering a GUI event loop.
+			menu := [MenuItem{
+				kind:     .submenu
+				label:    'File'
+				children: [
+					MenuItem{
+						id:    'open'
+						label: 'Open'
+					},
+				]
+			}]
+			view.set_menu(menu)!
+			view.set_menu(menu)!
+			view.set_menu([]MenuItem{})!
 			$if darwin {
 				// macOS runners have a live WindowServer even with DISPLAY
 				// cleared, so creation may succeed; close without run().
@@ -193,12 +211,12 @@ fn test_bridge_noop_handler_is_safe() {
 	}
 	$if darwin {
 		unsafe {
-			on_darwin_script_message(nil, nil)
+			on_darwin_script_message(nil, nil, nil)
 		}
 	}
 	$if windows {
 		unsafe {
-			on_windows_script_message(nil, nil)
+			on_windows_script_message(nil, nil, nil)
 		}
 	}
 	assert bridge_handler_name == 'vulpi'
@@ -213,4 +231,191 @@ fn test_create_validates_config_before_display_check() {
 		}
 		return error('create should reject invalid config')
 	})!
+}
+
+// test_create_short_syntax_validates_before_native_calls verifies that
+// named trailing arguments are accepted and use the same validation.
+fn test_create_short_syntax_validates_before_native_calls() {
+	create(title: 'Short syntax', url: 'about:blank', width: 0) or {
+		assert err is InvalidConfigError
+		assert err.msg().contains('width')
+		return
+	}
+	assert false, 'expected invalid width before native access'
+}
+
+// test_config_supports_trailing_params checks @[params] compatibility.
+fn test_config_supports_trailing_params() {
+	cfg := Config{
+		title:  'Trailing'
+		width:  1280
+		height: 720
+		url:    'vulpi://app/'
+		debug:  true
+	}
+	cfg.validate()!
+	assert cfg.visible
+	assert cfg.exit_on_last_window_closed
+	assert cfg.max_payload_bytes == 1024 * 1024
+	assert cfg.app_id == 'vulpi'
+}
+
+// test_window_manager_refcounts_multi_window_shutdown verifies secondary
+// window close never triggers quit while closing the last window does.
+fn test_window_manager_refcounts_multi_window_shutdown() {
+	reset_window_manager()
+	defer { reset_window_manager() }
+	w1 := register_window(true)
+	w2 := register_window(true)
+	assert open_window_count() == 2
+	// Closing secondary window must NOT signal quit.
+	assert !mark_window_closed(w2)
+	assert open_window_count() == 1
+	// Idempotent re-close on w2 must NOT decrement or signal quit.
+	assert !mark_window_closed(w2)
+	assert open_window_count() == 1
+	// Closing final window with exit_on_last=true DOES signal quit.
+	assert mark_window_closed(w1)
+	assert open_window_count() == 0
+
+	// When exit_on_last_window_closed is false, last close does NOT quit.
+	w3 := register_window(false)
+	assert !mark_window_closed(w3)
+	assert open_window_count() == 0
+}
+
+// test_bridge_context_gc_registry verifies pin/unpin lifecycle.
+fn test_bridge_context_gc_registry() {
+	reset_window_manager()
+	defer { reset_window_manager() }
+	ctx := &BridgeContext{
+		router: &ipc.Router{}
+	}
+	retain_bridge_context(42, ctx)
+	assert retained_bridge_count() == 1
+	release_bridge_context(42)
+	assert retained_bridge_count() == 0
+}
+
+// test_origin_extraction_and_bridge_origin_verification tests TODO(bridge-origin) closure.
+fn test_origin_extraction_and_bridge_origin_verification() {
+	assert extract_origin('https://example.com:8443/path?x=1') == 'https://example.com:8443'
+	assert extract_origin('http://localhost:5173/app') == 'http://localhost:5173'
+	assert extract_origin('vulpi://app/index.html') == 'vulpi://app'
+	assert extract_origin('file:///home/user/index.html') == 'file://'
+	assert extract_origin('about:blank') == 'about:blank'
+	assert extract_origin('javascript:alert(1)') == ''
+	assert extract_origin('data:text/html,<script>') == ''
+	assert extract_origin('https://user:pass@evil.com/') == ''
+
+	assert is_bridge_origin_allowed('vulpi://app', 'vulpi://app', [])
+	assert !is_bridge_origin_allowed('https://evil.com', 'vulpi://app', [])
+	assert !is_bridge_origin_allowed('', 'vulpi://app', [])
+	assert is_bridge_origin_allowed('https://widget.example.com', 'vulpi://app', [
+		'https://widget.example.com',
+	])
+}
+
+// test_navigation_guard_and_popup_policy checks default-deny navigation.
+fn test_navigation_guard_and_popup_policy() {
+	cfg := Config{
+		url: 'vulpi://app/index.html'
+	}
+	assert check_navigation('vulpi://app/about', cfg)
+	assert check_navigation('about:blank', cfg)
+	assert !check_navigation('javascript:alert(1)', cfg)
+	assert !check_navigation('data:text/html,hi', cfg)
+	assert !check_navigation('https://evil.com/phish', cfg)
+	assert !should_allow_popup('https://evil.com', cfg)
+
+	allow_cfg := Config{
+		url:                     'vulpi://app/'
+		allow_remote_navigation: true
+		navigation_allowlist:    ['https://docs.vulpi.dev']
+	}
+	assert check_navigation('https://docs.vulpi.dev/guide', allow_cfg)
+	assert !check_navigation('http://docs.vulpi.dev/guide', allow_cfg)
+	assert !check_navigation('https://other.example.com', allow_cfg)
+	assert should_allow_popup('https://docs.vulpi.dev/guide', allow_cfg)
+	assert effective_csp(cfg).contains("default-src 'self' vulpi:")
+}
+
+// test_protocol_registry_serves_assets_and_blocks_traversal tests vulpi://app/ and vulpi://ipc-bin/.
+fn test_protocol_registry_serves_assets_and_blocks_traversal() {
+	mut reg := new_protocol_registry()
+	reg.register_text_asset('index.html', '<h1>Vulpi</h1>', '')!
+	reg.register_text_asset('/assets/app.js', 'console.log(1);', '')!
+
+	idx := reg.resolve_uri('vulpi://app/')!
+	assert idx.status == 200
+	assert idx.mime_type == 'text/html; charset=utf-8'
+	assert idx.body.bytestr() == '<h1>Vulpi</h1>'
+	assert idx.headers['Content-Security-Policy'] or { '' }.contains("default-src 'self'")
+	assert idx.headers['X-Content-Type-Options'] or { '' } == 'nosniff'
+
+	js := reg.resolve_uri('vulpi://app/assets/app.js')!
+	assert js.status == 200
+	assert js.mime_type == 'application/javascript; charset=utf-8'
+
+	// SPA fallback for extensionless route
+	spa := reg.resolve_uri('vulpi://app/notes/42')!
+	assert spa.status == 200
+	assert spa.body.bytestr() == '<h1>Vulpi</h1>'
+
+	// Missing static file with extension returns 404
+	missing := reg.resolve_uri('vulpi://app/missing.png')!
+	assert missing.status == 404
+
+	// Traversal rejection
+	mut trav_failed := false
+	reg.resolve_uri('vulpi://app/../etc/passwd') or { trav_failed = true }
+	assert trav_failed
+	mut enc_trav_failed := false
+	reg.resolve_uri('vulpi://app/%2e%2e/secret') or { enc_trav_failed = true }
+	assert enc_trav_failed
+
+	// BinaryStore via vulpi://ipc-bin/<id>
+	mut store := ipc.new_binary_store(1024)
+	uri := store.put(ipc.BinaryPayload{
+		id:        'blob-1'
+		mime_type: 'application/octet-stream'
+		data:      [u8(1), 2, 3, 4]
+	})!
+	reg.attach_binary_store(&store)
+	bin_resp := reg.resolve_uri(uri)!
+	assert bin_resp.status == 200
+	assert bin_resp.body == [u8(1), 2, 3, 4]
+}
+
+// test_linux_session_detection_matrix verifies Wayland/X11/XWayland resolution.
+fn test_linux_session_detection_matrix() {
+	assert resolve_linux_display_backend('wayland', '', 'wayland-0', '') == .wayland
+	assert resolve_linux_display_backend('wayland', 'wayland', 'wayland-0', ':0') == .wayland
+	assert resolve_linux_display_backend('wayland', 'x11', 'wayland-0', ':0') == .xwayland
+	assert resolve_linux_display_backend('x11', '', '', ':0') == .x11
+	assert resolve_linux_display_backend('', '', '', '') == .unknown
+}
+
+// test_main_thread_affinity_and_dispatcher verifies main-thread checks.
+fn test_main_thread_affinity_and_dispatcher() {
+	reset_dispatcher()
+	defer { reset_dispatcher() }
+	record_main_thread(true)
+	assert is_main_thread()
+	assert_main_thread()!
+
+	ch := chan bool{cap: 1}
+	spawn fn (out chan bool) {
+		is_main := is_main_thread()
+		out <- is_main
+	}(ch)
+	worker_is_main := <-ch
+	assert !worker_is_main
+
+	mut nil_failed := false
+	dispatch_main(unsafe { nil }) or {
+		assert err is InvalidConfigError
+		nil_failed = true
+	}
+	assert nil_failed
 }

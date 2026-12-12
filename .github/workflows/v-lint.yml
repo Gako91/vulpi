@@ -1,0 +1,199 @@
+name: V Lint
+
+env:
+  VJOBS: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect lint-relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_lint: ${{ steps.filter.outputs.run_lint }}
+    steps:
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run_lint=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+          else
+            base="$PUSH_BEFORE_SHA"
+            head="HEAD"
+          fi
+          if [[ -z "$base" || "$base" =~ ^0{40}$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "run_lint=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t changed < <(git diff --name-only "$base" "$head")
+          run_lint=false
+          for f in "${changed[@]}"; do
+            case "$f" in
+              *.md|*.v|tools/audit_public_docs.py|bin/test|.github/workflows/v-lint.yml)
+                run_lint=true
+                break
+                ;;
+            esac
+          done
+          echo "run_lint=$run_lint" >> "$GITHUB_OUTPUT"
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.run_lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: vulpi
+          fetch-depth: 0
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Link Vulpi into V modules
+        run: |
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Select Markdown files
+        id: markdown
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$PR_BASE_SHA"
+          else
+            base="$PUSH_BASE_SHA"
+          fi
+          if [[ -z "$base" || "$base" =~ ^0{40}$ ]] || ! git -C vulpi cat-file -e "${base}^{commit}" 2>/dev/null; then
+            markdown_files="$(git -C vulpi ls-files '*.md')"
+          else
+            changed_files="$(git -C vulpi diff --name-only "$base" HEAD)"
+            if grep -qE '\.v$' <<< "$changed_files"; then
+              markdown_files="$(git -C vulpi ls-files '*.md')"
+            else
+              markdown_files="$(git -C vulpi diff --name-only --diff-filter=ACMR "$base" HEAD -- '*.md')"
+            fi
+          fi
+          {
+            echo 'files<<EOF'
+            echo "$markdown_files"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate Docs
+        if: steps.markdown.outputs.files != ''
+        env:
+          MARKDOWN_FILES: ${{ steps.markdown.outputs.files }}
+        run: |
+          mapfile -t markdown_files <<< "$MARKDOWN_FILES"
+          for i in "${!markdown_files[@]}"; do
+            markdown_files[i]="./vulpi/${markdown_files[i]}"
+          done
+          cd ~/.vmodules
+          v -no-parallel check-md -hide-warnings "${markdown_files[@]}"
+
+      - name: Skip Docs
+        if: steps.markdown.outputs.files == ''
+        run: echo "No Markdown or V source files changed."
+
+  fmt:
+    needs: changes
+    if: needs.changes.outputs.run_lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: vulpi
+
+      - name: Audit public documentation
+        run: python3 vulpi/tools/audit_public_docs.py --root vulpi --summary
+
+      - name: Check test runner syntax
+        run: bash -n vulpi/bin/test
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Link Vulpi into V modules
+        run: |
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Check Formatting
+        run: |
+          mapfile -t v_files < <(git -C ~/.vmodules/vulpi ls-files '*.v')
+          for i in "${!v_files[@]}"; do
+            v_files[i]="./vulpi/${v_files[i]}"
+          done
+          cd ~/.vmodules
+          v -no-parallel fmt -verify "${v_files[@]}"
+
+  v-lint-gate:
+    name: V Lint Gate
+    needs:
+      - changes
+      - docs
+      - fmt
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify V Lint Gate status
+        env:
+          CHANGES_RES: ${{ needs.changes.result }}
+          DOCS_RES: ${{ needs.docs.result }}
+          FMT_RES: ${{ needs.fmt.result }}
+        run: |
+          echo "changes=$CHANGES_RES"
+          echo "docs=$DOCS_RES"
+          echo "fmt=$FMT_RES"
+          for r in "$CHANGES_RES" "$DOCS_RES" "$FMT_RES"; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "Upstream job failed or was cancelled: $r"; exit 1 ;;
+            esac
+          done
