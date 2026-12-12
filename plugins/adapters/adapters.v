@@ -32,7 +32,6 @@ import vulpi.plugins.power
 import vulpi.plugins.printing
 import vulpi.plugins.process_info
 import vulpi.plugins.storage
-import vulpi.webview
 import x.json2
 
 // command_fs_read is the capability and IPC command name for reading a file.
@@ -250,7 +249,7 @@ mut:
 	process_tracker  process_info.Tracker        = process_info.new_tracker()
 	window_host      WindowHost                  = UnboundWindowHost{}
 	grants           &capabilities.GrantRegistry = capabilities.new_grant_registry()
-	assets           &webview.AssetRegistry      = webview.new_asset_registry()
+	asset_host       AssetHost                   = new_default_asset_host()
 	root_config      fs.RootConfig
 	stream_mgr       &http.StreamManager = http.new_stream_manager()
 	binary_store     &ipc.BinaryStore    = unsafe { nil }

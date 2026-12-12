@@ -139,7 +139,7 @@ pub fn (mut r GrantRegistry) grant(req GrantRequest) !DynamicGrant {
 
 // grant_at validates `req` and records a `DynamicGrant` at Unix time `now_unix`.
 pub fn (mut r GrantRegistry) grant_at(req GrantRequest, now_unix i64) !DynamicGrant {
-	cleaned := clean_grant_path(req.path)!
+	cleaned := canonicalize_grant_path(clean_grant_path(req.path)!)
 	mode_str := grant_mode_name(req.mode)
 	r.mu.lock()
 	defer { r.mu.unlock() }
@@ -165,7 +165,7 @@ pub fn (mut r GrantRegistry) check(path string, mode GrantMode, webview_id strin
 
 // check_at reports whether `path` is covered at Unix time `now_unix`.
 pub fn (mut r GrantRegistry) check_at(path string, mode GrantMode, webview_id string, now_unix i64) bool {
-	cleaned := clean_grant_path(path) or { return false }
+	cleaned := canonicalize_grant_path(clean_grant_path(path) or { return false })
 	wv := webview_id.trim_space()
 	r.mu.rlock()
 	defer { r.mu.runlock() }
@@ -222,13 +222,15 @@ pub fn (mut r GrantRegistry) revoke(id_or_path string) bool {
 	if target == '' {
 		return false
 	}
-	cleaned := clean_grant_path(target) or { '' }
+	raw_cleaned := clean_grant_path(target) or { '' }
+	cleaned := if raw_cleaned != '' { canonicalize_grant_path(raw_cleaned) } else { '' }
 	r.mu.lock()
 	defer { r.mu.unlock() }
 	mut kept := []DynamicGrant{cap: r.grants.len}
 	mut removed := false
 	for g in r.grants {
-		if g.id == target || (cleaned != '' && g.path == cleaned) {
+		if g.id == target || (cleaned != '' && g.path == cleaned)
+			|| (raw_cleaned != '' && g.path == raw_cleaned) {
 			removed = true
 			continue
 		}
@@ -327,7 +329,7 @@ pub fn (mut r GrantRegistry) load_persistent(file_path string) !int {
 		if g.expires_at > 0 && now >= g.expires_at {
 			continue
 		}
-		cleaned := clean_grant_path(g.path) or { continue }
+		cleaned := canonicalize_grant_path(clean_grant_path(g.path) or { continue })
 		_ := parse_grant_mode(g.mode) or { continue }
 		r.grants << DynamicGrant{
 			id:         if g.id != '' { g.id } else { 'grant-${r.next_id}' }
@@ -359,4 +361,43 @@ fn grant_path_within_dir(candidate string, dir_path string) bool {
 		return candidate.starts_with('/')
 	}
 	return candidate == norm_dir || candidate.starts_with('${norm_dir}/')
+}
+
+// canonicalize_grant_path resolves existing ancestor symlinks (e.g. macOS
+// `/tmp` -> `/private/tmp`) while keeping non-existent suffixes normalized.
+fn canonicalize_grant_path(cleaned string) string {
+	if os.exists(cleaned) {
+		real := os.real_path(cleaned)
+		if real != '' {
+			return clean_grant_path(real) or { cleaned }
+		}
+	}
+	mut cur := cleaned
+	mut suffix := []string{}
+	for {
+		parent := os.dir(cur).replace('\\', '/')
+		leaf := os.file_name(cur)
+		if parent == '' || parent == cur || leaf == '' {
+			break
+		}
+		suffix << leaf
+		if os.exists(parent) {
+			real_parent := os.real_path(parent)
+			if real_parent != '' {
+				mut rev := []string{cap: suffix.len}
+				for i := suffix.len - 1; i >= 0; i-- {
+					rev << suffix[i]
+				}
+				joined := if real_parent.ends_with('/') || real_parent.ends_with('\\') {
+					real_parent + rev.join('/')
+				} else {
+					real_parent + '/' + rev.join('/')
+				}
+				return clean_grant_path(joined) or { cleaned }
+			}
+			break
+		}
+		cur = parent
+	}
+	return cleaned
 }

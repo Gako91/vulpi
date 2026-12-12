@@ -760,6 +760,28 @@ pub fn (mut b WebviewBackend) run_cleanup_hooks() {
 	}
 }
 
+struct WebviewAssetHost {
+mut:
+	registry &webview.AssetRegistry
+}
+
+fn (mut h WebviewAssetHost) register_scoped_asset(path string, mime_type string, webview_id string, max_age_seconds int) !adapters.AssetRegisterResult {
+	entry := h.registry.register_asset(webview.RegisterAssetOptions{
+		path:            path
+		mime_type:       mime_type
+		webview_id:      webview_id
+		max_age_seconds: max_age_seconds
+	})!
+	return adapters.AssetRegisterResult{
+		url: entry.url
+		id:  entry.id
+	}
+}
+
+fn (mut h WebviewAssetHost) revoke_scoped_asset(target string) bool {
+	return h.registry.revoke(target)
+}
+
 // bind_window_adapters wires `b` into `ads` so `window.*`, `binary_store`,
 // `channel_emit`, `GrantRegistry`, and `AssetRegistry` are connected cleanly.
 pub fn (mut b WebviewBackend) bind_window_adapters(ads adapters.Adapters) {
@@ -770,8 +792,9 @@ pub fn (mut b WebviewBackend) bind_window_adapters(ads adapters.Adapters) {
 		ads.set_grants(mut gr)
 	}
 	if !isnil(b.asset_registry) {
-		mut ar := b.asset_registry
-		ads.set_assets(mut ar)
+		ads.set_asset_host(WebviewAssetHost{
+			registry: b.asset_registry
+		})
 	}
 	mut self_ptr := b
 	ads.set_channel_emitter(fn [mut self_ptr] (channel_id string, kind ipc.ChannelEventKind, payload_json string) {

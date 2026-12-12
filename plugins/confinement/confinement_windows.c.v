@@ -48,6 +48,7 @@ fn C.CreateJobObjectW(lpJobAttributes voidptr, lpName &u16) voidptr
 fn C.SetInformationJobObject(hJob voidptr, JobObjectInformationClass int, lpJobObjectInformation voidptr, cbJobObjectInformationLength u32) bool
 fn C.AssignProcessToJobObject(hJob voidptr, hProcess voidptr) bool
 fn C.TerminateJobObject(hJob voidptr, uExitCode u32) bool
+fn C.TerminateProcess(hProcess voidptr, uExitCode u32) bool
 fn C.OpenProcess(dwDesiredAccess u32, bInheritHandle bool, dwProcessId u32) voidptr
 fn C.GetCurrentProcess() voidptr
 fn C.CloseHandle(hObject voidptr) bool

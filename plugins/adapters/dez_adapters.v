@@ -11,7 +11,6 @@ import vulpi.plugins.http
 import vulpi.plugins.idle
 import vulpi.plugins.opener
 import vulpi.plugins.paths
-import vulpi.webview
 import x.json2
 
 // command_grant_check is the IPC command for verifying dynamic path grants.
@@ -101,6 +100,102 @@ pub const command_paths_temp_dir = 'paths.temp_dir'
 // ChannelEmitFn delivers channel streaming events (`channel:<id>:<kind>`) to a webview.
 pub type ChannelEmitFn = fn (channel_id string, kind ipc.ChannelEventKind, payload_json string)
 
+// AssetRegisterResult holds the canonical `asset://` URL and ID for a registered file.
+pub struct AssetRegisterResult {
+pub:
+	// url is the canonical `asset://localhost/...` URL.
+	url string
+	// id is the unique registered asset identifier.
+	id string
+}
+
+// AssetHost decouples `vulpi.plugins.adapters` from `vulpi.webview` native GUI
+// headers so pure-V builds compile without GTK/WebKit/WebView2 dependencies.
+pub interface AssetHost {
+mut:
+	// register_scoped_asset registers `path` scoped to `webview_id`.
+	register_scoped_asset(path string, mime_type string, webview_id string, max_age_seconds int) !AssetRegisterResult
+	// revoke_scoped_asset revokes a registered asset by id, URL, or path.
+	revoke_scoped_asset(target string) bool
+}
+
+// DefaultAssetHost provides a pure-V `AssetHost` backed by `GrantRegistry`.
+struct DefaultAssetHost {
+mut:
+	grants  &capabilities.GrantRegistry = unsafe { nil }
+	assets  map[string]string // url -> id
+	paths   map[string]string // url -> real_fp
+	by_id   map[string]string // id -> url
+	next_id u64 = 1
+}
+
+fn new_default_asset_host() AssetHost {
+	return &DefaultAssetHost{}
+}
+
+fn (mut d DefaultAssetHost) register_scoped_asset(path string, _mime_type string, webview_id string, _max_age_seconds int) !AssetRegisterResult {
+	cleaned := capabilities.clean_grant_path(path)!
+	if !os.is_file(cleaned) {
+		return error('vulpi.plugins.adapters: asset file does not exist: "${path}"')
+	}
+	real_fp := os.real_path(cleaned)
+	if !isnil(d.grants) {
+		mut gr := unsafe { d.grants }
+		if !gr.check(real_fp, .read, webview_id) {
+			return error('vulpi.plugins.adapters: asset grant denied for "${real_fp}"')
+		}
+	}
+	url := 'asset://localhost/' + encode_asset_uri_part(real_fp)
+	id := 'asset-${d.next_id}'
+	d.next_id++
+	d.assets[url] = id
+	d.paths[url] = real_fp
+	d.by_id[id] = url
+	return AssetRegisterResult{
+		url: url
+		id:  id
+	}
+}
+
+fn (mut d DefaultAssetHost) revoke_scoped_asset(target string) bool {
+	t := target.trim_space()
+	if t == '' {
+		return false
+	}
+	if url := d.by_id[t] {
+		d.by_id.delete(t)
+		d.assets.delete(url)
+		d.paths.delete(url)
+		return true
+	}
+	if id := d.assets[t] {
+		d.assets.delete(t)
+		d.by_id.delete(id)
+		d.paths.delete(t)
+		return true
+	}
+	return false
+}
+
+fn encode_asset_uri_part(raw string) string {
+	norm := raw.replace('\\', '/')
+	mut out := []u8{cap: norm.len * 2}
+	for ch in norm.bytes() {
+		is_unreserved := (ch >= `A` && ch <= `Z`) || (ch >= `a` && ch <= `z`)
+			|| (ch >= `0` && ch <= `9`) || ch == `-` || ch == `_` || ch == `.` || ch == `~`
+			|| ch == `/`
+		if is_unreserved {
+			out << ch
+		} else {
+			out << `%`
+			hex := '0123456789ABCDEF'
+			out << hex[ch >> 4]
+			out << hex[ch & 0x0f]
+		}
+	}
+	return out.bytestr()
+}
+
 // noop_channel_emit is the default no-op channel emitter until a runtime binds a view.
 fn noop_channel_emit(_channel_id string, _kind ipc.ChannelEventKind, _payload_json string) {}
 
@@ -111,11 +206,12 @@ fn new_adapters_state(scoped_root string) &AdaptersState {
 		rc.app_dir = scoped_root.trim_right('/\\')
 	}
 	mut gr := capabilities.new_grant_registry()
-	mut ar := webview.new_asset_registry()
-	ar.attach_grants(gr, true)
+	mut host := &DefaultAssetHost{
+		grants: gr
+	}
 	return &AdaptersState{
 		grants:         gr
-		assets:         ar
+		asset_host:     host
 		root_config:    rc
 		stream_mgr:     http.new_stream_manager()
 		channel_emit:   noop_channel_emit
@@ -123,15 +219,14 @@ fn new_adapters_state(scoped_root string) &AdaptersState {
 	}
 }
 
-// set_grants attaches an external `GrantRegistry` to `a` (and links `assets`).
+// set_grants attaches an external `GrantRegistry` to `a`.
 pub fn (a Adapters) set_grants(mut gr capabilities.GrantRegistry) {
 	mut st := a.state
 	st.mu.lock()
 	defer { st.mu.unlock() }
 	st.grants = &gr
-	if !isnil(st.assets) {
-		mut ar := st.assets
-		ar.attach_grants(&gr, true)
+	if mut st.asset_host is DefaultAssetHost {
+		st.asset_host.grants = &gr
 	}
 }
 
@@ -143,23 +238,12 @@ pub fn (a Adapters) grants() &capabilities.GrantRegistry {
 	return st.grants
 }
 
-// set_assets attaches an external `webview.AssetRegistry` to `a`.
-pub fn (a Adapters) set_assets(mut ar webview.AssetRegistry) {
+// set_asset_host attaches a runtime `AssetHost` (for example `webview.AssetRegistry`).
+pub fn (a Adapters) set_asset_host(host AssetHost) {
 	mut st := a.state
 	st.mu.lock()
 	defer { st.mu.unlock() }
-	st.assets = &ar
-	if !isnil(st.grants) {
-		ar.attach_grants(st.grants, true)
-	}
-}
-
-// assets returns the active `webview.AssetRegistry` bound to `a`.
-pub fn (a Adapters) assets() &webview.AssetRegistry {
-	mut st := a.state
-	st.mu.lock()
-	defer { st.mu.unlock() }
-	return st.assets
+	st.asset_host = host
 }
 
 // set_root_config overrides the multi-root directory configuration on `a`.
@@ -505,16 +589,11 @@ pub fn (a Adapters) handle_asset_register(msg ipc.Message) !string {
 		return error('vulpi.plugins.adapters: invalid asset.register JSON: ${err.msg()}')
 	}
 	wv := if inp.webview_id != '' { inp.webview_id } else { a.window }
-	mut ar := a.assets()
-	if isnil(ar) {
-		return error('vulpi.plugins.adapters: AssetRegistry is not attached')
-	}
-	entry := ar.register_asset(webview.RegisterAssetOptions{
-		path:            inp.path
-		mime_type:       inp.mime_type
-		webview_id:      wv
-		max_age_seconds: inp.max_age_seconds
-	})!
+	mut st := a.state
+	st.mu.lock()
+	mut host := st.asset_host
+	st.mu.unlock()
+	entry := host.register_scoped_asset(inp.path, inp.mime_type, wv, inp.max_age_seconds)!
 	return json2.encode(AssetRegisterOutput{
 		url: entry.url
 		id:  entry.id
@@ -533,11 +612,11 @@ pub fn (a Adapters) handle_asset_revoke(msg ipc.Message) !string {
 	} else {
 		trimmed
 	}
-	mut ar := a.assets()
-	if isnil(ar) {
-		return 'false'
-	}
-	return if ar.revoke(target) { 'true' } else { 'false' }
+	mut st := a.state
+	st.mu.lock()
+	mut host := st.asset_host
+	st.mu.unlock()
+	return if host.revoke_scoped_asset(target) { 'true' } else { 'false' }
 }
 
 // handle_fs_copy_json executes multi-root-aware `fs.copy` JSON payloads.

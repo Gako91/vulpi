@@ -4,8 +4,8 @@ import os
 
 #include <windows.h>
 #include <shlobj.h>
-#flag windows -lShell32
-#flag windows -lOle32
+#flag windows -lshell32
+#flag windows -lole32
 
 fn C.ShellExecuteW(hwnd voidptr, lpOperation &u16, lpFile &u16, lpParameters &u16, lpDirectory &u16, nShowCmd int) voidptr
 fn C.ILCreateFromPathW(pszPath &u16) voidptr
@@ -24,8 +24,8 @@ fn platform_windows_open(action OpenerAction, target string, open_with string) !
 			p_ptr := if params != '' { params.to_wide() } else { unsafe { &u16(nil) } }
 			res := C.ShellExecuteW(unsafe { nil }, 'open'.to_wide(), exe.to_wide(),
 				p_ptr, unsafe { nil }, sw_shownormal)
-			if isize(res) <= 32 {
-				return error('vulpi.plugins.opener: ShellExecuteW failed (${isize(res)}) for "${target}"')
+			if i64(res) <= 32 {
+				return error('vulpi.plugins.opener: ShellExecuteW failed (${i64(res)}) for "${target}"')
 			}
 		}
 		.reveal_in_dir {

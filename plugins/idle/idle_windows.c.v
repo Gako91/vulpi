@@ -1,7 +1,7 @@
 module idle
 
 #include <windows.h>
-#flag windows -lUser32
+#flag windows -luser32
 
 @[typedef]
 struct C.LASTINPUTINFO {
