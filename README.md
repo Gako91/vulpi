@@ -12,13 +12,14 @@ for native logic, without a Rust or Go core.
 |------|--------|
 | Design | 2 Designed |
 | Implementation | 3 Implemented, 4 Unit tested (Linux) |
-| Release | Not released |
+| Release | v0.1.0–v0.10.0 (Linux CLI tarballs, per STATUS.md) |
 
-Vulpi is **not released**. There is no stable release, no published
-package, and no production-ready guarantee yet. Core modules
-(capabilities, ipc, platform, window, runtime, Linux WebKitGTK webview)
-and the `vulpi` CLI are implemented with unit tests on Linux.
-Windows backend returns an explicit unsupported error; the macOS WKWebView backend is implemented but not yet platform-verified.
+Vulpi has tagged releases (v0.1.0–v0.10.0, Linux CLI tarballs) but no
+production-ready guarantee yet. Core modules (capabilities, ipc,
+platform, window, runtime, Linux WebKitGTK webview) and the `vulpi`
+CLI are implemented with unit tests on Linux. The macOS WKWebView and
+Windows WebView2 backends are platform-verified in CI and manual
+smokes per STATUS.md; physical Windows hardware is not yet verified.
 
 ## Design principles
 
@@ -84,7 +85,8 @@ repository root is a submodule. Each submodule also keeps its own
 │   └── adr/              # Architecture Decision Records
 ├── examples/
 │   ├── bridge-probe/     # Bridge dispatch probe
-│   └── minimal/          # Minimal example application
+│   ├── minimal/          # Minimal example application
+│   └── notes/            # Notes example (headless MockBackend; live GUI not verified)
 ├── capabilities/         # vulpi.capabilities — deny-by-default capability model
 ├── ipc/                  # vulpi.ipc — typed IPC between web UI and V
 ├── platform/             # vulpi.platform — OS platform abstraction
