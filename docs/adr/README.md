@@ -13,6 +13,7 @@ Accepted records, in order:
 - `0007-webview2-windows-plan.md`
 - `0008-signed-updater.md`
 - `0009-mobile-android-ios.md`
+- `0010-plugin-sdk-trust-boundary.md`
 
 Add the next record as `0010-<slug>.md`, following the numbering and
 slug convention used above (identifier-safe, lowercase, hyphens only

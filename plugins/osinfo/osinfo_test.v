@@ -10,12 +10,72 @@ fn test_info_matches_host() {
 		assert is_linux()
 		assert !is_macos()
 		assert !is_windows()
+		assert got.total_memory_bytes > 0
 	}
 	assert got.os_name == os_name()
 	assert got.arch == arch()
 	assert got.arch != ''
 	assert got.home_dir == os.home_dir()
 	assert got.temp_dir == os.temp_dir()
+	assert got.cpu_cores >= 1
+	assert got.config_dir != ''
+	assert got.data_dir != ''
+	assert got.cache_dir != ''
+}
+
+// test_parse_linux_meminfo verifies `/proc/meminfo` parsing.
+fn test_parse_linux_meminfo() {
+	sample := 'MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\n'
+	stats := parse_linux_meminfo(sample)
+	assert stats.total_bytes == u64(16384000) * 1024
+	assert stats.available_bytes == u64(8192000) * 1024
+}
+
+// test_standard_dirs_cross_platform verifies Linux XDG, macOS, and Win32 directory resolvers.
+fn test_standard_dirs_cross_platform() {
+	empty_env := fn (_name string) string {
+		return ''
+	}
+	linux_default := standard_dirs_for('linux', '/home/alice', '/tmp', empty_env)
+	assert linux_default.config_dir == '/home/alice/.config'
+	assert linux_default.data_dir == '/home/alice/.local/share'
+	assert linux_default.cache_dir == '/home/alice/.cache'
+	assert linux_default.state_dir == '/home/alice/.local/state'
+
+	xdg_env := fn (name string) string {
+		return match name {
+			'XDG_CONFIG_HOME' { '/custom/cfg' }
+			'XDG_DATA_HOME' { '/custom/data' }
+			'XDG_CACHE_HOME' { '/custom/cache' }
+			'XDG_STATE_HOME' { '/custom/state' }
+			else { '' }
+		}
+	}
+	linux_xdg := standard_dirs_for('linux', '/home/alice', '/tmp', xdg_env)
+	assert linux_xdg.config_dir == '/custom/cfg'
+	assert linux_xdg.data_dir == '/custom/data'
+	assert linux_xdg.cache_dir == '/custom/cache'
+	assert linux_xdg.state_dir == '/custom/state'
+
+	mac := standard_dirs_for('macos', '/Users/alice', '/tmp', empty_env)
+	assert mac.config_dir == '/Users/alice/Library/Application Support'
+	assert mac.data_dir == '/Users/alice/Library/Application Support'
+	assert mac.cache_dir == '/Users/alice/Library/Caches'
+
+	win_default := standard_dirs_for('windows', 'C:\\Users\\Alice', 'C:\\Temp', empty_env)
+	assert win_default.config_dir == 'C:\\Users\\Alice\\AppData\\Roaming'
+	assert win_default.cache_dir == 'C:\\Users\\Alice\\AppData\\Local'
+
+	win_env := fn (name string) string {
+		return match name {
+			'APPDATA' { 'D:\\Roaming' }
+			'LOCALAPPDATA' { 'D:\\Local' }
+			else { '' }
+		}
+	}
+	win_custom := standard_dirs_for('windows', 'C:\\Users\\Alice', 'C:\\Temp', win_env)
+	assert win_custom.data_dir == 'D:\\Roaming'
+	assert win_custom.cache_dir == 'D:\\Local'
 }
 
 // test_env covers environment lookup for set and unset variables.

@@ -8,20 +8,27 @@
 // origin, and it returns an error without touching the plugin when the
 // check fails. Registering a handler grants nothing.
 //
-// All structured JSON responses (`os.info`, `i18n.locale`, `fs.stat`,
-// `fs.read_bytes`, `storage.list`, `http.request`) are serialized via
-// `x.json2` so quotes, backslashes, control characters, and Unicode are
-// always escaped into valid JSON.
+// All structured JSON responses are serialized via `x.json2` so quotes,
+// backslashes, control characters, and Unicode are always escaped into
+// valid JSON.
 module adapters
 
 import encoding.base64
+import os
+import sync
 import vulpi.capabilities
 import vulpi.ipc
+import vulpi.plugins.connectivity
 import vulpi.plugins.fs
 import vulpi.plugins.http
 import vulpi.plugins.i18n
+import vulpi.plugins.localhost
 import vulpi.plugins.log
+import vulpi.plugins.oauth
 import vulpi.plugins.osinfo
+import vulpi.plugins.power
+import vulpi.plugins.printing
+import vulpi.plugins.process_info
 import vulpi.plugins.storage
 import x.json2
 
@@ -73,8 +80,11 @@ pub const command_storage_has = 'storage.has'
 // command_storage_list is the capability and IPC command name for listing stored keys.
 pub const command_storage_list = 'storage.list'
 
-// command_i18n_locale is the capability and IPC command name for locale information.
+// command_i18n_locale is the capability and IPC command name for env-based locale information.
 pub const command_i18n_locale = 'i18n.locale'
+
+// command_i18n_native is the capability and IPC command name for native OS locale/timezone detection.
+pub const command_i18n_native = 'i18n.native'
 
 // command_http_get is the capability and IPC command name for an allowlisted HTTP GET.
 pub const command_http_get = 'http.get'
@@ -82,16 +92,55 @@ pub const command_http_get = 'http.get'
 // command_http_request is the capability and IPC command name for an allowlisted HTTP request.
 pub const command_http_request = 'http.request'
 
+// command_localhost_status is the capability and IPC command name for querying the loopback server.
+pub const command_localhost_status = 'localhost.status'
+
+// command_localhost_start is the capability and IPC command name for starting the loopback server.
+pub const command_localhost_start = 'localhost.start'
+
+// command_localhost_stop is the capability and IPC command name for stopping the loopback server.
+pub const command_localhost_stop = 'localhost.stop'
+
+// command_oauth_start is the capability and IPC command name for starting a PKCE OAuth flow.
+pub const command_oauth_start = 'oauth.start'
+
+// command_oauth_callback is the capability and IPC command name for handling an OAuth callback.
+pub const command_oauth_callback = 'oauth.callback'
+
+// command_power_info is the capability and IPC command name for battery, AC, and thermal state.
+pub const command_power_info = 'power.info'
+
+// command_connectivity_info is the capability and IPC command name for online/interface status.
+pub const command_connectivity_info = 'connectivity.info'
+
+// command_printing_print is the capability and IPC command name for webview printing.
+pub const command_printing_print = 'printing.print'
+
+// command_printing_export_pdf is the capability and IPC command name for webview PDF export.
+pub const command_printing_export_pdf = 'printing.export_pdf'
+
+// command_process_info is the capability and IPC command name for current process metadata.
+pub const command_process_info = 'process.info'
+
+// max_pending_oauth_flows caps concurrent pending OAuth states held in memory.
+const max_pending_oauth_flows = 64
+
 // OsInfoPayload is the JSON-serializable response for `os.info`.
 struct OsInfoPayload {
-	os_name  string
-	arch     string
-	hostname string
-	home_dir string
-	temp_dir string
+	os_name                string
+	arch                   string
+	hostname               string
+	home_dir               string
+	temp_dir               string
+	cpu_cores              int
+	total_memory_bytes     u64
+	available_memory_bytes u64
+	config_dir             string
+	data_dir               string
+	cache_dir              string
 }
 
-// LocalePayload is the JSON-serializable response for `i18n.locale`.
+// LocalePayload is the JSON-serializable response for `i18n.locale` and `i18n.native`.
 struct LocalePayload {
 	locale   string
 	language string
@@ -128,6 +177,76 @@ struct HttpRequestInput {
 	max_bytes  int
 }
 
+// LocalhostStartInput is the JSON-serializable input for `localhost.start`.
+struct LocalhostStartInput {
+	root_dir      string
+	index_file    string = 'index.html'
+	callback_path string = '/callback'
+}
+
+// LocalhostStatusPayload is the JSON-serializable output for `localhost.*`.
+struct LocalhostStatusPayload {
+	running  bool
+	port     int
+	base_url string
+}
+
+// OAuthCallbackInput is the JSON-serializable input for `oauth.callback`.
+struct OAuthCallbackInput {
+	state             string
+	code              string
+	error             string
+	error_description string
+}
+
+// PowerInfoPayload is the JSON-serializable output for `power.info`.
+struct PowerInfoPayload {
+	source             string
+	on_battery         bool
+	has_battery        bool
+	battery_percent    int
+	thermal            string
+	platform_supported bool
+}
+
+// ConnectivityPayload is the JSON-serializable output for `connectivity.info`.
+struct ConnectivityPayload {
+	status            string
+	online            bool
+	has_default_route bool
+	interfaces        []connectivity.NetworkInterface
+}
+
+// PrintInput is the JSON-serializable input for `printing.print`.
+struct PrintInput {
+	window           string = 'main'
+	silent           bool
+	copies           int    = 1
+	orientation      string = 'portrait'
+	page_size        string = 'a4'
+	print_background bool   = true
+}
+
+// PdfExportInput is the JSON-serializable input for `printing.export_pdf`.
+struct PdfExportInput {
+	window           string = 'main'
+	output_path      string
+	orientation      string = 'portrait'
+	page_size        string = 'a4'
+	print_background bool   = true
+	scale            f64    = 1.0
+}
+
+// AdaptersState stores mutable runtime state shared across adapter clones.
+pub struct AdaptersState {
+mut:
+	mu               sync.Mutex
+	localhost_server &localhost.Server = unsafe { nil }
+	oauth_flows      map[string]oauth.OAuthFlow
+	print_manager    printing.PrintManager
+	process_tracker  process_info.Tracker = process_info.new_tracker()
+}
+
 // Adapters holds the plugin handles and the capability gate shared by
 // every IPC handler. The logger is held by reference, so entries written
 // through the adapter are visible in the caller's logger sink.
@@ -146,6 +265,8 @@ pub:
 	window string
 	// origin is the origin requests are checked for.
 	origin string
+	// state holds shared runtime state for stateful plugin adapters.
+	state &AdaptersState = &AdaptersState{}
 pub mut:
 	// logger is the logger the log command writes to, by reference.
 	logger &log.Logger
@@ -170,6 +291,7 @@ pub fn new_adapters_with_store(scoped fs.ScopedFs, store storage.Store, mut logg
 		perms:       perms
 		window:      window
 		origin:      origin
+		state:       &AdaptersState{}
 	}
 }
 
@@ -186,6 +308,27 @@ pub fn new_adapters_with_http(scoped fs.ScopedFs, client http.HttpClient, mut lo
 		perms:       perms
 		window:      window
 		origin:      origin
+		state:       &AdaptersState{}
+	}
+}
+
+// set_print_manager attaches a `printing.PrintManager` to `a`.
+pub fn (a Adapters) set_print_manager(pm printing.PrintManager) {
+	mut st := a.state
+	st.mu.lock()
+	defer { st.mu.unlock() }
+	st.print_manager = pm
+}
+
+// close_resources stops any active adapter background servers (such as localhost).
+pub fn (a Adapters) close_resources() {
+	mut st := a.state
+	st.mu.lock()
+	mut srv := st.localhost_server
+	st.localhost_server = unsafe { nil }
+	st.mu.unlock()
+	if !isnil(srv) {
+		srv.stop() or {}
 	}
 }
 
@@ -201,11 +344,17 @@ pub fn (a Adapters) require_capability(command string) ! {
 // escaped JSON via `x.json2`.
 pub fn encode_os_info_json(info osinfo.Info) string {
 	return json2.encode(OsInfoPayload{
-		os_name:  info.os_name
-		arch:     info.arch
-		hostname: info.hostname
-		home_dir: info.home_dir
-		temp_dir: info.temp_dir
+		os_name:                info.os_name
+		arch:                   info.arch
+		hostname:               info.hostname
+		home_dir:               info.home_dir
+		temp_dir:               info.temp_dir
+		cpu_cores:              info.cpu_cores
+		total_memory_bytes:     info.total_memory_bytes
+		available_memory_bytes: info.available_memory_bytes
+		config_dir:             info.config_dir
+		data_dir:               info.data_dir
+		cache_dir:              info.cache_dir
 	})
 }
 
@@ -230,6 +379,12 @@ pub fn (a Adapters) register(mut router ipc.Router) {
 	register_storage(mut router, a)
 	register_i18n(mut router, a)
 	register_http(mut router, a)
+	register_localhost(mut router, a)
+	register_oauth(mut router, a)
+	register_power(mut router, a)
+	register_connectivity(mut router, a)
+	register_printing(mut router, a)
+	register_process_info(mut router, a)
 }
 
 // register_with_specs registers every non-reserved plugin command and its
@@ -283,6 +438,60 @@ pub fn register_log(mut router ipc.Router, a Adapters) {
 pub fn register_osinfo(mut router ipc.Router, a Adapters) {
 	router.register(command_os_info, fn [a] (msg ipc.Message) !string {
 		return a.handle_os_info(msg)!
+	})
+}
+
+// register_localhost registers `localhost.*` commands on `router`.
+pub fn register_localhost(mut router ipc.Router, a Adapters) {
+	router.register(command_localhost_status, fn [a] (msg ipc.Message) !string {
+		return a.handle_localhost_status(msg)!
+	})
+	router.register(command_localhost_start, fn [a] (msg ipc.Message) !string {
+		return a.handle_localhost_start(msg)!
+	})
+	router.register(command_localhost_stop, fn [a] (msg ipc.Message) !string {
+		return a.handle_localhost_stop(msg)!
+	})
+}
+
+// register_oauth registers `oauth.*` commands on `router`.
+pub fn register_oauth(mut router ipc.Router, a Adapters) {
+	router.register(command_oauth_start, fn [a] (msg ipc.Message) !string {
+		return a.handle_oauth_start(msg)!
+	})
+	router.register(command_oauth_callback, fn [a] (msg ipc.Message) !string {
+		return a.handle_oauth_callback(msg)!
+	})
+}
+
+// register_power registers `power.info` on `router`.
+pub fn register_power(mut router ipc.Router, a Adapters) {
+	router.register(command_power_info, fn [a] (msg ipc.Message) !string {
+		return a.handle_power_info(msg)!
+	})
+}
+
+// register_connectivity registers `connectivity.info` on `router`.
+pub fn register_connectivity(mut router ipc.Router, a Adapters) {
+	router.register(command_connectivity_info, fn [a] (msg ipc.Message) !string {
+		return a.handle_connectivity_info(msg)!
+	})
+}
+
+// register_printing registers `printing.*` commands on `router`.
+pub fn register_printing(mut router ipc.Router, a Adapters) {
+	router.register(command_printing_print, fn [a] (msg ipc.Message) !string {
+		return a.handle_printing_print(msg)!
+	})
+	router.register(command_printing_export_pdf, fn [a] (msg ipc.Message) !string {
+		return a.handle_printing_export_pdf(msg)!
+	})
+}
+
+// register_process_info registers `process.info` on `router`.
+pub fn register_process_info(mut router ipc.Router, a Adapters) {
+	router.register(command_process_info, fn [a] (msg ipc.Message) !string {
+		return a.handle_process_info(msg)!
 	})
 }
 
@@ -423,10 +632,13 @@ pub fn register_storage(mut router ipc.Router, a Adapters) {
 	})
 }
 
-// register_i18n registers `i18n.locale` on `router`.
+// register_i18n registers `i18n.locale` and `i18n.native` on `router`.
 pub fn register_i18n(mut router ipc.Router, a Adapters) {
 	router.register(command_i18n_locale, fn [a] (msg ipc.Message) !string {
 		return a.handle_i18n_locale(msg)!
+	})
+	router.register(command_i18n_native, fn [a] (msg ipc.Message) !string {
+		return a.handle_i18n_native(msg)!
 	})
 }
 
@@ -514,9 +726,226 @@ pub fn (a Adapters) handle_i18n_locale(_msg ipc.Message) !string {
 	return encode_i18n_locale_json(i18n.info())
 }
 
+// handle_i18n_native handles `i18n.native`: returns native OS locale and
+// timezone information via `x.json2`.
+pub fn (a Adapters) handle_i18n_native(_msg ipc.Message) !string {
+	a.require_capability(command_i18n_native)!
+	return encode_i18n_locale_json(i18n.native_info())
+}
+
+// handle_localhost_status handles `localhost.status`: reports whether the
+// loopback server is running, its ephemeral port, and its base URL.
+pub fn (a Adapters) handle_localhost_status(_msg ipc.Message) !string {
+	a.require_capability(command_localhost_status)!
+	mut st := a.state
+	st.mu.lock()
+	mut srv := st.localhost_server
+	st.mu.unlock()
+	if isnil(srv) || !srv.is_running() {
+		return json2.encode(LocalhostStatusPayload{})
+	}
+	return json2.encode(LocalhostStatusPayload{
+		running:  true
+		port:     int(srv.port())
+		base_url: srv.base_url()
+	})
+}
+
+// handle_localhost_start handles `localhost.start`: starts an explicitly
+// loopback-bound (`127.0.0.1:0`) asset and OAuth callback server scoped
+// within `a.scoped.root`.
+pub fn (a Adapters) handle_localhost_start(msg ipc.Message) !string {
+	a.require_capability(command_localhost_start)!
+	trimmed := msg.payload.trim_space()
+	inp := if trimmed == '' {
+		LocalhostStartInput{}
+	} else {
+		json2.decode[LocalhostStartInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid localhost.start JSON: ${err.msg()}')
+		}
+	}
+	mut serve_root := ''
+	if inp.root_dir.trim_space() != '' {
+		serve_root = a.scoped.resolve(inp.root_dir.trim_space())!
+	} else if os.is_dir(a.scoped.root) {
+		serve_root = a.scoped.root
+	}
+	mut st := a.state
+	st.mu.lock()
+	if !isnil(st.localhost_server) && st.localhost_server.is_running() {
+		mut existing := st.localhost_server
+		st.mu.unlock()
+		return json2.encode(LocalhostStatusPayload{
+			running:  true
+			port:     int(existing.port())
+			base_url: existing.base_url()
+		})
+	}
+	st.mu.unlock()
+
+	mut srv := localhost.new_server(localhost.ServerConfig{
+		root_dir:      serve_root
+		index_file:    inp.index_file
+		host:          '127.0.0.1'
+		port:          0
+		callback_path: inp.callback_path
+	})!
+	port := srv.start()!
+	st.mu.lock()
+	st.localhost_server = srv
+	st.mu.unlock()
+	return json2.encode(LocalhostStatusPayload{
+		running:  true
+		port:     int(port)
+		base_url: srv.base_url()
+	})
+}
+
+// handle_localhost_stop handles `localhost.stop`: stops the active loopback server.
+pub fn (a Adapters) handle_localhost_stop(_msg ipc.Message) !string {
+	a.require_capability(command_localhost_stop)!
+	a.close_resources()
+	return json2.encode(LocalhostStatusPayload{})
+}
+
+// handle_oauth_start handles `oauth.start`: creates and starts an OAuth PKCE flow.
+pub fn (a Adapters) handle_oauth_start(msg ipc.Message) !string {
+	a.require_capability(command_oauth_start)!
+	cfg := json2.decode[oauth.ProviderConfig](msg.payload) or {
+		return error('vulpi.plugins.adapters: invalid oauth.start JSON: ${err.msg()}')
+	}
+	mut flow := oauth.new_flow(cfg)!
+	req := flow.start_authorization()!
+	mut st := a.state
+	st.mu.lock()
+	defer { st.mu.unlock() }
+	if st.oauth_flows.len >= max_pending_oauth_flows {
+		return error('vulpi.plugins.adapters: too many pending OAuth flows')
+	}
+	st.oauth_flows[req.state] = flow
+	return json2.encode(req)
+}
+
+// handle_oauth_callback handles `oauth.callback`: verifies CSRF state and returns token exchange params.
+pub fn (a Adapters) handle_oauth_callback(msg ipc.Message) !string {
+	a.require_capability(command_oauth_callback)!
+	inp := json2.decode[OAuthCallbackInput](msg.payload) or {
+		return error('vulpi.plugins.adapters: invalid oauth.callback JSON: ${err.msg()}')
+	}
+	mut st := a.state
+	st.mu.lock()
+	mut flow := st.oauth_flows[inp.state] or {
+		st.mu.unlock()
+		return error('vulpi.plugins.adapters: unknown OAuth flow state')
+	}
+	st.oauth_flows.delete(inp.state)
+	st.mu.unlock()
+
+	mut params := map[string]string{}
+	params['state'] = inp.state
+	if inp.code != '' {
+		params['code'] = inp.code
+	}
+	if inp.error != '' {
+		params['error'] = inp.error
+	}
+	if inp.error_description != '' {
+		params['error_description'] = inp.error_description
+	}
+	_ = flow.handle_callback(params)!
+	exch := flow.build_token_exchange()!
+	return json2.encode(exch)
+}
+
+// handle_power_info handles `power.info`: returns battery, AC, and thermal state.
+pub fn (a Adapters) handle_power_info(_msg ipc.Message) !string {
+	a.require_capability(command_power_info)!
+	got := power.info()
+	return json2.encode(PowerInfoPayload{
+		source:             power.power_source_name(got.source)
+		on_battery:         got.on_battery
+		has_battery:        got.has_battery
+		battery_percent:    got.battery_percent
+		thermal:            power.thermal_state_name(got.thermal)
+		platform_supported: got.platform_supported
+	})
+}
+
+// handle_connectivity_info handles `connectivity.info`: returns online/interface metadata.
+pub fn (a Adapters) handle_connectivity_info(_msg ipc.Message) !string {
+	a.require_capability(command_connectivity_info)!
+	got := connectivity.info()
+	return json2.encode(ConnectivityPayload{
+		status:            connectivity.online_status_name(got.status)
+		online:            got.online
+		has_default_route: got.has_default_route
+		interfaces:        got.interfaces
+	})
+}
+
+// handle_printing_print handles `printing.print`: validates options and invokes the print hook.
+pub fn (a Adapters) handle_printing_print(msg ipc.Message) !string {
+	a.require_capability(command_printing_print)!
+	trimmed := msg.payload.trim_space()
+	inp := if trimmed == '' {
+		PrintInput{}
+	} else {
+		json2.decode[PrintInput](trimmed) or {
+			return error('vulpi.plugins.adapters: invalid printing.print JSON: ${err.msg()}')
+		}
+	}
+	opts := printing.PrintOptions{
+		window:           inp.window
+		silent:           inp.silent
+		copies:           inp.copies
+		orientation:      printing.parse_orientation(inp.orientation)!
+		page_size:        printing.parse_page_size(inp.page_size)!
+		print_background: inp.print_background
+	}
+	mut st := a.state
+	st.mu.lock()
+	pm := st.print_manager
+	st.mu.unlock()
+	res := pm.print(opts)!
+	return json2.encode(res)
+}
+
+// handle_printing_export_pdf handles `printing.export_pdf`: validates options and invokes the PDF hook.
+pub fn (a Adapters) handle_printing_export_pdf(msg ipc.Message) !string {
+	a.require_capability(command_printing_export_pdf)!
+	inp := json2.decode[PdfExportInput](msg.payload) or {
+		return error('vulpi.plugins.adapters: invalid printing.export_pdf JSON: ${err.msg()}')
+	}
+	opts := printing.PdfExportOptions{
+		window:           inp.window
+		output_path:      inp.output_path
+		orientation:      printing.parse_orientation(inp.orientation)!
+		page_size:        printing.parse_page_size(inp.page_size)!
+		print_background: inp.print_background
+		scale:            inp.scale
+	}
+	mut st := a.state
+	st.mu.lock()
+	pm := st.print_manager
+	st.mu.unlock()
+	res := pm.export_pdf(opts)!
+	return json2.encode(res)
+}
+
+// handle_process_info handles `process.info`: returns current app PID, uptime, exe, and RSS.
+pub fn (a Adapters) handle_process_info(_msg ipc.Message) !string {
+	a.require_capability(command_process_info)!
+	mut st := a.state
+	st.mu.lock()
+	tracker := st.process_tracker
+	st.mu.unlock()
+	snap := tracker.snapshot()
+	return json2.encode(snap)
+}
+
 // command_specs returns canonical `ipc.CommandSpec` descriptors for
-// every non-reserved core adapter command (`fs`, `storage`, `http`,
-// `log`, `os`, `i18n`) for JSON Schema export and TypeScript codegen.
+// every non-reserved core adapter command for JSON Schema export and
+// TypeScript codegen.
 pub fn command_specs() []ipc.CommandSpec {
 	return [
 		ipc.CommandSpec{
@@ -626,7 +1055,7 @@ pub fn command_specs() []ipc.CommandSpec {
 		},
 		ipc.CommandSpec{
 			command:          command_os_info
-			description:      'Query host OS, architecture, hostname, and standard directories.'
+			description:      'Query host OS, architecture, CPU cores, memory stats, hostname, and standard directories.'
 			capability:       command_os_info
 			payload_format:   'empty'
 			output_type_name: 'OsInfo'
@@ -636,6 +1065,12 @@ pub fn command_specs() []ipc.CommandSpec {
 				ipc.FieldSpec{ name: 'hostname', kind: .string_type },
 				ipc.FieldSpec{ name: 'home_dir', kind: .string_type },
 				ipc.FieldSpec{ name: 'temp_dir', kind: .string_type },
+				ipc.FieldSpec{ name: 'cpu_cores', kind: .int_type },
+				ipc.FieldSpec{ name: 'total_memory_bytes', kind: .int_type },
+				ipc.FieldSpec{ name: 'available_memory_bytes', kind: .int_type },
+				ipc.FieldSpec{ name: 'config_dir', kind: .string_type },
+				ipc.FieldSpec{ name: 'data_dir', kind: .string_type },
+				ipc.FieldSpec{ name: 'cache_dir', kind: .string_type },
 			]
 		},
 		ipc.CommandSpec{
@@ -680,10 +1115,24 @@ pub fn command_specs() []ipc.CommandSpec {
 		},
 		ipc.CommandSpec{
 			command:          command_i18n_locale
-			description:      'Detect host locale and timezone settings.'
+			description:      'Detect host locale and timezone settings from environment.'
 			capability:       command_i18n_locale
 			payload_format:   'empty'
 			output_type_name: 'LocaleInfo'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'locale', kind: .string_type },
+				ipc.FieldSpec{ name: 'language', kind: .string_type },
+				ipc.FieldSpec{ name: 'region', kind: .string_type },
+				ipc.FieldSpec{ name: 'encoding', kind: .string_type },
+				ipc.FieldSpec{ name: 'timezone', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_i18n_native
+			description:      'Detect native OS locale and timezone settings.'
+			capability:       command_i18n_native
+			payload_format:   'empty'
+			output_type_name: 'NativeLocaleInfo'
 			output_fields:    [
 				ipc.FieldSpec{ name: 'locale', kind: .string_type },
 				ipc.FieldSpec{ name: 'language', kind: .string_type },
@@ -718,6 +1167,179 @@ pub fn command_specs() []ipc.CommandSpec {
 				ipc.FieldSpec{ name: 'status_code', kind: .int_type },
 				ipc.FieldSpec{ name: 'headers', kind: .object_type },
 				ipc.FieldSpec{ name: 'body', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_localhost_status
+			description:      'Query loopback local asset and OAuth callback server status.'
+			capability:       command_localhost_status
+			payload_format:   'empty'
+			output_type_name: 'LocalhostStatus'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'running', kind: .bool_type },
+				ipc.FieldSpec{ name: 'port', kind: .int_type },
+				ipc.FieldSpec{ name: 'base_url', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_localhost_start
+			description:      'Start an explicitly loopback-bound (127.0.0.1:0) asset and OAuth callback server.'
+			capability:       command_localhost_start
+			payload_format:   'json'
+			input_type_name:  'LocalhostStartInput'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'root_dir', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'index_file', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'callback_path', kind: .string_type, required: false },
+			]
+			output_type_name: 'LocalhostStartStatus'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'running', kind: .bool_type },
+				ipc.FieldSpec{ name: 'port', kind: .int_type },
+				ipc.FieldSpec{ name: 'base_url', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_localhost_stop
+			description:      'Stop the loopback local asset and OAuth callback server.'
+			capability:       command_localhost_stop
+			payload_format:   'empty'
+			output_type_name: 'LocalhostStopStatus'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'running', kind: .bool_type },
+				ipc.FieldSpec{ name: 'port', kind: .int_type },
+				ipc.FieldSpec{ name: 'base_url', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_oauth_start
+			description:      'Initialize a system-browser OAuth 2.0 PKCE (S256) authorization flow.'
+			capability:       command_oauth_start
+			payload_format:   'json'
+			input_type_name:  'OAuthProviderConfig'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'client_id', kind: .string_type },
+				ipc.FieldSpec{ name: 'auth_endpoint', kind: .string_type },
+				ipc.FieldSpec{ name: 'token_endpoint', kind: .string_type },
+				ipc.FieldSpec{ name: 'redirect_uri', kind: .string_type },
+				ipc.FieldSpec{ name: 'scopes', kind: .array_type, required: false },
+			]
+			output_type_name: 'OAuthAuthorizationRequest'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'url', kind: .string_type },
+				ipc.FieldSpec{ name: 'state', kind: .string_type },
+				ipc.FieldSpec{ name: 'code_verifier', kind: .string_type },
+				ipc.FieldSpec{ name: 'code_challenge', kind: .string_type },
+				ipc.FieldSpec{ name: 'code_challenge_method', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_oauth_callback
+			description:      'Verify an OAuth PKCE callback state and produce token exchange parameters.'
+			capability:       command_oauth_callback
+			payload_format:   'json'
+			input_type_name:  'OAuthCallbackInput'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'state', kind: .string_type },
+				ipc.FieldSpec{ name: 'code', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'error', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'error_description', kind: .string_type, required: false },
+			]
+			output_type_name: 'OAuthTokenExchangeRequest'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'grant_type', kind: .string_type },
+				ipc.FieldSpec{ name: 'client_id', kind: .string_type },
+				ipc.FieldSpec{ name: 'code', kind: .string_type },
+				ipc.FieldSpec{ name: 'redirect_uri', kind: .string_type },
+				ipc.FieldSpec{ name: 'code_verifier', kind: .string_type },
+				ipc.FieldSpec{ name: 'token_endpoint', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_power_info
+			description:      'Query host battery level, AC power status, and thermal state.'
+			capability:       command_power_info
+			payload_format:   'empty'
+			output_type_name: 'PowerInfo'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'source', kind: .string_type },
+				ipc.FieldSpec{ name: 'on_battery', kind: .bool_type },
+				ipc.FieldSpec{ name: 'has_battery', kind: .bool_type },
+				ipc.FieldSpec{ name: 'battery_percent', kind: .int_type },
+				ipc.FieldSpec{ name: 'thermal', kind: .string_type },
+				ipc.FieldSpec{ name: 'platform_supported', kind: .bool_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_connectivity_info
+			description:      'Query host online/offline status and local network interface metadata.'
+			capability:       command_connectivity_info
+			payload_format:   'empty'
+			output_type_name: 'ConnectivityInfo'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'status', kind: .string_type },
+				ipc.FieldSpec{ name: 'online', kind: .bool_type },
+				ipc.FieldSpec{ name: 'has_default_route', kind: .bool_type },
+				ipc.FieldSpec{ name: 'interfaces', kind: .array_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_printing_print
+			description:      'Invoke webview print through an attached native print hook.'
+			capability:       command_printing_print
+			payload_format:   'json'
+			input_type_name:  'PrintOptionsInput'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'window', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'silent', kind: .bool_type, required: false },
+				ipc.FieldSpec{ name: 'copies', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'orientation', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'page_size', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'print_background', kind: .bool_type, required: false },
+			]
+			output_type_name: 'PrintResult'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'ok', kind: .bool_type },
+				ipc.FieldSpec{ name: 'output_path', kind: .string_type },
+				ipc.FieldSpec{ name: 'bytes_written', kind: .int_type },
+				ipc.FieldSpec{ name: 'detail', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_printing_export_pdf
+			description:      'Export the webview document to a PDF file through an attached native PDF hook.'
+			capability:       command_printing_export_pdf
+			payload_format:   'json'
+			input_type_name:  'PdfExportOptionsInput'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'window', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'output_path', kind: .string_type },
+				ipc.FieldSpec{ name: 'orientation', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'page_size', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'print_background', kind: .bool_type, required: false },
+				ipc.FieldSpec{ name: 'scale', kind: .float_type, required: false },
+			]
+			output_type_name: 'PdfExportResult'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'ok', kind: .bool_type },
+				ipc.FieldSpec{ name: 'output_path', kind: .string_type },
+				ipc.FieldSpec{ name: 'bytes_written', kind: .int_type },
+				ipc.FieldSpec{ name: 'detail', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          command_process_info
+			description:      'Inspect current process PID, parent PID, executable path, uptime, and RSS memory.'
+			capability:       command_process_info
+			payload_format:   'empty'
+			output_type_name: 'ProcessInfo'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'pid', kind: .int_type },
+				ipc.FieldSpec{ name: 'ppid', kind: .int_type },
+				ipc.FieldSpec{ name: 'executable', kind: .string_type },
+				ipc.FieldSpec{ name: 'cwd', kind: .string_type },
+				ipc.FieldSpec{ name: 'uptime_ms', kind: .int_type },
+				ipc.FieldSpec{ name: 'rss_bytes', kind: .int_type },
 			]
 		},
 	]

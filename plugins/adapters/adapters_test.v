@@ -8,7 +8,10 @@ import vulpi.plugins.fs
 import vulpi.plugins.http
 import vulpi.plugins.i18n
 import vulpi.plugins.log
+import vulpi.plugins.oauth
 import vulpi.plugins.osinfo
+import vulpi.plugins.printing
+import vulpi.plugins.process_info
 import x.json2
 
 // make_test_root returns a unique temporary root and ensures it is empty.
@@ -25,7 +28,10 @@ fn grant_all() capabilities.PermissionSet {
 		command_fs_mkdir, command_fs_remove, command_fs_copy, command_fs_read_bytes,
 		command_fs_write_bytes, command_log_write, command_os_info, command_storage_get,
 		command_storage_set, command_storage_delete, command_storage_has, command_storage_list,
-		command_i18n_locale, command_http_get, command_http_request] {
+		command_i18n_locale, command_i18n_native, command_http_get, command_http_request,
+		command_localhost_status, command_localhost_start, command_localhost_stop, command_oauth_start,
+		command_oauth_callback, command_power_info, command_connectivity_info, command_printing_print,
+		command_printing_export_pdf, command_process_info] {
 		perms.grant(capabilities.Capability{
 			window:  'main'
 			command: command
@@ -63,6 +69,8 @@ fn test_granted_dispatch_works() {
 	info := router.dispatch(ipc.new_message('7', command_os_info, ''))!
 	assert info.starts_with('{"os_name":"')
 	assert info.contains('"arch":"')
+	assert info.contains('"cpu_cores":')
+	assert info.contains('"config_dir":')
 	assert router.dispatch(ipc.new_message('8', command_storage_set, 'theme\ndark'))! == 'ok'
 	assert router.dispatch(ipc.new_message('9', command_storage_get, 'theme'))! == 'dark'
 	assert router.dispatch(ipc.new_message('9b', command_storage_has, 'theme'))! == 'true'
@@ -73,6 +81,8 @@ fn test_granted_dispatch_works() {
 	assert locale.starts_with('{"locale":"')
 	assert locale.contains('"language":"')
 	assert locale.contains('"timezone":"')
+	nat_locale := router.dispatch(ipc.new_message('11b', command_i18n_native, ''))!
+	assert nat_locale.starts_with('{"locale":"')
 
 	// Extended fs commands via adapter.
 	assert router.dispatch(ipc.new_message('12', command_fs_mkdir, 'bin'))! == 'ok'
@@ -86,6 +96,68 @@ fn test_granted_dispatch_works() {
 	assert st.is_file
 	assert st.size == 4
 	assert router.dispatch(ipc.new_message('17', command_fs_remove, 'bin/b.bin'))! == 'ok'
+}
+
+// test_new_non_reserved_plugin_adapters covers localhost, oauth, power, connectivity, printing, and process_info.
+fn test_new_non_reserved_plugin_adapters() {
+	root := make_test_root('new_plugins')
+	defer { os.rmdir_all(root) or {} }
+	os.mkdir_all(root)!
+	scoped := fs.new_scoped_fs(root)!
+	mut logger := log.new_logger(.debug)
+	ads := new_adapters(scoped, mut logger, grant_all(), 'main', '')
+	defer { ads.close_resources() }
+	ads.set_print_manager(printing.PrintManager{
+		print_fn:      fn (opts printing.PrintOptions) !printing.PrintResult {
+			return printing.PrintResult{ ok: true, detail: 'ok:${opts.copies}' }
+		}
+		export_pdf_fn: fn (opts printing.PdfExportOptions) !printing.PrintResult {
+			return printing.PrintResult{ ok: true, output_path: opts.output_path, bytes_written: 42 }
+		}
+	})
+	mut router := ipc.new_router()
+	ads.register_with_specs(mut router)!
+
+	// localhost start -> status -> stop
+	st0 := json2.decode[LocalhostStatusPayload](router.dispatch(ipc.new_message('l0', command_localhost_status, ''))!)!
+	assert !st0.running
+	st1 := json2.decode[LocalhostStatusPayload](router.dispatch(ipc.new_message('l1', command_localhost_start, '{}'))!)!
+	assert st1.running
+	assert st1.port > 0
+	assert st1.base_url.contains('127.0.0.1:${st1.port}')
+	st2 := json2.decode[LocalhostStatusPayload](router.dispatch(ipc.new_message('l2', command_localhost_stop, ''))!)!
+	assert !st2.running
+
+	// oauth start -> callback
+	req_json := router.dispatch(ipc.new_message('o1', command_oauth_start, '{"client_id":"cid","auth_endpoint":"https://id.example.com/auth","token_endpoint":"https://id.example.com/token","redirect_uri":"http://127.0.0.1:4200/callback","scopes":["openid"]}'))!
+	req := json2.decode[oauth.AuthorizationRequest](req_json)!
+	assert req.code_challenge_method == 'S256'
+	cb_payload := json2.encode(OAuthCallbackInput{ state: req.state, code: 'code-77' })
+	exch_json := router.dispatch(ipc.new_message('o2', command_oauth_callback, cb_payload))!
+	exch := json2.decode[oauth.TokenExchangeRequest](exch_json)!
+	assert exch.code == 'code-77'
+	assert exch.code_verifier == req.code_verifier
+
+	// power.info
+	pwr := json2.decode[PowerInfoPayload](router.dispatch(ipc.new_message('p1', command_power_info, ''))!)!
+	assert pwr.platform_supported
+
+	// connectivity.info
+	conn := json2.decode[ConnectivityPayload](router.dispatch(ipc.new_message('c1', command_connectivity_info, ''))!)!
+	assert conn.interfaces.len >= 1
+
+	// printing.print & printing.export_pdf
+	pr := json2.decode[printing.PrintResult](router.dispatch(ipc.new_message('pr1', command_printing_print, '{"copies":2}'))!)!
+	assert pr.ok
+	assert pr.detail == 'ok:2'
+	pdf := json2.decode[printing.PrintResult](router.dispatch(ipc.new_message('pr2', command_printing_export_pdf, '{"output_path":"out.pdf"}'))!)!
+	assert pdf.ok
+	assert pdf.bytes_written == 42
+
+	// process.info
+	pi := json2.decode[process_info.ProcessInfo](router.dispatch(ipc.new_message('ps1', command_process_info, ''))!)!
+	assert pi.pid == os.getpid()
+	assert pi.executable != ''
 }
 
 // test_json_escaping_in_os_info_and_i18n_locale verifies quotes,
@@ -122,10 +194,12 @@ fn test_json_escaping_in_os_info_and_i18n_locale() {
 // test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
 fn test_command_specs_covers_all_non_reserved_plugins() {
 	specs := command_specs()
-	assert specs.len == 19
+	assert specs.len == 30
 	ts := ipc.generate_typescript_bindings(specs)
 	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
-		'logWrite', 'osInfo', 'i18nLocale'] {
+		'logWrite', 'osInfo', 'i18nLocale', 'i18nNative', 'localhostStatus', 'localhostStart',
+		'localhostStop', 'oauthStart', 'oauthCallback', 'powerInfo', 'connectivityInfo', 'printingPrint',
+		'printingExportPdf', 'processInfo'] {
 		assert ts.contains(expected), 'missing TS binding for ${expected}'
 	}
 }
@@ -139,10 +213,14 @@ fn test_denied_by_default_fails() {
 		command_fs_remove, command_fs_copy, command_fs_read_bytes, command_fs_write_bytes,
 		command_log_write, command_os_info, command_storage_get, command_storage_set,
 		command_storage_delete, command_storage_has, command_storage_list, command_i18n_locale,
-		command_http_get, command_http_request]
+		command_i18n_native, command_http_get, command_http_request, command_localhost_status,
+		command_localhost_start, command_localhost_stop, command_oauth_start, command_oauth_callback,
+		command_power_info, command_connectivity_info, command_printing_print,
+		command_printing_export_pdf, command_process_info]
 	payloads := ['a.txt', 'a.txt\nx', '', 'a.txt', 'd', 'a.txt', 'a.txt\nb.txt', 'a.txt',
 		'{"path":"a.txt","data_b64":""}', 'hello', '', 'theme', 'theme\ndark', 'theme', 'theme',
-		'', '', 'https://example.com/', '{"method":"POST","url":"https://example.com/"}']
+		'', '', '', 'https://example.com/', '{"method":"POST","url":"https://example.com/"}', '',
+		'{}', '', '{}', '{"state":"s"}', '', '', '{}', '{"output_path":"a.pdf"}', '']
 	for i, command in commands {
 		payload := payloads[i]
 		router.dispatch(ipc.new_message('1', command, payload)) or {

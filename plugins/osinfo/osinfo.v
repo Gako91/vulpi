@@ -1,14 +1,78 @@
-// Module vulpi.plugins.osinfo provides host operating system and
-// environment information for Vulpi plugins. Naming: this directory
-// is `vulpi/plugins/osinfo/`, so following the sibling rule
-// (`vulpi/plugins` is `vulpi.plugins`), the manifest name and import
-// path are `vulpi.plugins.osinfo`; the V module declaration is the
-// last segment, `osinfo`. The operating system and architecture are
-// selected at compile time with `$if`; the remaining values come from
-// the `os` standard library at run time.
+// Module vulpi.plugins.osinfo provides host operating system,
+// hardware resource, and standard directory information for Vulpi
+// plugins. Naming: this directory is `vulpi/plugins/osinfo/`, so
+// following the sibling rule (`vulpi/plugins` is `vulpi.plugins`), the
+// manifest name and import path are `vulpi.plugins.osinfo`; the V
+// module declaration is the last segment, `osinfo`.
 module osinfo
 
 import os
+
+$if !windows {
+	fn C.sysconf(name i32) i64
+}
+
+$if windows {
+	@[typedef]
+	struct C.SYSTEM_INFO {
+		dwOemId                     u32
+		dwPageSize                  u32
+		lpMinimumApplicationAddress voidptr
+		lpMaximumApplicationAddress voidptr
+		dwActiveProcessorMask       usize
+		dwNumberOfProcessors        u32
+		dwProcessorType             u32
+		dwAllocationGranularity     u32
+		wProcessorLevel             u16
+		wProcessorRevision          u16
+	}
+
+	@[typedef]
+	struct C.MEMORYSTATUS {
+		dwLength        u32
+		dwMemoryLoad    u32
+		dwTotalPhys     usize
+		dwAvailPhys     usize
+		dwTotalPageFile usize
+		dwAvailPageFile usize
+		dwTotalVirtual  usize
+		dwAvailVirtual  usize
+	}
+
+	fn C.GetSystemInfo(&C.SYSTEM_INFO)
+	fn C.GlobalMemoryStatus(&C.MEMORYSTATUS)
+}
+
+// EnvLookupFn resolves an environment variable value for testing or host lookup.
+pub type EnvLookupFn = fn (name string) string
+
+// StandardDirs holds OS-conventional user directories resolved via
+// XDG Base Directory (Linux), Application Support/Caches (macOS),
+// or AppData Roaming/Local (Windows).
+pub struct StandardDirs {
+pub:
+	// home_dir is the user home directory.
+	home_dir string
+	// temp_dir is the OS temporary directory.
+	temp_dir string
+	// config_dir is the user configuration directory.
+	config_dir string
+	// data_dir is the user persistent application data directory.
+	data_dir string
+	// cache_dir is the user non-essential cache directory.
+	cache_dir string
+	// state_dir is the user application state directory.
+	state_dir string
+}
+
+// MemoryStats holds physical host memory statistics in bytes.
+pub struct MemoryStats {
+pub:
+	// total_bytes is total installed physical memory in bytes.
+	total_bytes u64
+	// available_bytes is currently available physical memory in bytes.
+	available_bytes u64
+}
 
 // Info describes the host the current process is running on.
 pub struct Info {
@@ -26,16 +90,36 @@ pub:
 	home_dir string
 	// temp_dir is the directory for temporary files.
 	temp_dir string
+	// cpu_cores is the number of online logical CPU cores.
+	cpu_cores int
+	// total_memory_bytes is total physical RAM in bytes.
+	total_memory_bytes u64
+	// available_memory_bytes is available physical RAM in bytes.
+	available_memory_bytes u64
+	// config_dir is the OS-standard user configuration directory.
+	config_dir string
+	// data_dir is the OS-standard user data directory.
+	data_dir string
+	// cache_dir is the OS-standard user cache directory.
+	cache_dir string
 }
 
 // info returns the Info for the current host and process.
 pub fn info() Info {
+	mem := memory_stats()
+	dirs := standard_dirs()
 	return Info{
-		os_name:  os_name()
-		arch:     arch()
-		hostname: os.hostname() or { '' }
-		home_dir: os.home_dir()
-		temp_dir: os.temp_dir()
+		os_name:                os_name()
+		arch:                   arch()
+		hostname:               os.hostname() or { '' }
+		home_dir:               dirs.home_dir
+		temp_dir:               dirs.temp_dir
+		cpu_cores:              cpu_cores()
+		total_memory_bytes:     mem.total_bytes
+		available_memory_bytes: mem.available_bytes
+		config_dir:             dirs.config_dir
+		data_dir:               dirs.data_dir
+		cache_dir:              dirs.cache_dir
 	}
 }
 
@@ -67,6 +151,209 @@ pub fn arch() string {
 	} $else {
 		return 'unknown'
 	}
+}
+
+// cpu_cores returns the number of online logical CPU cores (>= 1).
+pub fn cpu_cores() int {
+	$if windows {
+		sinfo := C.SYSTEM_INFO{}
+		C.GetSystemInfo(&sinfo)
+		mut nr := int(sinfo.dwNumberOfProcessors)
+		if nr <= 0 {
+			nr = os.getenv('NUMBER_OF_PROCESSORS').int()
+		}
+		return if nr > 0 { nr } else { 1 }
+	} $else $if linux || macos {
+		cores := int(C.sysconf(C._SC_NPROCESSORS_ONLN))
+		return if cores > 0 { cores } else { 1 }
+	} $else {
+		return 1
+	}
+}
+
+// parse_linux_meminfo parses `/proc/meminfo` text into `MemoryStats`.
+pub fn parse_linux_meminfo(content string) MemoryStats {
+	mut total := u64(0)
+	mut avail := u64(0)
+	mut mem_free := u64(0)
+	for raw_line in content.split_into_lines() {
+		line := raw_line.trim_space()
+		if line.starts_with('MemTotal:') {
+			total = parse_meminfo_kb_line(line) * 1024
+		} else if line.starts_with('MemAvailable:') {
+			avail = parse_meminfo_kb_line(line) * 1024
+		} else if line.starts_with('MemFree:') {
+			mem_free = parse_meminfo_kb_line(line) * 1024
+		}
+	}
+	if avail == 0 {
+		avail = mem_free
+	}
+	return MemoryStats{
+		total_bytes:     total
+		available_bytes: avail
+	}
+}
+
+// parse_meminfo_kb_line extracts the integer KiB value from a `/proc/meminfo` line.
+fn parse_meminfo_kb_line(line string) u64 {
+	colon := line.index(':') or { return 0 }
+	rest := line[colon + 1..].trim_space()
+	fields := rest.split(' ')
+	for field in fields {
+		trimmed := field.trim_space()
+		if trimmed != '' {
+			return trimmed.u64()
+		}
+	}
+	return 0
+}
+
+// memory_stats queries host physical memory statistics using OS-safe APIs.
+pub fn memory_stats() MemoryStats {
+	$if linux {
+		if content := os.read_file('/proc/meminfo') {
+			parsed := parse_linux_meminfo(content)
+			if parsed.total_bytes > 0 {
+				return parsed
+			}
+		}
+		page_size := C.sysconf(C._SC_PAGESIZE)
+		phys_pages := C.sysconf(C._SC_PHYS_PAGES)
+		avail_pages := C.sysconf(C._SC_AVPHYS_PAGES)
+		total := if page_size > 0 && phys_pages > 0 {
+			u64(page_size) * u64(phys_pages)
+		} else {
+			u64(0)
+		}
+		avail := if page_size > 0 && avail_pages > 0 {
+			u64(page_size) * u64(avail_pages)
+		} else {
+			u64(0)
+		}
+		return MemoryStats{
+			total_bytes:     total
+			available_bytes: avail
+		}
+	} $else $if windows {
+		mut ms := C.MEMORYSTATUS{}
+		ms.dwLength = u32(sizeof(ms))
+		C.GlobalMemoryStatus(&ms)
+		return MemoryStats{
+			total_bytes:     u64(ms.dwTotalPhys)
+			available_bytes: u64(ms.dwAvailPhys)
+		}
+	} $else $if macos {
+		page_size := C.sysconf(C._SC_PAGESIZE)
+		phys_pages := C.sysconf(C._SC_PHYS_PAGES)
+		total := if page_size > 0 && phys_pages > 0 {
+			u64(page_size) * u64(phys_pages)
+		} else {
+			u64(0)
+		}
+		return MemoryStats{
+			total_bytes:     total
+			available_bytes: 0
+		}
+	} $else {
+		return MemoryStats{}
+	}
+}
+
+// standard_dirs resolves OS-standard user directories for the current host.
+pub fn standard_dirs() StandardDirs {
+	return standard_dirs_for(os_name(), os.home_dir(), os.temp_dir(), env)
+}
+
+// standard_dirs_for resolves OS-standard directories for `os_kind` (`linux`,
+// `macos`, `windows`) given `home`, `temp`, and environment lookup `env_fn`.
+pub fn standard_dirs_for(os_kind string, home string, temp string, env_fn EnvLookupFn) StandardDirs {
+	match os_kind {
+		'linux' {
+			xdg_cfg := env_fn('XDG_CONFIG_HOME').trim_space()
+			xdg_data := env_fn('XDG_DATA_HOME').trim_space()
+			xdg_cache := env_fn('XDG_CACHE_HOME').trim_space()
+			xdg_state := env_fn('XDG_STATE_HOME').trim_space()
+			return StandardDirs{
+				home_dir:   home
+				temp_dir:   temp
+				config_dir: if xdg_cfg != '' { xdg_cfg } else { join_unix_or_os(home, '.config') }
+				data_dir:   if xdg_data != '' {
+					xdg_data
+				} else {
+					join_unix_or_os(home, '.local/share')
+				}
+				cache_dir:  if xdg_cache != '' {
+					xdg_cache
+				} else {
+					join_unix_or_os(home, '.cache')
+				}
+				state_dir:  if xdg_state != '' {
+					xdg_state
+				} else {
+					join_unix_or_os(home, '.local/state')
+				}
+			}
+		}
+		'macos' {
+			app_support := join_unix_or_os(home, 'Library/Application Support')
+			caches := join_unix_or_os(home, 'Library/Caches')
+			return StandardDirs{
+				home_dir:   home
+				temp_dir:   temp
+				config_dir: app_support
+				data_dir:   app_support
+				cache_dir:  caches
+				state_dir:  app_support
+			}
+		}
+		'windows' {
+			appdata := env_fn('APPDATA').trim_space()
+			local_appdata := env_fn('LOCALAPPDATA').trim_space()
+			roaming := if appdata != '' { appdata } else { join_win_path(home, 'AppData\\Roaming') }
+			local := if local_appdata != '' {
+				local_appdata
+			} else {
+				join_win_path(home, 'AppData\\Local')
+			}
+			return StandardDirs{
+				home_dir:   home
+				temp_dir:   temp
+				config_dir: roaming
+				data_dir:   roaming
+				cache_dir:  local
+				state_dir:  local
+			}
+		}
+		else {
+			return StandardDirs{
+				home_dir:   home
+				temp_dir:   temp
+				config_dir: home
+				data_dir:   home
+				cache_dir:  temp
+				state_dir:  home
+			}
+		}
+	}
+}
+
+// join_unix_or_os joins a POSIX-style subpath cleanly across hosts.
+fn join_unix_or_os(base string, sub string) string {
+	trimmed := base.trim_right('/')
+	if trimmed == '' {
+		return sub
+	}
+	return '${trimmed}/${sub}'
+}
+
+// join_win_path joins a Windows subpath cleanly across hosts.
+fn join_win_path(base string, sub string) string {
+	trimmed := base.trim_right('\\/')
+	if trimmed == '' {
+		return sub
+	}
+	return '${trimmed}\\${sub}'
 }
 
 // is_linux reports whether the binary was compiled for Linux.

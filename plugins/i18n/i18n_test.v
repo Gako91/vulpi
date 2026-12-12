@@ -72,3 +72,33 @@ fn test_timezone_name() {
 	assert info_got.timezone == timezone_name()
 	assert info_got.locale.language == detect_locale().language
 }
+
+// test_native_locale_and_timezone_parsers covers `/etc/locale.conf`, `/etc/localtime`, and native fallbacks.
+fn test_native_locale_and_timezone_parsers() {
+	assert parse_locale_conf('# comment\nLANG="en_US.UTF-8"\n') == 'en_US.UTF-8'
+	assert parse_locale_conf('LANG=fr_FR\nLC_ALL="es_AR.UTF-8"\n') == 'es_AR.UTF-8'
+	assert parse_localtime_target('/usr/share/zoneinfo/America/Argentina/Buenos_Aires') == 'America/Argentina/Buenos_Aires'
+	assert parse_localtime_target('/var/db/timezone/zoneinfo/UTC') == 'UTC'
+	assert parse_localtime_target('/usr/share/zoneinfo/posix/Europe/Paris') == 'Europe/Paris'
+	assert parse_localtime_target('/tmp/unrelated') == ''
+
+	old_lc_msg := os.getenv('LC_MESSAGES')
+	old_lang := os.getenv('LANG')
+	old_lc_all := os.getenv('LC_ALL')
+	old_tz := os.getenv('TZ')
+	defer {
+		restore_env('LC_MESSAGES', old_lc_msg)
+		restore_env('LANG', old_lang)
+		restore_env('LC_ALL', old_lc_all)
+		restore_env('TZ', old_tz)
+	}
+	os.unsetenv('LC_ALL')
+	os.unsetenv('LANG')
+	os.setenv('LC_MESSAGES', 'pt_BR.UTF-8', true)
+	assert detect_native_locale().locale_name() == 'pt-BR'
+
+	os.setenv('TZ', 'Asia/Tokyo', true)
+	nat := native_info()
+	assert nat.timezone == 'Asia/Tokyo'
+	assert nat.locale.locale_name() == 'pt-BR'
+}
