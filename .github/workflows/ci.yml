@@ -1,61 +1,238 @@
 name: CI
-on: [push, pull_request]
+
 permissions:
   contents: read
+
+env:
+  VJOBS: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
 jobs:
-  test:
-    runs-on: ubuntu-24.04
+  changes:
+    name: Detect relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_code: ${{ steps.filter.outputs.run_code }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: vlang/setup-v@v1.7
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 'master'
-          check-latest: true
-          stable: false
-      - run: sudo apt-get update || true; sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
-      - run: ./bin/test
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+          else
+            base="$PUSH_BEFORE_SHA"
+            head="HEAD"
+          fi
+          if [[ -z "$base" || "$base" =~ ^0{40}$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t changed < <(git diff --name-only "$base" "$head")
+          if [[ ${#changed[@]} -eq 0 ]]; then
+            echo "run_code=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          run_code=false
+          for f in "${changed[@]}"; do
+            case "$f" in
+              *.md|docs/*) ;;
+              *) run_code=true; break ;;
+            esac
+          done
+          echo "run_code=$run_code" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: linux (${{ matrix.mode }})
+    needs: changes
+    if: needs.changes.outputs.run_code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: default
+            flags: ""
+          - mode: prod
+            flags: "--prod"
+    steps:
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: vulpi
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Link Vulpi into V modules
+        run: |
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Install Linux GUI and display probe dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update && \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install --quiet -y --no-install-recommends \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            pkg-config \
+            xvfb \
+            weston
+
+      - name: Run Vulpi test suite
+        run: |
+          cd ~/.vmodules
+          ./vulpi/bin/test ${{ matrix.flags }}
+
+      - name: Headless X11 and Wayland WebKitGTK probe
+        if: matrix.mode == 'default'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/display_probe.v" <<'EOF'
+          import vulpi.ipc
+          import vulpi.runtime
+          import vulpi.webview
+
+          fn main() {
+          	session := webview.detect_linux_session()
+          	println('session=${session.backend}')
+          	mut wb := runtime.new_webview_backend(runtime.WebviewBackendConfig{
+          		url:                        'vulpi://app/index.html'
+          		visible:                    false
+          		exit_on_last_window_closed: true
+          		assets:                     {
+          			'index.html': '<!doctype html><html><body>probe</body></html>'.bytes()
+          		}
+          	}) or { panic(err) }
+          	wb.register_command('probe.ping', fn (msg ipc.Message) !string {
+          		return 'pong:${msg.payload}'
+          	})
+          	id := wb.create_window('Probe', 640, 480) or { panic(err) }
+          	wb.emit_event(id, 'probe:ready', '{"ok":true}') or { panic(err) }
+          	wb.destroy_window(id) or { panic(err) }
+          	println('DISPLAY_PROBE_OK')
+          }
+          EOF
+          cd ~/.vmodules
+          v -no-parallel -cc gcc -o "$RUNNER_TEMP/display_probe" "$RUNNER_TEMP/display_probe.v"
+
+          echo "=== X11 (xvfb-run) ==="
+          env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 \
+            xvfb-run -a "$RUNNER_TEMP/display_probe"
+
+          echo "=== Wayland (weston headless) ==="
+          xdg_dir="$(mktemp -d)"
+          chmod 0700 "$xdg_dir"
+          export XDG_RUNTIME_DIR="$xdg_dir"
+          weston --no-config --backend=headless-backend.so --socket=wayland-vulpi --idle-time=0 >"$RUNNER_TEMP/weston.log" 2>&1 &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true; rm -rf "$xdg_dir"' EXIT
+          for _ in $(seq 1 30); do
+            if [[ -S "$XDG_RUNTIME_DIR/wayland-vulpi" ]]; then
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ ! -S "$XDG_RUNTIME_DIR/wayland-vulpi" ]]; then
+            cat "$RUNNER_TEMP/weston.log" || true
+            echo "weston headless socket did not appear" >&2
+            exit 1
+          fi
+          env -u DISPLAY WAYLAND_DISPLAY=wayland-vulpi XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland \
+            "$RUNNER_TEMP/display_probe"
+
   darwin-webview:
     name: darwin webview (macos-15)
+    needs: changes
+    if: needs.changes.outputs.run_code == 'true'
     runs-on: macos-15
-    env:
-      VJOBS: '1'
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: vlang/setup-v@v1.7
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 'master'
-          check-latest: true
-          stable: false
-      # Build + unit tests only: never runs a GUI (no bridge-probe run,
-      # no `run()`). macOS runners have a live WindowServer, so the
-      # webview tests must not depend on display absence.
-      - name: Test webview on Darwin
+          persist-credentials: false
+          path: vulpi
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Link Vulpi into V modules
+        run: |
+          mkdir -p ~/.vmodules
+          ln -sfn "$PWD/vulpi" ~/.vmodules/vulpi
+
+      - name: Test webview, window, and runtime on Darwin
         shell: bash
         run: |
           set -euo pipefail
-          v test webview/
+          cd ~/.vmodules
+          v -no-parallel -cc clang test vulpi/webview/
+          v -no-parallel -cc clang test vulpi/window/
+          v -no-parallel -cc clang test vulpi/runtime/
+
       - name: Build bridge-probe example (link check only)
         shell: bash
         run: |
           set -euo pipefail
-          v -o "${RUNNER_TEMP}/vulpi-bridge-probe" examples/bridge-probe/
+          cd ~/.vmodules
+          v -no-parallel -cc clang -o "${RUNNER_TEMP}/vulpi-bridge-probe" vulpi/examples/bridge-probe/
+
   windows-webview:
     name: windows webview (windows-2022)
+    needs: changes
+    if: needs.changes.outputs.run_code == 'true'
     runs-on: windows-2022
+    timeout-minutes: 30
     env:
-      VJOBS: '1'
-      WEBVIEW2_VERSION: '1.0.4370.26'
+      WEBVIEW2_VERSION: "1.0.4370.26"
       # SHA-256 of microsoft.web.webview2.1.0.4370.26.nupkg from nuget.org (recorded 2026-12-12).
-      WEBVIEW2_NUPKG_SHA256: '1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4'
+      WEBVIEW2_NUPKG_SHA256: "1c0dacac84b70109b3fd42f90c53a0ba942abc3a87590d7a4e0ccd86e4a06cf4"
     steps:
-      - uses: actions/checkout@v4
-      - uses: vlang/setup-v@v1.7
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 'master'
-          check-latest: true
-          stable: false
-      # Fetch the pinned WebView2 SDK; do not vendor Microsoft binaries
-      # into git. LICENSE.txt stays inside the extracted SDK directory.
+          persist-credentials: false
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
       - name: Fetch pinned WebView2 SDK
         shell: pwsh
         run: |
@@ -72,7 +249,7 @@ jobs:
           Expand-Archive $zip -DestinationPath $dest -Force
           if (-not (Test-Path (Join-Path $dest 'LICENSE.txt'))) { throw 'WebView2 LICENSE.txt missing after extract' }
           if (-not (Test-Path (Join-Path $dest 'build/native/include/WebView2.h'))) { throw 'WebView2.h missing after extract' }
-      # Precompile the C++ shim (ADR 0007 step 0: prebuilt object + gcc, never tcc).
+
       - name: Precompile WebView2 shim
         shell: pwsh
         run: |
@@ -80,63 +257,104 @@ jobs:
           $inc = "webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/include"
           & g++ -std=c++17 -c webview/webview_windows_shim.cpp -o webview/webview_windows_shim.o -I $inc
           if ($LASTEXITCODE -ne 0) { throw 'g++ shim precompile failed' }
-      # Build + unit tests only: never runs a GUI (no bridge-probe run, no run()).
-      - name: Test webview on Windows
+
+      - name: Test webview, window, and runtime on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & v -cc gcc test webview/
+          & v -no-parallel -cc gcc test webview/
           if ($LASTEXITCODE -ne 0) { throw 'v test webview failed' }
+          & v -no-parallel -cc gcc test window/
+          if ($LASTEXITCODE -ne 0) { throw 'v test window failed' }
+          & v -no-parallel -cc gcc test runtime/
+          if ($LASTEXITCODE -ne 0) { throw 'v test runtime failed' }
+
       - name: Build bridge-probe example (link check only)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'vulpi-bridge-probe.exe'
-          & v -cc gcc -o $out examples/bridge-probe/
+          & v -no-parallel -cc gcc -o $out examples/bridge-probe/
           if ($LASTEXITCODE -ne 0) { throw 'bridge-probe build failed' }
-          # The shim loads WebView2Loader.dll beside the exe at runtime.
           $dll = "webview/thirdparty/webview2/$env:WEBVIEW2_VERSION/build/native/x64/WebView2Loader.dll"
           Copy-Item $dll (Join-Path $env:RUNNER_TEMP 'WebView2Loader.dll')
+
   compile:
     name: compile (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.run_code == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2022]
-    env:
-      VJOBS: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: vlang/setup-v@v1.7
+      - name: Checkout Vulpi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 'master'
-          check-latest: true
-          stable: false
-      # This job intentionally covers only platform-independent modules.
-      # webview and window (the GUI backends, via runtime
-      # and examples/minimal) are NOT built or tested here, and no
-      # GTK/WebKitGTK system packages are installed. The Linux `test` job
-      # exercises the Linux GUI backend via ./bin/test; the
-      # `darwin-webview` and `windows-webview` jobs above cover
-      # webview and examples/bridge-probe on macOS/Windows.
-      - name: Note skipped GUI backends
-        shell: bash
-        run: echo "Skipping webview, window, runtime and examples (GUI backends) on ${{ matrix.os }}; compiling platform-independent modules only."
+          persist-credentials: false
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
       - name: Test platform-independent modules
         shell: bash
         run: |
           set -euo pipefail
-          for m in capabilities ipc platform plugins updater bundler; do
-            v test "$m/"
+          for m in capabilities ipc platform updater bundler; do
+            v -no-parallel test "$m/"
           done
-          v test cmd/vulpi/
+          if [ -f plugins/plugins_test.v ]; then
+            v -no-parallel test plugins/plugins_test.v
+          fi
+          while IFS= read -r -d '' pdir; do
+            if find "$pdir" -maxdepth 1 -name '*_test.v' -print -quit | grep -q .; then
+              v -no-parallel test "$pdir/"
+            fi
+          done < <(find plugins -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+          v -no-parallel test cmd/vulpi/
+
       - name: Compile vulpi CLI
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            v -o vulpi-cli.exe cmd/vulpi/
+            v -no-parallel -o vulpi-cli.exe cmd/vulpi/
           else
-            v -o vulpi-cli cmd/vulpi/
+            v -no-parallel -o vulpi-cli cmd/vulpi/
           fi
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - test
+      - darwin-webview
+      - windows-webview
+      - compile
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify CI Gate status
+        env:
+          CHANGES_RES: ${{ needs.changes.result }}
+          LINUX_RES: ${{ needs.test.result }}
+          DARWIN_RES: ${{ needs.darwin-webview.result }}
+          WINDOWS_RES: ${{ needs.windows-webview.result }}
+          COMPILE_RES: ${{ needs.compile.result }}
+        run: |
+          echo "changes=$CHANGES_RES"
+          echo "linux=$LINUX_RES"
+          echo "darwin=$DARWIN_RES"
+          echo "windows=$WINDOWS_RES"
+          echo "compile=$COMPILE_RES"
+          for r in "$CHANGES_RES" "$LINUX_RES" "$DARWIN_RES" "$WINDOWS_RES" "$COMPILE_RES"; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "Upstream job failed or was cancelled: $r"; exit 1 ;;
+            esac
+          done

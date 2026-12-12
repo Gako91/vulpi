@@ -75,3 +75,32 @@ fn test_resize_rejected_when_not_resizable_or_closed() {
 	w2.resize(100, 100) or { assert err.msg().contains('resize from closed') }
 	w2.set_title('X') or { assert err.msg().contains('set_title from closed') }
 }
+
+fn test_window_extended_state_methods() {
+	mut w := new_window(WindowConfig{
+		title:           'Panel'
+		frameless:       true
+		custom_titlebar: true
+		always_on_top:   true
+	})!
+	assert w.config.frameless
+	assert w.config.custom_titlebar
+	assert w.always_on_top
+	w.show()!
+	w.focus()!
+	assert w.focused
+	w.minimize()!
+	assert w.minimized && !w.focused
+	w.maximize()!
+	assert w.maximized && !w.minimized
+	w.restore()!
+	assert !w.minimized && !w.maximized
+	w.set_fullscreen(true)!
+	assert w.fullscreen
+	w.set_always_on_top(false)!
+	assert !w.always_on_top
+	w.close()!
+	mut closed_failed := false
+	w.focus() or { closed_failed = true }
+	assert closed_failed
+}

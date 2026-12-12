@@ -17,12 +17,12 @@ jobs:
     env:
       VJOBS: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: vlang/setup-v@v1.7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 'master'
-          check-latest: true
-          stable: false
+          persist-credentials: false
+      - uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
 
       - name: Record toolchain
         shell: bash
@@ -238,7 +238,7 @@ jobs:
 
       - name: Upload probe sources and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: darwin-spike-probes
           path: ${{ runner.temp }}/darwin-spike/
