@@ -113,6 +113,21 @@ fn test_create_without_display_returns_typed_error() {
 				}
 				return
 			}
+			// Live desktop runners can also exercise native installation,
+			// replacement, and removal without entering a GUI event loop.
+			menu := [MenuItem{
+				kind:     .submenu
+				label:    'File'
+				children: [
+					MenuItem{
+						id:    'open'
+						label: 'Open'
+					},
+				]
+			}]
+			view.set_menu(menu)!
+			view.set_menu(menu)!
+			view.set_menu([]MenuItem{})!
 			$if darwin {
 				// macOS runners have a live WindowServer even with DISPLAY
 				// cleared, so creation may succeed; close without run().

@@ -41,6 +41,8 @@ mut:
 	origin string
 	// enabled records whether a router has been attached.
 	enabled bool
+	// native_closed records destruction of the borrowed GTK window.
+	native_closed bool
 }
 
 // parse_bridge_message parses one raw bridge message.

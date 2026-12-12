@@ -41,4 +41,8 @@ $if darwin {
 
 	// vulpi_darwin_run runs the NSApplication run loop until close/stop.
 	fn C.vulpi_darwin_run(handle voidptr)
+
+	fn C.vulpi_darwin_menu_set(handle voidptr, entries voidptr, count int) int
+
+	fn C.vulpi_darwin_menu_popup(handle voidptr, entries voidptr, count int) int
 }

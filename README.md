@@ -119,3 +119,8 @@ canonical source of information.
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Vulpi Contributors.
+
+## Native menus
+
+See [Native menus](webview/MENUS.md) for the application and context menu
+API, selection events, limitations, and desktop verification instructions.

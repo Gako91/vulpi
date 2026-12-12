@@ -70,7 +70,8 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 		}
 		C.gtk_window_set_title(window, cfg.title.str)
 		C.gtk_window_set_default_size(window, cfg.width, cfg.height)
-		C.gtk_container_add(window, view)
+		C.vulpi_gtk_menu_layout(window, view)
+		C.g_signal_connect_data(window, 'destroy'.str, voidptr(on_linux_window_destroy), voidptr(bridge_ctx), nil, 0)
 		C.gtk_widget_show_all(window)
 		mut wv := LinuxWebView{
 			window:     window
@@ -85,6 +86,21 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 			}
 		}
 		return wv
+	}
+}
+
+// on_linux_window_destroy invalidates the borrowed handles and wakes
+// the GTK main loop when a user closes the window.
+fn on_linux_window_destroy(_window voidptr, user_data voidptr) {
+	unsafe {
+		if user_data != nil {
+			mut ctx := &BridgeContext(user_data)
+			ctx.native_closed = true
+			ctx.enabled = false
+		}
+		if C.gtk_main_level() > 0 {
+			C.gtk_main_quit()
+		}
 	}
 }
 
@@ -203,7 +219,7 @@ fn install_bridge(view voidptr, ctx &BridgeContext) ! {
 // navigate loads `url` in the web view. Main thread only.
 pub fn (wv LinuxWebView) navigate(url string) ! {
 	validate_url(url)!
-	if wv.closed || wv.view == nil {
+	if wv.closed || wv.view == nil || wv.bridge_ctx.native_closed {
 		return BackendError{
 			message: 'webview: navigate called on a closed webview'
 		}
@@ -223,7 +239,7 @@ pub fn (wv LinuxWebView) eval(js string) ! {
 			message: 'webview: eval requires a non-empty script'
 		}
 	}
-	if wv.closed || wv.view == nil {
+	if wv.closed || wv.view == nil || wv.bridge_ctx.native_closed {
 		return BackendError{
 			message: 'webview: eval called on a closed webview'
 		}
@@ -236,7 +252,7 @@ pub fn (wv LinuxWebView) eval(js string) ! {
 
 // set_title sets the GTK window title. Main thread only.
 pub fn (wv LinuxWebView) set_title(title string) ! {
-	if wv.closed || wv.window == nil {
+	if wv.closed || wv.window == nil || wv.bridge_ctx.native_closed {
 		return BackendError{
 			message: 'webview: set_title called on a closed webview'
 		}
@@ -257,7 +273,7 @@ pub fn (mut wv LinuxWebView) close() {
 		wv.bridge_ctx.enabled = false
 	}
 	unsafe {
-		if wv.window != nil {
+		if wv.window != nil && !wv.bridge_ctx.native_closed {
 			C.gtk_widget_destroy(wv.window)
 		}
 	}
@@ -269,7 +285,7 @@ pub fn (mut wv LinuxWebView) close() {
 // must be called on the main thread. It is not called by `create`, so
 // headless callers and tests never enter the GUI loop implicitly.
 pub fn (wv &LinuxWebView) run() {
-	if wv.closed || wv.window == nil {
+	if wv.closed || wv.window == nil || wv.bridge_ctx.native_closed {
 		return
 	}
 	unsafe {

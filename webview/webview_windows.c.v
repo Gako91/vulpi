@@ -43,4 +43,8 @@ $if windows {
 
 	// vulpi_wv2_run runs the Win32 message loop until close.
 	fn C.vulpi_wv2_run(handle voidptr)
+
+	fn C.vulpi_wv2_menu_set(handle voidptr, entries voidptr, count int) int
+
+	fn C.vulpi_wv2_menu_popup(handle voidptr, entries voidptr, count int) int
 }

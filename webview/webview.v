@@ -83,7 +83,7 @@ pub:
 //     a cleanup function that removes exactly that registration.
 //   - `emit(event, payload)` is a local stub: it synchronously calls
 //     the listeners registered for `event` and returns how many ran.
-//     Native-to-JS event delivery is not wired yet.
+//     Native menus also use this entry point to deliver selection events.
 //
 // The script never evaluates arbitrary code: it contains no dynamic
 // code execution and only posts the fixed-shape JSON message above.
@@ -200,6 +200,10 @@ pub interface WebView {
 	eval(js string) !
 	// set_title sets the window title to `title` (UTF-8).
 	set_title(title string) !
+	// set_menu installs or clears the native application menu.
+	set_menu(items []MenuItem) !
+	// show_context_menu requests a native popup at the pointer.
+	show_context_menu(items []MenuItem) !
 }
 
 // UnsupportedError is returned on platforms without a webview backend,

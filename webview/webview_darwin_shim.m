@@ -13,6 +13,8 @@
 #import <WebKit/WebKit.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dispatch/dispatch.h>
+#include "menu_native.h"
 
 // VulpiDarwinMessageCallback receives one strdup'd bridge message.
 typedef void (*VulpiDarwinMessageCallback)(void *ctx, const char *text);
@@ -57,6 +59,7 @@ typedef struct VulpiDarwinHandle VulpiDarwinHandle;
 
 struct VulpiDarwinHandle {
 	NSWindow *window;
+	NSMenu *menu;
 	WKWebView *webView;
 	VulpiDarwinBridgeHandler *handler;
 	VulpiDarwinWindowDelegate *delegate;
@@ -70,6 +73,9 @@ struct VulpiDarwinHandle {
 	(void)notification;
 	if (self.handle != NULL) {
 		self.handle->closed = 1;
+		if (self.handle->menu != nil && [NSApp mainMenu] == self.handle->menu) {
+			[NSApp setMainMenu:nil];
+		}
 	}
 	// Wake NSApp so a blocked vulpi_darwin_run can return.
 	if ([NSApplication sharedApplication] != nil) {
@@ -169,6 +175,7 @@ void *vulpi_darwin_create(const char *title, int width, int height,
 		return NULL;
 	}
 	handle->window = window;
+	[window setReleasedWhenClosed:NO];
 
 	VulpiDarwinWindowDelegate *delegate = [[VulpiDarwinWindowDelegate alloc] init];
 	delegate.handle = handle;
@@ -196,6 +203,11 @@ void vulpi_darwin_destroy(void *handle_ptr) {
 		return;
 	}
 	handle->closed = 1;
+	if (handle->menu != nil) {
+		if ([NSApp mainMenu] == handle->menu) [NSApp setMainMenu:nil];
+		[handle->menu release];
+		handle->menu = nil;
+	}
 	// Disable the bridge before releasing anything it can reach.
 	if (handle->handler != nil) {
 		handle->handler.callback = NULL;
@@ -301,4 +313,116 @@ void vulpi_darwin_run(void *handle_ptr) {
 	handle->running = 1;
 	[app run];
 	handle->running = 0;
+}
+
+// NSMenuItem does not retain its target. Each action item is its own
+// target, and owns the script and webview until its menu is released.
+@interface VulpiDarwinMenuItem : NSMenuItem
+@property(nonatomic, retain) WKWebView *menuView;
+@property(nonatomic, copy) NSString *menuScript;
+- (void)invokeVulpiMenu:(id)sender;
+@end
+
+@implementation VulpiDarwinMenuItem
+- (void)invokeVulpiMenu:(id)sender {
+	(void)sender;
+	if (self.isEnabled && self.menuView.window.isVisible && self.menuScript != nil) {
+		[self.menuView evaluateJavaScript:self.menuScript completionHandler:nil];
+	}
+}
+- (void)dealloc {
+	self.menuView = nil;
+	self.menuScript = nil;
+	[super dealloc];
+}
+@end
+
+// The returned root is owned by the caller. NSMenu owns its items,
+// and a submenu is retained by its parent item.
+static NSMenu *vulpi_darwin_menu_build(WKWebView *view,
+    const VulpiMenuEntry *entries, int count) {
+	NSMenu *root = [[NSMenu alloc] initWithTitle:@""];
+	[root setAutoenablesItems:NO];
+	NSMenu **parents = (NSMenu **)calloc((size_t)count, sizeof(NSMenu *));
+	if (parents == NULL) {
+		[root release];
+		return nil;
+	}
+	for (int i = 0; i < count; ++i) {
+		const VulpiMenuEntry *entry = &entries[i];
+		NSMenu *parent = entry->parent < 0 ? root : parents[entry->parent];
+		if (entry->kind == 2) {
+			[parent addItem:[NSMenuItem separatorItem]];
+			continue;
+		}
+		NSString *label = [NSString stringWithUTF8String:entry->label];
+		if (label == nil) {
+			free(parents);
+			[root release];
+			return nil;
+		}
+		NSMenuItem *item;
+		if (entry->kind == 1) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:NULL keyEquivalent:@""];
+			NSMenu *child = [[NSMenu alloc] initWithTitle:label];
+			[child setAutoenablesItems:NO];
+			[item setSubmenu:child];
+			parents[i] = child;
+			[child release];
+		} else {
+			NSString *script = [NSString stringWithUTF8String:entry->script];
+			if (script == nil) {
+				free(parents);
+				[root release];
+				return nil;
+			}
+			VulpiDarwinMenuItem *action = [[VulpiDarwinMenuItem alloc]
+			    initWithTitle:label action:@selector(invokeVulpiMenu:) keyEquivalent:@""];
+			action.menuView = view;
+			action.menuScript = script;
+			action.target = action;
+			item = action;
+		}
+		[item setEnabled:entry->enabled != 0];
+		[parent addItem:item];
+		[item release];
+	}
+	free(parents);
+	return root;
+}
+
+int vulpi_darwin_menu_set(void *handle_ptr, const VulpiMenuEntry *entries, int count) {
+	VulpiDarwinHandle *handle = (VulpiDarwinHandle *)handle_ptr;
+	if (handle == NULL || handle->closed) return 0;
+	@autoreleasepool {
+		NSMenu *menu = count > 0 ? vulpi_darwin_menu_build(handle->webView, entries, count) : nil;
+		if (count > 0 && menu == nil) return 0;
+		if (menu != nil || (handle->menu != nil && [NSApp mainMenu] == handle->menu)) {
+			[NSApp setMainMenu:menu];
+		}
+		[handle->menu release];
+		handle->menu = menu;
+	}
+	return 1;
+}
+
+int vulpi_darwin_menu_popup(void *handle_ptr, const VulpiMenuEntry *entries, int count) {
+	VulpiDarwinHandle *handle = (VulpiDarwinHandle *)handle_ptr;
+	if (handle == NULL || handle->closed || count <= 0) return 0;
+	@autoreleasepool {
+		WKWebView *view = handle->webView;
+		NSMenu *menu = vulpi_darwin_menu_build(view, entries, count);
+		if (menu == nil) return 0;
+		// Let the script-message callback unwind before tracking the
+		// menu. The copied block retains both objects, not the handle.
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSWindow *window = view.window;
+			if (window != nil && window.isVisible) {
+				NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+				[menu popUpMenuPositioningItem:nil atLocation:point inView:view];
+			}
+		});
+		[menu release];
+	}
+	return 1;
 }

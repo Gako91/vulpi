@@ -30,6 +30,8 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
+#include <utility>
 
 #include "WebView2.h"
 
@@ -60,6 +62,9 @@ struct VulpiWv2Handle {
     VulpiWv2MessageCallback callback = nullptr;
     void *ctx = nullptr;
     std::wstring bridge_script;
+    std::vector<std::string> menu_scripts;
+    HMENU pending_popup = nullptr;
+    std::vector<std::string> popup_scripts;
     int debug_flag = 0;
     bool closed = false;
     bool create_done = false;
@@ -78,9 +83,95 @@ void update_bounds(VulpiWv2Handle *handle) {
     }
 }
 
+// Menu ids are one-based indices into the corresponding script array.
+// All captions and scripts are copied before returning across the C ABI.
+constexpr UINT kPopupMessage = WM_APP + 1;
+
+std::wstring literal_menu_label(const char *label) {
+    std::wstring wide = utf8_to_utf16(label);
+    std::wstring escaped;
+    for (wchar_t ch : wide) {
+        if (ch == L'&') escaped += L'&';
+        escaped += ch;
+    }
+    return escaped;
+}
+
+HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
+    bool application, std::vector<std::string> &scripts) {
+    HMENU root = application ? CreateMenu() : CreatePopupMenu();
+    if (root == nullptr) return nullptr;
+    std::vector<HMENU> parents(static_cast<size_t>(count), nullptr);
+    scripts.resize(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const VulpiMenuEntry &entry = entries[i];
+        HMENU parent = entry.parent < 0 ? root : parents[entry.parent];
+        UINT flags = entry.enabled ? MF_ENABLED : MF_GRAYED;
+        BOOL ok = FALSE;
+        if (entry.kind == 2) {
+            ok = AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
+        } else {
+            std::wstring label = literal_menu_label(entry.label);
+            if (entry.kind == 1) {
+                HMENU child = CreatePopupMenu();
+                if (child != nullptr) {
+                    ok = AppendMenuW(parent, flags | MF_POPUP,
+                        reinterpret_cast<UINT_PTR>(child), label.c_str());
+                    if (ok) parents[i] = child;
+                    else DestroyMenu(child);
+                }
+            } else {
+                ok = AppendMenuW(parent, flags | MF_STRING,
+                    static_cast<UINT_PTR>(i + 1), label.c_str());
+                if (ok && entry.enabled) scripts[i] = entry.script;
+            }
+        }
+        if (!ok) {
+            DestroyMenu(root); // recursively destroys attached submenus
+            return nullptr;
+        }
+    }
+    return root;
+}
+
+void dispatch_menu_action(VulpiWv2Handle *handle,
+    const std::vector<std::string> &scripts, UINT id) {
+    if (handle == nullptr || handle->closed || id == 0 || id > scripts.size()) return;
+    if (!scripts[id - 1].empty()) vulpi_wv2_eval(handle, scripts[id - 1].c_str());
+}
+
+void clear_pending_popup(VulpiWv2Handle *handle) {
+    if (handle->pending_popup != nullptr) DestroyMenu(handle->pending_popup);
+    handle->pending_popup = nullptr;
+    handle->popup_scripts.clear();
+}
+
 LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     VulpiWv2Handle *handle = handle_from_hwnd(hwnd);
     switch (msg) {
+        case WM_COMMAND:
+            if (handle != nullptr && HIWORD(wparam) == 0 && lparam == 0) {
+                dispatch_menu_action(handle, handle->menu_scripts, LOWORD(wparam));
+                return 0;
+            }
+            break;
+        case kPopupMessage:
+            if (handle != nullptr && !handle->closed && handle->pending_popup != nullptr) {
+                HMENU menu = handle->pending_popup;
+                handle->pending_popup = nullptr;
+                auto scripts = std::move(handle->popup_scripts);
+                POINT point{};
+                UINT chosen = 0;
+                if (GetCursorPos(&point)) {
+                    chosen = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY |
+                        TPM_RIGHTBUTTON, point.x, point.y, hwnd, nullptr);
+                }
+                DestroyMenu(menu);
+                // Tracking pumps messages. Resolve the owner again in case
+                // the window was closed while the popup was open.
+                if (IsWindow(hwnd)) dispatch_menu_action(handle_from_hwnd(hwnd), scripts, chosen);
+            }
+            return 0;
         case WM_SIZE:
             update_bounds(handle);
             return 0;
@@ -89,12 +180,17 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            if (handle != nullptr) handle->closed = true;
+            if (handle != nullptr) {
+                handle->closed = true;
+                clear_pending_popup(handle);
+                handle->menu_scripts.clear();
+            }
             PostQuitMessage(0);
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 // --- COM event handlers (manual IUnknown refcounting, no WRL) ---
@@ -389,6 +485,7 @@ extern "C" void vulpi_wv2_destroy(void *handle_ptr) {
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr) return;
     handle->closed = true;
+    clear_pending_popup(handle);
     // Disable the bridge before releasing anything it can reach.
     handle->callback = nullptr;
     handle->ctx = nullptr;
@@ -443,4 +540,42 @@ extern "C" void vulpi_wv2_run(void *handle_ptr) {
         DispatchMessageW(&msg);
         if (handle->closed) break;
     }
+}
+
+extern "C" int vulpi_wv2_menu_set(void *handle_ptr,
+    const VulpiMenuEntry *entries, int count) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
+    std::vector<std::string> scripts;
+    HMENU menu = count > 0 ? build_native_menu(entries, count, true, scripts) : nullptr;
+    if (count > 0 && menu == nullptr) return 0;
+    HMENU old = GetMenu(handle->hwnd);
+    if (!SetMenu(handle->hwnd, menu)) {
+        if (menu != nullptr) DestroyMenu(menu);
+        return 0;
+    }
+    if (old != nullptr) DestroyMenu(old);
+    handle->menu_scripts = std::move(scripts);
+    DrawMenuBar(handle->hwnd);
+    update_bounds(handle);
+    return 1;
+}
+
+extern "C" int vulpi_wv2_menu_popup(void *handle_ptr,
+    const VulpiMenuEntry *entries, int count) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd) ||
+        count <= 0 || handle->pending_popup != nullptr) return 0;
+    std::vector<std::string> scripts;
+    HMENU menu = build_native_menu(entries, count, false, scripts);
+    if (menu == nullptr) return 0;
+    handle->pending_popup = menu;
+    handle->popup_scripts = std::move(scripts);
+    // WebView2 disallows nested modal message loops from its callbacks.
+    // Track only after returning to the Win32 message loop.
+    if (!PostMessageW(handle->hwnd, kPopupMessage, 0, 0)) {
+        clear_pending_popup(handle);
+        return 0;
+    }
+    return 1;
 }

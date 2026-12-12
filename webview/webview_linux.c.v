@@ -24,6 +24,7 @@ $if linux {
 	}
 	#include <gtk/gtk.h>
 	#include <webkit2/webkit2.h>
+	#include "@VMODROOT/menu_linux.h"
 }
 
 // C.GtkWidget is an opaque GTK widget handle borrowed from GTK.
@@ -166,3 +167,12 @@ fn C.jsc_value_to_string(value voidptr) &char
 // the string returned by `jsc_value_to_string`.
 // Header evidence: glib-2.0/glib/gmem.h declares `void g_free(gpointer)`.
 fn C.g_free(mem voidptr)
+
+// gtk_main_level reports the nesting level of the GTK main loop.
+fn C.gtk_main_level() u32
+
+fn C.vulpi_gtk_menu_layout(window voidptr, view voidptr)
+
+fn C.vulpi_gtk_menu_set(window voidptr, view voidptr, entries voidptr, count int) int
+
+fn C.vulpi_gtk_menu_popup(window voidptr, view voidptr, entries voidptr, count int) int
