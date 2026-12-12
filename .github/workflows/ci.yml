@@ -484,6 +484,29 @@ jobs:
             v -no-parallel -cc "$cc" -o vulpi-cli vulpi/cmd/vulpi/
           fi
 
+      - name: Mobile C-codegen scaffolding check (compile-scaffolding only, NOT device-verified)
+        if: matrix.os != 'windows-2022'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd ~/.vmodules
+          cat > "${RUNNER_TEMP}/mobile_probe.v" <<'EOF'
+          import vulpi.platform
+          import vulpi.capabilities
+          import vulpi.ipc
+
+          fn main() {
+          	_ = platform.android_jni_contract()
+          	_ = platform.ios_wkwebview_contract()
+          	_ = capabilities.new_permission_set()
+          	_ = ipc.new_router()
+          }
+          EOF
+          v -no-parallel -os android -o "${RUNNER_TEMP}/vulpi_android_probe.c" "${RUNNER_TEMP}/mobile_probe.v"
+          v -no-parallel -os ios -o "${RUNNER_TEMP}/vulpi_ios_probe.c" "${RUNNER_TEMP}/mobile_probe.v"
+          test -s "${RUNNER_TEMP}/vulpi_android_probe.c"
+          test -s "${RUNNER_TEMP}/vulpi_ios_probe.c"
+
   ci-gate:
     name: CI Gate
     needs:
