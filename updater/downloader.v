@@ -58,9 +58,8 @@ pub fn (t NetHttpTransport) stream_get(url string, timeout_ms int, on_chunk Chun
 		req_path := build_request_path(parsed)
 
 		mut conn := ssl.new_ssl_conn(
-			validate:      true
-			read_timeout:  timeout
-			write_timeout: timeout
+			validate:     true
+			read_timeout: timeout
 		)!
 		conn.dial(host_only, port) or {
 			conn.shutdown() or {}
