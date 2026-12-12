@@ -158,15 +158,15 @@ pub fn build_seatbelt_profile(policy ConfinementPolicy) string {
 		'(allow file-read* (subpath "/System/Library") (subpath "/usr/lib") (subpath "/dev"))',
 	]
 	for p in policy.read_paths {
-		escaped := sbpl_escape(os.abs_path(p))
+		escaped := sbpl_escape(if p.starts_with('/') { p } else { os.abs_path(p) })
 		lines << '(allow file-read* (subpath "${escaped}"))'
 	}
 	for p in policy.write_paths {
-		escaped := sbpl_escape(os.abs_path(p))
+		escaped := sbpl_escape(if p.starts_with('/') { p } else { os.abs_path(p) })
 		lines << '(allow file-read* file-write* (subpath "${escaped}"))'
 	}
 	for p in policy.exec_paths {
-		escaped := sbpl_escape(os.abs_path(p))
+		escaped := sbpl_escape(if p.starts_with('/') { p } else { os.abs_path(p) })
 		lines << '(allow process-exec file-read* (subpath "${escaped}"))'
 	}
 	if policy.allow_network {
