@@ -152,7 +152,13 @@ test('enumerates all 17 canonical vulpi top-level directories including tools an
 	}
 
 	const ok = detectNewTopLevelDirs(
-		['tools/audit_public_docs.py', 'assets/vulpi-logo.svg', 'webview/v.mod', 'runtime/webview_backend.v'],
+		[
+			'tools/audit_public_docs.py',
+			'assets/vulpi-logo.svg',
+			'webview/v.mod',
+			'plugins/adapters/v.mod',
+			'runtime/webview_backend.v',
+		],
 		VULPI_DANGER_CONFIG.knownTopLevelDirs,
 		VULPI_DANGER_CONFIG.allowedSubmoduleVmods
 	);

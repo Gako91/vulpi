@@ -20,7 +20,7 @@ export const VULPI_KNOWN_TOP_LEVEL_DIRS = [
 export const VULPI_DANGER_CONFIG = {
 	repoName: 'vulpi-apps/vulpi',
 	knownTopLevelDirs: VULPI_KNOWN_TOP_LEVEL_DIRS,
-	allowedSubmoduleVmods: ['webview/v.mod'],
+	allowedSubmoduleVmods: ['webview/v.mod', 'plugins/adapters/v.mod'],
 };
 
 export const DOT_GITHUB_DANGER_CONFIG = {
@@ -150,7 +150,7 @@ export function shouldAutoCloseMissingIssue() {
 export function detectNewTopLevelDirs(
 	createdFiles,
 	knownTopLevelDirs,
-	allowedSubmoduleVmods = ['webview/v.mod']
+	allowedSubmoduleVmods = ['webview/v.mod', 'plugins/adapters/v.mod']
 ) {
 	const known = new Set(knownTopLevelDirs);
 	const allowedSubmods = new Set(allowedSubmoduleVmods);
