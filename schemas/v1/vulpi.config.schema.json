@@ -55,14 +55,12 @@
     "dev_url": {
       "type": "string",
       "format": "uri",
-      "description": "Frontend development server URL coordinated via `.vulpi/dev-url` during `vulpi dev`.",
-      "examples": ["https://127.0.0.1:5173"]
+      "description": "Frontend development server URL coordinated via `.vulpi/dev-url` during `vulpi dev`."
     },
     "devUrl": {
       "type": "string",
       "format": "uri",
-      "description": "CamelCase alias for `dev_url`.",
-      "examples": ["https://127.0.0.1:5173"]
+      "description": "CamelCase alias for `dev_url`."
     },
     "frontend_build": {
       "type": "string",
@@ -570,7 +568,6 @@
       "description": "Desktop application powered by Vulpi",
       "entry": "main.v",
       "distDir": "dist",
-      "devUrl": "https://127.0.0.1:5173",
       "frontendBuild": "npm run build",
       "window": {
         "id": "main",
