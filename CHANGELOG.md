@@ -2,6 +2,35 @@
 
 All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
+## [0.16.0] - 2026-12-13
+
+### Added
+
+- **Track C-2 Sidecar Confinement (`#34`):** Added `plugins/sidecar`
+  `Manager`, `Profile`, and native Linux/macOS/Windows process-confined
+  runners wired through `plugins/adapters/sidecar_adapters.v`.
+- **Track C-1 Desktop WebView & Native Capability Parity (`#35`):** Extended
+  desktop `dialogs`, `file_drop`, `menu`, and `notifications` across
+  Linux/macOS/Windows shims alongside `plugins/adapters/track_c_adapters.v`.
+- **103-CommandSpec Wiring & `WebviewDesktopHost` (`#36`):** Wired all 103
+  command specifications across `runtime.WebviewBackend`, `plugins/adapters`,
+  and `cmd/vulpi/codegen_specs.v`.
+- **Public Draft 2020-12 JSON Schemas (`#37`):** Published versioned schemas
+  under `schemas/v1/` (`vulpi.config.schema.json`, `capabilities.schema.json`,
+  `resource-manifest.schema.json`, `updater.schema.json`), documented in
+  `docs/SCHEMAS.md`, with `vulpi schema` and `vulpi check` validation.
+- **vlib Modernization & Ergonomics (`#38`):** Documented `docs/VLIB_AUDIT.md`,
+  modernized stdlib usage across core modules/plugins/updater/bundler, fixed
+  `async_workers` `dispatch_main` marshaling, improved public `WebviewBackend`
+  ergonomics, and updated pinned V compiler commit to `4446856e74`.
+
+### Changed
+
+- Bumped root module version (`v.mod`) and single-source CLI version constants
+  (`cmd/vulpi/version.v`) from `0.15.0` to `0.16.0`.
+- Updated `STATUS.md`, `README.md`, `AGENTS.md`, and `ci.yml` deb-smoke fixture
+  for `v0.16.0`.
+
 ## [0.15.0] - 2026-12-12
 
 ### Fixed
