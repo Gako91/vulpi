@@ -685,10 +685,12 @@ fn test_sidecar_mandatory_os_confinement() {
 			defer { c.mu.unlock() }
 			if ev.kind == .stdout {
 				c.stdout_buf << ev.chunk
+			} else if ev.kind == .stderr {
+				c.stderr_buf << ev.chunk
 			}
 		})!
 		ok_res := mgr.wait_run(ok_id)!
-		assert ok_res.exit_code == 0
+		assert ok_res.exit_code == 0, 'strict-probe stderr=${ok_col.stderr_buf.bytestr()}'
 		assert ok_col.stdout_buf.bytestr() == 'allowed-content'
 
 		if can_enforce {

@@ -127,18 +127,26 @@ $if linux || macos {
 	}
 
 	// build_sidecar_seatbelt_profile builds a macOS 15-compatible Seatbelt profile
-	// permitting Mach-O dyld mapping while enforcing read/write/exec/network rules.
+	// importing system.sb when available and enforcing read/write/exec/network rules.
 	fn build_sidecar_seatbelt_profile(policy confinement.ConfinementPolicy) string {
 		mut lines := [
 			'(version 1)',
 			'(deny default)',
+		]
+		if os.exists('/System/Library/Sandbox/Profiles/system.sb') {
+			lines << '(import "system.sb")'
+		}
+		lines << [
 			'(allow process-exec (literal "/usr/bin/env"))',
 			'(allow process-fork)',
+			'(allow process-info* (target self))',
+			'(allow signal (target self))',
 			'(allow sysctl-read)',
 			'(allow mach-lookup)',
 			'(allow file-read-metadata)',
 			'(allow file-map-executable)',
-			'(allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin") (subpath "/bin") (subpath "/Library") (subpath "/private/var/db") (subpath "/dev"))',
+			'(allow file-ioctl (literal "/dev/null") (literal "/dev/dtracehelper"))',
+			'(allow file-read* (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/bin") (subpath "/Library") (subpath "/private/var/db") (subpath "/private/etc") (subpath "/dev"))',
 		]
 		for p in policy.read_paths {
 			append_seatbelt_path_rule(mut lines, 'file-read*', p)
