@@ -480,8 +480,8 @@ struct VulpiWv2Handle {
     VulpiWv2GeometryCallback geo_cb = nullptr;
     VulpiWv2DndCallback dnd_cb = nullptr;
     void *ctx = nullptr;
-    HWND dnd_hwnd = nullptr;
-    IDropTarget *dnd_target = nullptr;
+    std::vector<HWND> dnd_hwnds;
+    std::vector<struct VulpiWv2DropTarget *> dnd_targets;
     std::wstring bridge_script;
     std::vector<std::string> custom_schemes;
     std::vector<std::string> menu_scripts;
@@ -1208,20 +1208,10 @@ struct ExecuteScriptHandler final : ICoreWebView2ExecuteScriptCompletedHandler {
 struct VulpiWv2DropTarget final : IDropTarget {
     std::atomic<long> ref{1};
     VulpiWv2Handle *owner = nullptr;
-    IDropTarget *orig = nullptr;
     bool active_file_drag = false;
-    bool forwarding = false;
 
-    VulpiWv2DropTarget(VulpiWv2Handle *h, IDropTarget *orig_target)
-        : owner(h), orig(orig_target) {
-        if (orig != nullptr) orig->AddRef();
-    }
-    ~VulpiWv2DropTarget() {
-        if (orig != nullptr) {
-            orig->Release();
-            orig = nullptr;
-        }
-    }
+    explicit VulpiWv2DropTarget(VulpiWv2Handle *h) : owner(h) {}
+    ~VulpiWv2DropTarget() = default;
 
     static bool has_hdrop(IDataObject *obj) {
         if (obj == nullptr) return false;
@@ -1294,30 +1284,24 @@ struct VulpiWv2DropTarget final : IDropTarget {
         return static_cast<ULONG>(n);
     }
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *pDataObj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) override {
-        if (owner != nullptr && owner->drag_drop_enabled && has_hdrop(pDataObj)) {
+        (void)grfKeyState;
+        if (owner != nullptr && !owner->closed && owner->drag_drop_enabled && has_hdrop(pDataObj)) {
             active_file_drag = true;
-            forwarding = false;
             auto paths = extract_paths(pDataObj);
             emit(0, paths, pt);
             if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_COPY;
             return S_OK;
         }
         active_file_drag = false;
-        if (orig != nullptr) {
-            forwarding = true;
-            return orig->DragEnter(pDataObj, grfKeyState, pt, pdwEffect);
-        }
         if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_NONE;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) override {
-        if (active_file_drag) {
+        (void)grfKeyState;
+        if (active_file_drag && owner != nullptr && !owner->closed) {
             emit(1, {}, pt);
             if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_COPY;
             return S_OK;
-        }
-        if (forwarding && orig != nullptr) {
-            return orig->DragOver(grfKeyState, pt, pdwEffect);
         }
         if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_NONE;
         return S_OK;
@@ -1325,62 +1309,68 @@ struct VulpiWv2DropTarget final : IDropTarget {
     HRESULT STDMETHODCALLTYPE DragLeave() override {
         if (active_file_drag) {
             active_file_drag = false;
-            emit(3, {}, POINTL{0, 0});
+            if (owner != nullptr && !owner->closed) {
+                emit(3, {}, POINTL{0, 0});
+            }
             return S_OK;
-        }
-        if (forwarding && orig != nullptr) {
-            forwarding = false;
-            return orig->DragLeave();
         }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject *pDataObj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) override {
-        if (active_file_drag || (owner != nullptr && owner->drag_drop_enabled && has_hdrop(pDataObj))) {
+        (void)grfKeyState;
+        if (owner != nullptr && !owner->closed &&
+            (active_file_drag || (owner->drag_drop_enabled && has_hdrop(pDataObj)))) {
             active_file_drag = false;
             auto paths = extract_paths(pDataObj);
             emit(2, paths, pt);
             if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_COPY;
             return S_OK;
         }
-        if (forwarding && orig != nullptr) {
-            forwarding = false;
-            return orig->Drop(pDataObj, grfKeyState, pt, pdwEffect);
-        }
+        active_file_drag = false;
         if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_NONE;
         return S_OK;
     }
 };
 
-BOOL CALLBACK find_wv2_drop_child_proc(HWND child, LPARAM lParam) {
-    auto *out = reinterpret_cast<HWND *>(lParam);
-    if (out != nullptr && GetPropW(child, L"OleDropTargetInterface") != nullptr) {
-        *out = child;
-        return FALSE;
+struct DndTargetCollect {
+    DWORD pid = 0;
+    DWORD tid = 0;
+    std::vector<HWND> hwnds;
+};
+
+BOOL CALLBACK collect_inproc_drop_hwnds(HWND child, LPARAM lParam) {
+    auto *collect = reinterpret_cast<DndTargetCollect *>(lParam);
+    if (collect == nullptr || child == nullptr) return TRUE;
+    DWORD child_pid = 0;
+    DWORD child_tid = GetWindowThreadProcessId(child, &child_pid);
+    if (child_pid == collect->pid && child_tid == collect->tid) {
+        collect->hwnds.push_back(child);
     }
     return TRUE;
 }
 
 void attach_wv2_drop_target(VulpiWv2Handle *h) {
-    if (h == nullptr || !h->drag_drop_enabled || h->dnd_cb == nullptr || h->hwnd == nullptr) {
+    if (h == nullptr || h->closed || !h->drag_drop_enabled ||
+        h->dnd_cb == nullptr || h->hwnd == nullptr) {
         return;
     }
-    HWND target_hwnd = nullptr;
-    EnumChildWindows(h->hwnd, find_wv2_drop_child_proc, reinterpret_cast<LPARAM>(&target_hwnd));
-    if (target_hwnd == nullptr) {
-        target_hwnd = h->hwnd;
-    }
-    auto *orig = reinterpret_cast<IDropTarget *>(GetPropW(target_hwnd, L"OleDropTargetInterface"));
-    if (orig != nullptr) {
-        orig->AddRef();
+    DndTargetCollect collect{};
+    collect.pid = GetCurrentProcessId();
+    collect.tid = GetCurrentThreadId();
+    collect.hwnds.push_back(h->hwnd);
+    EnumChildWindows(h->hwnd, collect_inproc_drop_hwnds, reinterpret_cast<LPARAM>(&collect));
+    for (HWND target_hwnd : collect.hwnds) {
+        if (target_hwnd == nullptr || !IsWindow(target_hwnd)) continue;
+        // Only register on in-process HWNDs owned by the current thread; never
+        // dereference OleDropTargetInterface which may hold an out-of-process pointer.
         RevokeDragDrop(target_hwnd);
-    }
-    auto *dt = new VulpiWv2DropTarget(h, orig);
-    if (orig != nullptr) orig->Release();
-    if (SUCCEEDED(RegisterDragDrop(target_hwnd, dt))) {
-        h->dnd_hwnd = target_hwnd;
-        h->dnd_target = dt;
-    } else {
-        dt->Release();
+        auto *dt = new VulpiWv2DropTarget(h);
+        if (SUCCEEDED(RegisterDragDrop(target_hwnd, dt))) {
+            h->dnd_hwnds.push_back(target_hwnd);
+            h->dnd_targets.push_back(dt);
+        } else {
+            dt->Release();
+        }
     }
 }
 
@@ -1863,14 +1853,23 @@ extern "C" void vulpi_wv2_destroy(void *handle_ptr) {
     handle->closed = true;
     handle->geo_cb = nullptr;
     handle->dnd_cb = nullptr;
-    if (handle->dnd_hwnd != nullptr) {
-        RevokeDragDrop(handle->dnd_hwnd);
-        handle->dnd_hwnd = nullptr;
+    for (VulpiWv2DropTarget *dt : handle->dnd_targets) {
+        if (dt != nullptr) {
+            dt->owner = nullptr;
+        }
     }
-    if (handle->dnd_target != nullptr) {
-        handle->dnd_target->Release();
-        handle->dnd_target = nullptr;
+    for (HWND dw : handle->dnd_hwnds) {
+        if (dw != nullptr && IsWindow(dw)) {
+            RevokeDragDrop(dw);
+        }
     }
+    handle->dnd_hwnds.clear();
+    for (VulpiWv2DropTarget *dt : handle->dnd_targets) {
+        if (dt != nullptr) {
+            dt->Release();
+        }
+    }
+    handle->dnd_targets.clear();
     clear_pending_popup(handle);
     if (handle->menu_accel != nullptr) {
         DestroyAcceleratorTable(handle->menu_accel);
