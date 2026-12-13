@@ -17,6 +17,7 @@ const helper_c_src = '
 #include <fcntl.h>
 #else
 #include <errno.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -128,7 +129,18 @@ int main(int argc, char **argv) {
 			fprintf(stderr, "NET_DENIED\\n");
 			return 43;
 		}
+		struct sockaddr_in addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(1);
+		addr.sin_addr.s_addr = htonl(0x7f000001);
+		int rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+		int e = errno;
 		close(s);
+		if (rc < 0 && (e == EPERM || e == EACCES)) {
+			fprintf(stderr, "NET_DENIED\\n");
+			return 43;
+		}
 		return 0;
 #endif
 	}
@@ -316,7 +328,7 @@ fn test_external_bin_sha256_dynamic_args_and_env_clear() {
 	})!
 
 	prof := reg.profile('dez-ffmpeg')!
-	assert prof.executable == helper
+	assert prof.executable == os.real_path(helper)
 	validated := validate_dynamic_args(prof, ['-y', '-i', in_file, '-c:v', 'libx264', '--preset=fast-1',
 		out_file], ArgValidationOptions{
 		grants:    gr
@@ -400,8 +412,10 @@ fn test_external_bin_sha256_dynamic_args_and_env_clear() {
 	assert env_out.contains('VULPI_ALLOWED_VAR=ok-value')
 	assert env_out.contains('VULPI_FIXED_VAR=fixed-ok')
 
-	san := sanitize_path_env('.:../rel:${bin_dir}:${bin_dir}:/nonexistent_vulpi_dir', [])
-	assert san == bin_dir
+	sep := $if windows { ';' } $else { ':' }
+	san := sanitize_path_env(['.', '../rel', bin_dir, bin_dir, '/nonexistent_vulpi_dir'].join(sep),
+		[])
+	assert san == os.real_path(bin_dir)
 }
 
 fn test_streaming_binary_interactive_stdin_cap_tombstone_and_timeout() {

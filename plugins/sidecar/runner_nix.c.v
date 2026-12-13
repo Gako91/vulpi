@@ -97,6 +97,72 @@ $if linux || macos {
 		}
 	}
 
+	// sbpl_escape_str escapes quotes and backslashes for macOS Seatbelt literals.
+	fn sbpl_escape_str(raw string) string {
+		return raw.replace('\\', '\\\\').replace('"', '\\"')
+	}
+
+	// append_seatbelt_path_rule appends Seatbelt `(literal ...)` / `(subpath ...)`
+	// allow rules for both `raw_path` and its resolved canonical path.
+	fn append_seatbelt_path_rule(mut lines []string, op string, raw_path string) {
+		if raw_path.trim_space() == '' {
+			return
+		}
+		abs := if os.is_abs_path(raw_path) { raw_path } else { os.abs_path(raw_path) }
+		mut candidates := [abs]
+		if os.exists(abs) {
+			real := os.real_path(abs)
+			if real != '' && real !in candidates {
+				candidates << real
+			}
+		}
+		for c in candidates {
+			esc := sbpl_escape_str(c)
+			if os.is_file(c) {
+				lines << '(allow ${op} (literal "${esc}"))'
+			} else {
+				lines << '(allow ${op} (subpath "${esc}"))'
+			}
+		}
+	}
+
+	// build_sidecar_seatbelt_profile builds a macOS 15-compatible Seatbelt profile
+	// permitting Mach-O dyld mapping while enforcing read/write/exec/network rules.
+	fn build_sidecar_seatbelt_profile(policy confinement.ConfinementPolicy) string {
+		mut lines := [
+			'(version 1)',
+			'(deny default)',
+			'(allow process-exec (literal "/usr/bin/env"))',
+			'(allow process-fork)',
+			'(allow sysctl-read)',
+			'(allow mach-lookup)',
+			'(allow file-read-metadata)',
+			'(allow file-map-executable)',
+			'(allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin") (subpath "/bin") (subpath "/Library") (subpath "/private/var/db") (subpath "/dev"))',
+		]
+		for p in policy.read_paths {
+			append_seatbelt_path_rule(mut lines, 'file-read*', p)
+		}
+		for p in policy.write_paths {
+			append_seatbelt_path_rule(mut lines, 'file-read* file-write*', p)
+		}
+		for p in policy.exec_paths {
+			append_seatbelt_path_rule(mut lines, 'process-exec file-read*', p)
+		}
+		if policy.allow_network {
+			if policy.allowed_tcp_ports.len == 0 {
+				lines << '(allow network-outbound)'
+			} else {
+				for port in policy.allowed_tcp_ports {
+					lines << '(allow network-outbound (remote tcp "*:${port}"))'
+				}
+			}
+		} else {
+			lines << '(deny network*)'
+		}
+		return lines.join('\n')
+	}
+
 	// build_nix_c_str_array allocates a NUL-terminated `char **` array for C FFI.
 	fn build_nix_c_str_array(items []string) []&char {
 		mut ptrs := []&char{cap: items.len + 1}
@@ -168,15 +234,17 @@ $if linux || macos {
 		}
 
 		$if macos {
-			if (policy.mandatory || cfg.mandatory_confinement || policy.read_paths.len > 0
-				|| policy.write_paths.len > 0 || policy.exec_paths.len > 0 || !policy.allow_network)
-				&& caps.seatbelt_exec {
+			use_seatbelt := policy.mandatory || cfg.mandatory_confinement
+				|| policy.read_paths.len > 0 || policy.write_paths.len > 0
+				|| policy.exec_paths.len > 0 || policy.allowed_tcp_ports.len > 0
+			if use_seatbelt && caps.seatbelt_exec {
 				sb_policy := confinement.ConfinementPolicy{
 					...policy
 					exec_paths: ll_exec
 				}
-				sb_args := confinement.build_sandbox_exec_args(sb_policy, cfg.executable,
-					cfg.args)
+				sb_profile := build_sidecar_seatbelt_profile(sb_policy)
+				mut sb_args := ['/usr/bin/sandbox-exec', '-p', sb_profile, cfg.executable]
+				sb_args << cfg.args
 				target_exec = sb_args[0]
 				full_argv = sb_args.clone()
 			}

@@ -70,9 +70,9 @@ static void vulpi_sidecar_report_err(int fd, const char *msg) {
 	if (fd < 0 || msg == NULL) {
 		return;
 	}
-	size_t len = strlen(msg);
-	if (len > 250) {
-		len = 250;
+	size_t len = 0;
+	while (len < 250 && msg[len] != '\0') {
+		len++;
 	}
 	ssize_t _ignored = write(fd, msg, len);
 	(void)_ignored;
