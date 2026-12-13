@@ -22,7 +22,7 @@ $if darwin {
 
 	// vulpi_darwin_create builds the NSWindow/WKWebView pair, registers
 	// the bridge handler, custom scheme handlers, and navigation delegate.
-	fn C.vulpi_darwin_create(title &char, width int, height int, bridge_script &char, handler_name &char, custom_schemes_csv &char, min_width int, min_height int, resizable int, drag_drop_enabled int, debug int, visible int, exit_on_last int, allow_subframes int, automation int, disable_preconnect int, disable_webrtc int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, geo_cb voidptr, ctx voidptr) voidptr
+	fn C.vulpi_darwin_create(title &char, width int, height int, bridge_script &char, handler_name &char, custom_schemes_csv &char, min_width int, min_height int, resizable int, drag_drop_enabled int, debug int, visible int, exit_on_last int, allow_subframes int, automation int, disable_preconnect int, disable_webrtc int, max_payload_bytes int, callback voidptr, scheme_cb voidptr, nav_cb voidptr, geo_cb voidptr, dnd_cb voidptr, ctx voidptr) voidptr
 
 	// vulpi_darwin_install_content_rules compiles and installs a WKContentRuleList asynchronously.
 	fn C.vulpi_darwin_install_content_rules(handle voidptr, identifier &char, rules_json &char, cb voidptr, user_data voidptr)

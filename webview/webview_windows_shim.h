@@ -34,6 +34,9 @@ typedef void (*VulpiWv2DispatchFn)(void *data);
 // VulpiWv2GeometryCallback notifies V of WM_MOVE / WM_SIZE events.
 typedef void (*VulpiWv2GeometryCallback)(void *ctx, int is_resize, int a, int b);
 
+// VulpiWv2DndCallback notifies V of main-webview OS file drag-and-drop transitions.
+typedef void (*VulpiWv2DndCallback)(void *ctx, int kind, const char * const *paths, int count, double x, double y);
+
 // vulpi_wv2_init_dispatcher initializes the main-thread message-only window.
 void vulpi_wv2_init_dispatcher(void);
 
@@ -52,7 +55,8 @@ void *vulpi_wv2_create(const char *title, int width, int height,
     int disable_webrtc, int has_content_rules, int max_payload_bytes,
     VulpiWv2MessageCallback callback, VulpiWv2SchemeCallback scheme_cb,
     VulpiWv2NavCallback nav_cb, VulpiWv2RuleCallback rule_cb,
-    VulpiWv2GeometryCallback geo_cb, void *ctx, int timeout_ms, long *out_hresult);
+    VulpiWv2GeometryCallback geo_cb, VulpiWv2DndCallback dnd_cb,
+    void *ctx, int timeout_ms, long *out_hresult);
 
 // vulpi_wv2_set_content_rules_active toggles WebView2 WebResourceRequested rule filtering.
 void vulpi_wv2_set_content_rules_active(void *handle, int active);

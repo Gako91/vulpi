@@ -1,5 +1,11 @@
-// Native desktop notification submission for trusted host code.
+// Native desktop notification submission and click activation for trusted host code.
 module webview
+
+import sync
+import x.json2
+
+// notification_activated_event is the bridge event emitted when a user activates a notification.
+pub const notification_activated_event = 'notification:activated'
 
 // NotificationOptions contains the plain-text notification content.
 pub struct NotificationOptions {
@@ -8,6 +14,93 @@ pub:
 	title string
 	// body is the visible message.
 	body string
+	// id is an optional stable application identifier echoed on click activation.
+	id string
+	// action_label is an optional action button label (e.g. `Open`).
+	action_label string
+}
+
+// NotificationActivatedEvent describes a user click/activation of a desktop notification.
+pub struct NotificationActivatedEvent {
+pub:
+	// id is the notification identifier (`NotificationOptions.id` or native ID).
+	id string
+	// action is the invoked action identifier (`default` for primary click).
+	action string
+	// activation_token is the Linux/Wayland `xdg-activation` token when supplied.
+	activation_token string
+}
+
+// NotificationActivatedCallback receives desktop notification click/activation events.
+pub type NotificationActivatedCallback = fn (ev NotificationActivatedEvent)
+
+@[heap]
+struct NotificationHub {
+mut:
+	mu        &sync.Mutex = sync.new_mutex()
+	callbacks []NotificationActivatedCallback
+	next_id   u64 = 1
+}
+
+const g_notif_hub = &NotificationHub{
+	mu: sync.new_mutex()
+}
+
+// on_notification_activated registers a callback invoked when a notification is clicked.
+pub fn on_notification_activated(cb NotificationActivatedCallback) {
+	if cb == unsafe { nil } {
+		return
+	}
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	defer { hub.mu.unlock() }
+	hub.callbacks << cb
+}
+
+// clear_notification_callbacks removes all registered activation callbacks.
+pub fn clear_notification_callbacks() {
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	defer { hub.mu.unlock() }
+	hub.callbacks.clear()
+}
+
+// set_notification_focus_window registers the native window handle raised on
+// notification activation (used on Wayland with `xdg-activation` startup IDs).
+pub fn set_notification_focus_window(window_handle voidptr) {
+	$if linux || darwin || windows {
+		native_notification_set_focus_window(window_handle)
+	}
+}
+
+// bridge_notification_activated_script builds a `window.__vulpi__.emit` call for `ev`.
+pub fn bridge_notification_activated_script(ev NotificationActivatedEvent) string {
+	return bridge_emit_script(notification_activated_event, json2.encode(ev))
+}
+
+fn dispatch_notification_activated(ev NotificationActivatedEvent) {
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	cbs := hub.callbacks.clone()
+	hub.mu.unlock()
+	for cb in cbs {
+		if cb != unsafe { nil } {
+			cb(ev)
+		}
+	}
+}
+
+fn next_notification_id(requested string) string {
+	trimmed := requested.trim_space()
+	if trimmed != '' {
+		return trimmed
+	}
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	id := hub.next_id
+	hub.next_id++
+	hub.mu.unlock()
+	return 'notif-${id}'
 }
 
 // NotificationState describes submission, not whether the user saw it.
@@ -23,12 +116,20 @@ pub enum NotificationState {
 pub struct NotificationTicket {
 mut:
 	handle voidptr
+	// id is the resolved notification identifier for this ticket.
+	id string
+}
+
+// notification_id returns the resolved identifier associated with this ticket.
+pub fn (ticket NotificationTicket) notification_id() string {
+	return ticket.id
 }
 
 fn (opts NotificationOptions) validate() ! {
 	if opts.title.trim_space() == '' || opts.body.trim_space() == ''
 		|| opts.title.len > 256 || opts.body.len > 4096 || opts.title.contains('\x00')
-		|| opts.body.contains('\x00') {
+		|| opts.body.contains('\x00') || opts.id.contains('\x00') || opts.id.len > 255
+		|| opts.action_label.contains('\x00') || opts.action_label.len > 128 {
 		return InvalidConfigError{
 			message: 'webview: invalid notification title or body'
 		}

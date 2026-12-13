@@ -16,7 +16,32 @@ pub fn (wv LinuxWebView) set_menu(items []MenuItem) ! {
 			}
 		}
 	}
+	store_menu_tree(u64(wv.window), items)
 	_ = prepared.scripts.len
+	_ = prepared.strings.len
+}
+
+// set_accelerator updates the keyboard shortcut of menu item `id`.
+pub fn (wv LinuxWebView) set_accelerator(id string, accel string) ! {
+	mut canonical := ''
+	if accel.trim_space() != '' {
+		canonical = parse_accelerator(accel)!.canonical
+	}
+	updated := mutate_stored_menu_tree(u64(wv.window), id, .set_accelerator, canonical,
+		false)!
+	wv.set_menu(updated)!
+}
+
+// set_checked updates the checked state of check menu item `id`.
+pub fn (wv LinuxWebView) set_checked(id string, checked bool) ! {
+	updated := mutate_stored_menu_tree(u64(wv.window), id, .set_checked, '', checked)!
+	wv.set_menu(updated)!
+}
+
+// set_enabled updates the enabled state of menu item `id`.
+pub fn (wv LinuxWebView) set_enabled(id string, enabled bool) ! {
+	updated := mutate_stored_menu_tree(u64(wv.window), id, .set_enabled, '', enabled)!
+	wv.set_menu(updated)!
 }
 
 // show_context_menu requests a native popup at the pointer.
@@ -36,4 +61,5 @@ pub fn (wv LinuxWebView) show_context_menu(items []MenuItem) ! {
 		}
 	}
 	_ = prepared.scripts.len
+	_ = prepared.strings.len
 }

@@ -105,3 +105,84 @@ fn test_menu_clear_and_action_encoding() {
 	assert prepared.scripts.len == 2
 	assert prepared.scripts[1].contains('open')
 }
+
+fn test_menu_accelerator_parsing_and_validation() {
+	acc := parse_accelerator('cmdorctrl + shift + s')!
+	assert acc.cmd_or_ctrl
+	assert acc.shift
+	assert acc.key == 'S'
+	assert acc.canonical == 'CmdOrCtrl+Shift+S'
+
+	f11 := parse_accelerator('Alt+F11')!
+	assert f11.alt
+	assert f11.key == 'F11'
+	assert f11.canonical == 'Alt+F11'
+
+	for bad in ['Ctrl+', '+S', 'BogusMod+A', 'Ctrl+InvalidKeyName'] {
+		parse_accelerator(bad) or {
+			assert err is InvalidConfigError
+			continue
+		}
+		assert false
+	}
+}
+
+fn test_menu_roles_checks_visibility_and_mutation() {
+	items := [
+		MenuItem{
+			kind:     .submenu
+			label:    'App'
+			children: [
+				MenuItem{
+					role:          .about
+					about_options: AboutOptions{
+						app_name:  'Vulpi Studio'
+						version:   '1.0.0'
+						copyright: '2026 Vulpi'
+						website:   'https://vulpi.example'
+					}
+				},
+				MenuItem{
+					role: .separator
+				},
+				MenuItem{
+					id:          'sidebar'
+					label:       'Show Sidebar'
+					is_check:    true
+					checked:     true
+					accelerator: 'CmdOrCtrl+B'
+				},
+				MenuItem{
+					id:      'hidden_item'
+					label:   'Hidden'
+					visible: false
+				},
+				MenuItem{
+					role:        .quit
+					accelerator: 'CmdOrCtrl+Q'
+				},
+			]
+		},
+	]
+	prepared := prepare_menu_owned(items, true)!
+	assert prepared.entries.len == 6
+	assert prepared.entries[1].role == int(MenuItemRole.about)
+	assert prepared.entries[2].kind == int(MenuItemKind.separator)
+	assert prepared.entries[3].is_check == 1
+	assert prepared.entries[3].checked == 1
+	assert prepared.entries[4].visible == 0
+	assert prepared.entries[5].role == int(MenuItemRole.quit)
+
+	key := u64(987654)
+	store_menu_tree(key, items)
+	defer { store_menu_tree(key, []MenuItem{}) }
+	updated1 := mutate_stored_menu_tree(key, 'sidebar', .set_checked, '', false)!
+	store_menu_tree(key, updated1)
+	updated2 := mutate_stored_menu_tree(key, 'sidebar', .set_accelerator, 'Ctrl+Shift+B',
+		false)!
+	store_menu_tree(key, updated2)
+	updated3 := mutate_stored_menu_tree(key, 'sidebar', .set_enabled, '', false)!
+	assert !updated3[0].children[2].checked
+	assert updated3[0].children[2].accelerator == 'Ctrl+Shift+B'
+	assert !updated3[0].children[2].enabled
+}

@@ -2,6 +2,7 @@ module webview
 
 $if linux {
 	#pkgconfig gio-2.0
+	#flag linux -ldl
 	#include "@VMODROOT/notifications_native.h"
 } $else $if darwin {
 	#flag darwin -framework Cocoa -framework UserNotifications
@@ -13,11 +14,34 @@ $if linux {
 
 $if linux || darwin || windows {
 	fn C.vulpi_notification_show(title &char, body &char) voidptr
+	fn C.vulpi_notification_show_ex(id &char, title &char, body &char, action_label &char) voidptr
+	fn C.vulpi_notification_set_activated_cb(cb voidptr)
+	fn C.vulpi_notification_set_focus_window(win voidptr)
 	fn C.vulpi_notification_state(handle voidptr) int
 	fn C.vulpi_notification_close(handle voidptr)
 
+	fn on_native_notification_activated(c_id &char, c_action &char, c_token &char) {
+		unsafe {
+			id := if c_id != nil { c_id.vstring().clone() } else { '' }
+			action := if c_action != nil { c_action.vstring().clone() } else { 'default' }
+			token := if c_token != nil { c_token.vstring().clone() } else { '' }
+			dispatch_notification_activated(NotificationActivatedEvent{
+				id:               id
+				action:           action
+				activation_token: token
+			})
+		}
+	}
+
+	fn native_notification_set_focus_window(window_handle voidptr) {
+		C.vulpi_notification_set_focus_window(window_handle)
+	}
+
 	fn native_notification_show(opts NotificationOptions) !NotificationTicket {
-		handle := C.vulpi_notification_show(opts.title.str, opts.body.str)
+		C.vulpi_notification_set_activated_cb(voidptr(on_native_notification_activated))
+		id := next_notification_id(opts.id)
+		handle := C.vulpi_notification_show_ex(id.str, opts.title.str, opts.body.str,
+			opts.action_label.str)
 		if handle == unsafe { nil } {
 			return BackendError{
 				message: 'webview: native notification submission failed'
@@ -25,6 +49,7 @@ $if linux || darwin || windows {
 		}
 		return NotificationTicket{
 			handle: handle
+			id:     id
 		}
 	}
 

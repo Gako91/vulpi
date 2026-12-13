@@ -52,6 +52,8 @@ mut:
 	// frame_token holds the per-view secret token used on Linux WebKitGTK 4.1
 	// to verify per-frame bridge origin against child-frame spoofing.
 	frame_token string
+	// file_drop_cb receives main-webview native drag-and-drop transitions when set.
+	file_drop_cb FileDropCallback = unsafe { nil }
 }
 
 // parse_bridge_message parses one raw bridge message, enforcing the

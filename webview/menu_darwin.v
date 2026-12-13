@@ -17,7 +17,32 @@ $if darwin {
 				}
 			}
 		}
+		store_menu_tree(u64(wv.handle), items)
 		_ = prepared.scripts.len
+		_ = prepared.strings.len
+	}
+
+	// set_accelerator updates the keyboard shortcut of menu item `id`.
+	pub fn (wv DarwinWebView) set_accelerator(id string, accel string) ! {
+		mut canonical := ''
+		if accel.trim_space() != '' {
+			canonical = parse_accelerator(accel)!.canonical
+		}
+		updated := mutate_stored_menu_tree(u64(wv.handle), id, .set_accelerator, canonical,
+			false)!
+		wv.set_menu(updated)!
+	}
+
+	// set_checked updates the checked state of check menu item `id`.
+	pub fn (wv DarwinWebView) set_checked(id string, checked bool) ! {
+		updated := mutate_stored_menu_tree(u64(wv.handle), id, .set_checked, '', checked)!
+		wv.set_menu(updated)!
+	}
+
+	// set_enabled updates the enabled state of menu item `id`.
+	pub fn (wv DarwinWebView) set_enabled(id string, enabled bool) ! {
+		updated := mutate_stored_menu_tree(u64(wv.handle), id, .set_enabled, '', enabled)!
+		wv.set_menu(updated)!
 	}
 
 	// show_context_menu requests a native popup at the pointer.
@@ -37,5 +62,6 @@ $if darwin {
 			}
 		}
 		_ = prepared.scripts.len
+		_ = prepared.strings.len
 	}
 }

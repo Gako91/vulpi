@@ -763,7 +763,34 @@ pub fn core_command_specs() []ipc.CommandSpec {
 	]
 	mut out := base_specs.clone()
 	out << dez_core_command_specs()
+	out << track_c_core_command_specs()
 	return out
+}
+
+// track_c_core_command_specs appends canonical Track C-1 descriptors for
+// native menus, dialogs, notifications, file drops, clipboard, secure storage,
+// and window bounds.
+fn track_c_core_command_specs() []ipc.CommandSpec {
+	return [
+		ipc.CommandSpec{ command: 'menu.set', description: 'Install or clear the native application menu bar.', capability: 'menu.set', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'menu.popup', description: 'Display a native context menu at the current pointer location.', capability: 'menu.popup', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'menu.set_accelerator', description: 'Update the keyboard accelerator for a native menu item by id.', capability: 'menu.set_accelerator', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'menu.set_checked', description: 'Update the checked state of a check menu item by id.', capability: 'menu.set_checked', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'menu.set_enabled', description: 'Enable or disable a native menu item by id.', capability: 'menu.set_enabled', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'dialog.open', description: 'Open a native single/multi-file or folder picker and issue dynamic grants.', capability: 'dialog.open', payload_format: 'json', output_type_name: 'DialogResult' },
+		ipc.CommandSpec{ command: 'dialog.save', description: 'Open a native save-file picker with filters and optional dynamic write grant.', capability: 'dialog.save', payload_format: 'json', output_type_name: 'DialogResult' },
+		ipc.CommandSpec{ command: 'dialog.message', description: 'Show a native modal message, warning, error, or confirmation dialog.', capability: 'dialog.message', payload_format: 'json', output_type_name: 'MessageDialogResult' },
+		ipc.CommandSpec{ command: 'notification.show', description: 'Submit a native desktop notification with click-activation support.', capability: 'notification.show', payload_format: 'json', output_type_name: 'NotificationResult' },
+		ipc.CommandSpec{ command: 'file_drop.dragged_paths', description: 'Query currently dragged OS local file paths (macOS drag pasteboard).', capability: 'file_drop.dragged_paths', payload_format: 'empty', output_kind: .array_type },
+		ipc.CommandSpec{ command: 'file_drop.grant_paths', description: 'Issue scoped dynamic grants for user-dropped filesystem paths.', capability: 'file_drop.grant_paths', payload_format: 'json', output_type_name: 'DynamicGrant[]' },
+		ipc.CommandSpec{ command: 'clipboard.read_text', description: 'Read UTF-8 plain text from the OS clipboard.', capability: 'clipboard.read_text', payload_format: 'empty', output_type_name: 'ClipboardText' },
+		ipc.CommandSpec{ command: 'clipboard.write_text', description: 'Write UTF-8 plain text to the OS clipboard.', capability: 'clipboard.write_text', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'secure_storage.get', description: 'Retrieve an app-scoped credential from the OS secure vault.', capability: 'secure_storage.get', payload_format: 'json', output_type_name: 'CredentialValue' },
+		ipc.CommandSpec{ command: 'secure_storage.set', description: 'Store an app-scoped UTF-8 credential in the OS secure vault.', capability: 'secure_storage.set', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'secure_storage.delete', description: 'Delete an app-scoped credential from the OS secure vault.', capability: 'secure_storage.delete', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window_bounds.capture', description: 'Capture normal window geometry bounds for persistence.', capability: 'window_bounds.capture', payload_format: 'json', output_type_name: 'WindowBounds' },
+		ipc.CommandSpec{ command: 'window_bounds.restore', description: 'Restore previously captured normal window geometry bounds.', capability: 'window_bounds.restore', payload_format: 'json', output_kind: .string_type },
+	]
 }
 
 // dez_core_command_specs appends canonical Track B+D+F descriptors for

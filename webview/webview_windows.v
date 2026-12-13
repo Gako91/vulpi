@@ -79,6 +79,37 @@ $if windows {
 		}
 	}
 
+	// on_windows_dnd_event maps Win32 IDropTarget transitions onto `FileDropEvent`.
+	fn on_windows_dnd_event(user_data voidptr, kind int, paths_ptr &&char, count int, x f64, y f64) {
+		if user_data == unsafe { nil } {
+			return
+		}
+		ctx := &BridgeContext(user_data)
+		mut paths := []string{}
+		unsafe {
+			if paths_ptr != nil && count > 0 {
+				for i in 0 .. count {
+					p := paths_ptr[i]
+					if p != nil {
+						paths << p.vstring().clone()
+					}
+				}
+			}
+		}
+		ev_kind := match kind {
+			0 { FileDropEventKind.enter }
+			1 { FileDropEventKind.over }
+			2 { FileDropEventKind.drop }
+			else { FileDropEventKind.leave }
+		}
+		emit_file_drop_event(ctx, FileDropEvent{
+			kind:  ev_kind
+			paths: paths
+			x:     x
+			y:     y
+		})
+	}
+
 	// on_windows_scheme_request serves `vulpi://` and custom schemes via `ProtocolRegistry`.
 	fn on_windows_scheme_request(_ctx voidptr, req_ctx voidptr, c_uri &char, c_method &char, c_range &char) {
 		unsafe {
@@ -214,8 +245,8 @@ $if windows {
 				preconnect_flag, webrtc_flag, has_rules_flag, limit,
 				voidptr(on_windows_script_message), voidptr(on_windows_scheme_request),
 				voidptr(on_windows_nav_policy), voidptr(on_windows_rule_check),
-				voidptr(on_windows_geometry_event), voidptr(bridge_ctx), 10000,
-				&hresult)
+				voidptr(on_windows_geometry_event), voidptr(on_windows_dnd_event),
+				voidptr(bridge_ctx), 10000, &hresult)
 			if handle == nil {
 				reg.mu.lock()
 				reg.guards.delete(view_id)
@@ -268,6 +299,14 @@ $if windows {
 			return
 		}
 		wv.bridge_ctx.dispatch_queue = &queue
+	}
+
+	// on_file_drop registers a native main-webview OS file drag-and-drop callback.
+	pub fn (mut wv WindowsWebView) on_file_drop(cb FileDropCallback) {
+		if wv.bridge_ctx == unsafe { nil } {
+			return
+		}
+		wv.bridge_ctx.file_drop_cb = cb
 	}
 
 	// on_windows_script_message is the shim callback for WebMessages.
@@ -740,6 +779,7 @@ $if windows {
 		reg.guards.delete(wv.view_id)
 		reg.mu.unlock()
 		release_bridge_context(wv.view_id)
+		store_menu_tree(u64(wv.handle), []MenuItem{})
 		unsafe {
 			if wv.handle != nil {
 				C.vulpi_wv2_destroy(wv.handle)

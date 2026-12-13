@@ -38,7 +38,115 @@ typedef void (*VulpiDarwinGeometryCallback)(void *ctx, int is_resize, int a, int
 // VulpiDarwinFilterReadyCallback signals ContentRuleList compilation completion.
 typedef void (*VulpiDarwinFilterReadyCallback)(void *user_data, int ok);
 
+// VulpiDarwinDndCallback notifies V of main-webview OS file drag-and-drop events.
+typedef void (*VulpiDarwinDndCallback)(void *ctx, int kind, const char * const *paths, int count, double x, double y);
+
 static int g_darwin_open_windows = 0;
+
+static NSArray<NSString *> *vulpi_darwin_extract_drag_paths(id<NSDraggingInfo> sender) {
+	if (sender == nil) return nil;
+	NSPasteboard *pb = [sender draggingPasteboard];
+	if (pb == nil) return nil;
+	NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]]
+	    options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+	if (urls == nil || [urls count] == 0) return nil;
+	NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:[urls count]];
+	for (NSURL *url in urls) {
+		if (!url.isFileURL) continue;
+		if (url.host.length > 0 && ![url.host isEqualToString:@"localhost"]) continue; // DevSkim: ignore DS162092 (file://localhost URI host check)
+		NSString *path = url.path;
+		if (path != nil && path.isAbsolutePath && path.UTF8String != NULL) {
+			[out addObject:path];
+		}
+	}
+	return [out count] > 0 ? out : nil;
+}
+
+static void vulpi_darwin_emit_dnd(VulpiDarwinDndCallback cb, void *ctx, int kind,
+    NSArray<NSString *> *paths, double x, double y) {
+	if (cb == NULL || ctx == NULL) return;
+	int count = paths != nil ? (int)[paths count] : 0;
+	if (count <= 0) {
+		cb(ctx, kind, NULL, 0, x, y);
+		return;
+	}
+	const char **ptrs = (const char **)calloc((size_t)count, sizeof(char *));
+	if (ptrs == NULL) return;
+	for (int i = 0; i < count; ++i) {
+		ptrs[i] = [paths[(NSUInteger)i] UTF8String];
+	}
+	cb(ctx, kind, ptrs, count, x, y);
+	free(ptrs);
+}
+
+// VulpiWKWebView intercepts OS file drops with coordinates while preserving
+// normal HTML5 drag-and-drop when no OS file URLs are on the drag pasteboard.
+@interface VulpiWKWebView : WKWebView
+@property(nonatomic, assign) VulpiDarwinDndCallback dndCallback;
+@property(nonatomic, assign) void *dndCtx;
+@property(nonatomic, assign) int vulpiDragDropEnabled;
+@property(nonatomic, assign) BOOL activeFileDrag;
+@end
+
+@implementation VulpiWKWebView
+- (NSPoint)vulpiPointFromSender:(id<NSDraggingInfo>)sender {
+	NSPoint pt = [self convertPoint:[sender draggingLocation] fromView:nil];
+	CGFloat y = self.isFlipped ? pt.y : (self.bounds.size.height - pt.y);
+	return NSMakePoint(pt.x, y);
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+	if (self.vulpiDragDropEnabled) {
+		NSArray<NSString *> *paths = vulpi_darwin_extract_drag_paths(sender);
+		if (paths != nil) {
+			self.activeFileDrag = YES;
+			NSPoint pt = [self vulpiPointFromSender:sender];
+			vulpi_darwin_emit_dnd(self.dndCallback, self.dndCtx, 0, paths, pt.x, pt.y);
+			return NSDragOperationCopy & [sender draggingSourceOperationMask];
+		}
+	}
+	self.activeFileDrag = NO;
+	return [super draggingEntered:sender];
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+	if (self.vulpiDragDropEnabled && self.activeFileDrag) {
+		NSPoint pt = [self vulpiPointFromSender:sender];
+		vulpi_darwin_emit_dnd(self.dndCallback, self.dndCtx, 1, nil, pt.x, pt.y);
+		return NSDragOperationCopy & [sender draggingSourceOperationMask];
+	}
+	return [super draggingUpdated:sender];
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+	if (self.activeFileDrag) {
+		self.activeFileDrag = NO;
+		vulpi_darwin_emit_dnd(self.dndCallback, self.dndCtx, 3, nil, 0.0, 0.0);
+		return;
+	}
+	[super draggingExited:sender];
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+	if (self.vulpiDragDropEnabled && vulpi_darwin_extract_drag_paths(sender) != nil) {
+		return YES;
+	}
+	return [super prepareForDragOperation:sender];
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+	if (self.vulpiDragDropEnabled) {
+		NSArray<NSString *> *paths = vulpi_darwin_extract_drag_paths(sender);
+		if (paths != nil) {
+			self.activeFileDrag = NO;
+			NSPoint pt = [self vulpiPointFromSender:sender];
+			vulpi_darwin_emit_dnd(self.dndCallback, self.dndCtx, 2, paths, pt.x, pt.y);
+			return YES;
+		}
+	}
+	return [super performDragOperation:sender];
+}
+@end
 
 // VulpiDarwinBridgeHandler forwards WKScriptMessage bodies and frame origins to V.
 @interface VulpiDarwinBridgeHandler : NSObject <WKScriptMessageHandler>
@@ -195,6 +303,7 @@ struct VulpiDarwinHandle {
 	VulpiDarwinNavDelegate *navDelegate;
 	NSString *handlerName;
 	VulpiDarwinGeometryCallback geoCallback;
+	VulpiDarwinDndCallback dndCallback;
 	void *ctx;
 	int closed;
 	int counted_closed;
@@ -516,7 +625,7 @@ void *vulpi_darwin_create(const char *title, int width, int height,
     int automation, int disable_preconnect, int disable_webrtc,
     int max_payload_bytes, VulpiDarwinMessageCallback callback,
     VulpiDarwinSchemeCallback scheme_cb, VulpiDarwinNavCallback nav_cb,
-    VulpiDarwinGeometryCallback geo_cb, void *ctx) {
+    VulpiDarwinGeometryCallback geo_cb, VulpiDarwinDndCallback dnd_cb, void *ctx) {
 	NSApplication *app = [NSApplication sharedApplication];
 	if (app == nil) {
 		return NULL;
@@ -530,6 +639,7 @@ void *vulpi_darwin_create(const char *title, int width, int height,
 	handle->ctx = ctx;
 	handle->exit_on_last = exit_on_last;
 	handle->geoCallback = geo_cb;
+	handle->dndCallback = dnd_cb;
 
 	WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
 	WKUserContentController *controller = [[WKUserContentController alloc] init];
@@ -591,7 +701,7 @@ void *vulpi_darwin_create(const char *title, int width, int height,
 
 	NSRect frame = NSMakeRect(0, 0, width > 0 ? width : 1024,
 	    height > 0 ? height : 768);
-	WKWebView *webView = [[WKWebView alloc] initWithFrame:frame configuration:config];
+	VulpiWKWebView *webView = [[VulpiWKWebView alloc] initWithFrame:frame configuration:config];
 	[config release];
 	handle->webView = webView;
 	if (webView == nil) {
@@ -601,15 +711,20 @@ void *vulpi_darwin_create(const char *title, int width, int height,
 		free(handle);
 		return NULL;
 	}
+	webView.dndCallback = dnd_cb;
+	webView.dndCtx = ctx;
+	webView.vulpiDragDropEnabled = drag_drop_enabled;
+	if (drag_drop_enabled) {
+		[webView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+	} else {
+		[webView unregisterDraggedTypes];
+	}
 	if ((debug || automation) && [webView respondsToSelector:NSSelectorFromString(@"setInspectable:")]) {
 		@try {
 			[(id)webView setValue:@YES forKey:@"inspectable"];
 		} @catch (NSException *ex) {
 			(void)ex;
 		}
-	}
-	if (!drag_drop_enabled) {
-		[webView unregisterDraggedTypes];
 	}
 
 	VulpiDarwinNavDelegate *navDelegate = [[VulpiDarwinNavDelegate alloc] init];
@@ -710,6 +825,12 @@ void vulpi_darwin_destroy(void *handle_ptr) {
 	}
 	handle->closed = 1;
 	handle->geoCallback = NULL;
+	handle->dndCallback = NULL;
+	if (handle->webView != nil && [handle->webView isKindOfClass:[VulpiWKWebView class]]) {
+		VulpiWKWebView *vwv = (VulpiWKWebView *)handle->webView;
+		vwv.dndCallback = NULL;
+		vwv.dndCtx = NULL;
+	}
 	if (handle->menu != nil) {
 		if ([NSApp mainMenu] == handle->menu) [NSApp setMainMenu:nil];
 		[handle->menu release];
@@ -1047,22 +1168,103 @@ void vulpi_darwin_run(void *handle_ptr) {
 @interface VulpiDarwinMenuItem : NSMenuItem
 @property(nonatomic, retain) WKWebView *menuView;
 @property(nonatomic, copy) NSString *menuScript;
+@property(nonatomic, assign) int vulpiRole;
+@property(nonatomic, copy) NSString *aboutAppName;
+@property(nonatomic, copy) NSString *aboutVersion;
+@property(nonatomic, copy) NSString *aboutCopyright;
+@property(nonatomic, copy) NSString *aboutWebsite;
+@property(nonatomic, copy) NSString *aboutIconPath;
 - (void)invokeVulpiMenu:(id)sender;
 @end
 
 @implementation VulpiDarwinMenuItem
 - (void)invokeVulpiMenu:(id)sender {
 	(void)sender;
-	if (self.isEnabled && self.menuView.window.isVisible && self.menuScript != nil) {
+	if (!self.isEnabled) return;
+	if (self.vulpiRole == 2) {
+		NSMutableDictionary *opts = [NSMutableDictionary dictionary];
+		if (self.aboutAppName.length > 0) opts[@"ApplicationName"] = self.aboutAppName;
+		if (self.aboutVersion.length > 0) opts[@"ApplicationVersion"] = self.aboutVersion;
+		if (self.aboutCopyright.length > 0) opts[@"Copyright"] = self.aboutCopyright;
+		if (self.aboutWebsite.length > 0) {
+			NSMutableAttributedString *credits = [[[NSMutableAttributedString alloc]
+			    initWithString:self.aboutWebsite] autorelease];
+			NSURL *url = [NSURL URLWithString:self.aboutWebsite];
+			if (url != nil) {
+				[credits addAttribute:NSLinkAttributeName
+				                value:url
+				                range:NSMakeRange(0, credits.length)];
+			}
+			opts[@"Credits"] = credits;
+		}
+		if (self.aboutIconPath.length > 0) {
+			NSImage *icon = [[[NSImage alloc] initWithContentsOfFile:self.aboutIconPath] autorelease];
+			if (icon != nil) opts[@"ApplicationIcon"] = icon;
+		}
+		[[NSApplication sharedApplication] orderFrontStandardAboutPanelWithOptions:opts];
+	}
+	if (self.menuView != nil && self.menuView.window.isVisible && self.menuScript.length > 0) {
 		[self.menuView evaluateJavaScript:self.menuScript completionHandler:nil]; // DevSkim: ignore DS165746
 	}
 }
 - (void)dealloc {
 	self.menuView = nil;
 	self.menuScript = nil;
+	self.aboutAppName = nil;
+	self.aboutVersion = nil;
+	self.aboutCopyright = nil;
+	self.aboutWebsite = nil;
+	self.aboutIconPath = nil;
 	[super dealloc];
 }
 @end
+
+static NSString *vulpi_darwin_parse_accel(const char *canon, NSEventModifierFlags *outMods) {
+	if (outMods != NULL) *outMods = 0;
+	if (canon == NULL || canon[0] == '\0') return @"";
+	NSString *str = [NSString stringWithUTF8String:canon];
+	if (str == nil || str.length == 0) return @"";
+	NSArray<NSString *> *parts = [str componentsSeparatedByString:@"+"];
+	NSEventModifierFlags mods = 0;
+	for (NSUInteger i = 0; i + 1 < parts.count; ++i) {
+		NSString *m = [parts[i] lowercaseString];
+		if ([m isEqualToString:@"cmdorctrl"] || [m isEqualToString:@"meta"]) {
+			mods |= NSEventModifierFlagCommand;
+		} else if ([m isEqualToString:@"ctrl"]) {
+			mods |= NSEventModifierFlagControl;
+		} else if ([m isEqualToString:@"alt"]) {
+			mods |= NSEventModifierFlagOption;
+		} else if ([m isEqualToString:@"shift"]) {
+			mods |= NSEventModifierFlagShift;
+		}
+	}
+	if (outMods != NULL) *outMods = mods;
+	NSString *k = parts.lastObject;
+	NSString *kl = [k lowercaseString];
+	if (k.length == 1) return kl;
+	if ([kl isEqualToString:@"space"]) return @" ";
+	if ([kl isEqualToString:@"return"]) return @"\r";
+	if ([kl isEqualToString:@"tab"]) return @"\t";
+	if ([kl isEqualToString:@"escape"]) return @"\x1b";
+	if ([kl isEqualToString:@"backspace"]) return @"\x08";
+	if ([kl isEqualToString:@"delete"]) return [NSString stringWithFormat:@"%C", (unichar)NSDeleteCharacter];
+	if ([kl isEqualToString:@"up"]) return [NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey];
+	if ([kl isEqualToString:@"down"]) return [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey];
+	if ([kl isEqualToString:@"left"]) return [NSString stringWithFormat:@"%C", (unichar)NSLeftArrowFunctionKey];
+	if ([kl isEqualToString:@"right"]) return [NSString stringWithFormat:@"%C", (unichar)NSRightArrowFunctionKey];
+	if ([kl isEqualToString:@"home"]) return [NSString stringWithFormat:@"%C", (unichar)NSHomeFunctionKey];
+	if ([kl isEqualToString:@"end"]) return [NSString stringWithFormat:@"%C", (unichar)NSEndFunctionKey];
+	if ([kl isEqualToString:@"pageup"]) return [NSString stringWithFormat:@"%C", (unichar)NSPageUpFunctionKey];
+	if ([kl isEqualToString:@"pagedown"]) return [NSString stringWithFormat:@"%C", (unichar)NSPageDownFunctionKey];
+	if ([kl isEqualToString:@"plus"]) return @"+";
+	if ([kl hasPrefix:@"f"] && kl.length >= 2) {
+		int fnum = [[kl substringFromIndex:1] intValue];
+		if (fnum >= 1 && fnum <= 24) {
+			return [NSString stringWithFormat:@"%C", (unichar)(NSF1FunctionKey + fnum - 1)];
+		}
+	}
+	return kl;
+}
 
 // The returned root is owned by the caller. NSMenu owns its items,
 // and a submenu is retained by its parent item.
@@ -1078,39 +1280,109 @@ static NSMenu *vulpi_darwin_menu_build(WKWebView *view,
 	for (int i = 0; i < count; ++i) {
 		const VulpiMenuEntry *entry = &entries[i];
 		NSMenu *parent = entry->parent < 0 ? root : parents[entry->parent];
-		if (entry->kind == 2) {
+		if (entry->kind == 2 || entry->role == 1) {
 			[parent addItem:[NSMenuItem separatorItem]];
 			continue;
 		}
-		NSString *label = [NSString stringWithUTF8String:entry->label];
+		NSString *label = [NSString stringWithUTF8String:entry->label ? entry->label : ""];
 		if (label == nil) {
 			free(parents);
 			[root release];
 			return nil;
 		}
-		NSMenuItem *item;
+		NSEventModifierFlags accelMods = 0;
+		NSString *keyEq = vulpi_darwin_parse_accel(entry->accelerator, &accelMods);
+		NSMenuItem *item = nil;
 		if (entry->kind == 1) {
 			item = [[NSMenuItem alloc] initWithTitle:label action:NULL keyEquivalent:@""];
 			NSMenu *child = [[NSMenu alloc] initWithTitle:label];
 			[child setAutoenablesItems:NO];
 			[item setSubmenu:child];
+			if (entry->role == 10) {
+				[NSApp setServicesMenu:child];
+			}
 			parents[i] = child;
 			[child release];
+		} else if (entry->role == 3) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(cut:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"x")];
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
+		} else if (entry->role == 4) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(copy:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"c")];
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
+		} else if (entry->role == 5) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(paste:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"v")];
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
+		} else if (entry->role == 6) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(selectAll:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"a")];
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
+		} else if (entry->role == 7) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(hide:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"h")];
+			item.target = NSApp;
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
+		} else if (entry->role == 8) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(hideOtherApplications:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"h")];
+			item.target = NSApp;
+			[item setKeyEquivalentModifierMask:(keyEq.length > 0 ? accelMods : (NSEventModifierFlagCommand | NSEventModifierFlagOption))];
+		} else if (entry->role == 9) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(unhideAllApplications:)
+			    keyEquivalent:keyEq];
+			item.target = NSApp;
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
+		} else if (entry->role == 11) {
+			item = [[NSMenuItem alloc] initWithTitle:label action:@selector(terminate:)
+			    keyEquivalent:(keyEq.length > 0 ? keyEq : @"q")];
+			item.target = NSApp;
+			if (keyEq.length > 0) [item setKeyEquivalentModifierMask:accelMods];
 		} else {
-			NSString *script = [NSString stringWithUTF8String:entry->script];
+			NSString *script = [NSString stringWithUTF8String:entry->script ? entry->script : ""];
 			if (script == nil) {
 				free(parents);
 				[root release];
 				return nil;
 			}
 			VulpiDarwinMenuItem *action = [[VulpiDarwinMenuItem alloc]
-			    initWithTitle:label action:@selector(invokeVulpiMenu:) keyEquivalent:@""];
+			    initWithTitle:label action:@selector(invokeVulpiMenu:) keyEquivalent:keyEq];
+			if (keyEq.length > 0) {
+				[action setKeyEquivalentModifierMask:accelMods];
+			}
 			action.menuView = view;
 			action.menuScript = script;
+			action.vulpiRole = entry->role;
+			if (entry->about_app_name != NULL && entry->about_app_name[0] != '\0')
+				action.aboutAppName = [NSString stringWithUTF8String:entry->about_app_name];
+			if (entry->about_version != NULL && entry->about_version[0] != '\0')
+				action.aboutVersion = [NSString stringWithUTF8String:entry->about_version];
+			if (entry->about_copyright != NULL && entry->about_copyright[0] != '\0')
+				action.aboutCopyright = [NSString stringWithUTF8String:entry->about_copyright];
+			if (entry->about_website != NULL && entry->about_website[0] != '\0')
+				action.aboutWebsite = [NSString stringWithUTF8String:entry->about_website];
+			if (entry->about_icon_path != NULL && entry->about_icon_path[0] != '\0')
+				action.aboutIconPath = [NSString stringWithUTF8String:entry->about_icon_path];
 			action.target = action;
 			item = action;
 		}
 		[item setEnabled:entry->enabled != 0];
+		if (entry->is_check) {
+			[item setState:entry->checked ? NSControlStateValueOn : NSControlStateValueOff];
+		}
+		if (!entry->visible) {
+			[item setHidden:YES];
+		}
+		if (entry->icon_path != NULL && entry->icon_path[0] != '\0') {
+			NSString *ipath = [NSString stringWithUTF8String:entry->icon_path];
+			NSImage *img = ipath != nil ? [[NSImage alloc] initWithContentsOfFile:ipath] : nil;
+			if (img != nil) {
+				[img setSize:NSMakeSize(16.0, 16.0)];
+				[item setImage:img];
+				[img release];
+			}
+		}
 		[parent addItem:item];
 		[item release];
 	}
