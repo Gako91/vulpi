@@ -56,13 +56,13 @@
       "type": "string",
       "format": "uri",
       "description": "Frontend development server URL coordinated via `.vulpi/dev-url` during `vulpi dev`.",
-      "examples": ["http://localhost:5173"]
+      "examples": ["https://127.0.0.1:5173"]
     },
     "devUrl": {
       "type": "string",
       "format": "uri",
       "description": "CamelCase alias for `dev_url`.",
-      "examples": ["http://localhost:5173"]
+      "examples": ["https://127.0.0.1:5173"]
     },
     "frontend_build": {
       "type": "string",
@@ -306,7 +306,6 @@
               "log",
               "osinfo",
               "i18n",
-              "localhost",
               "oauth",
               "power",
               "connectivity",
@@ -571,7 +570,7 @@
       "description": "Desktop application powered by Vulpi",
       "entry": "main.v",
       "distDir": "dist",
-      "devUrl": "http://localhost:5173",
+      "devUrl": "https://127.0.0.1:5173",
       "frontendBuild": "npm run build",
       "window": {
         "id": "main",
