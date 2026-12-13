@@ -1,6 +1,8 @@
 module runtime
 
 import os
+import sync
+import time
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.adapters
@@ -8,7 +10,8 @@ import vulpi.plugins.fs
 import vulpi.plugins.log
 import vulpi.plugins.sidecar
 import vulpi.webview
-import x.json2
+import vulpi.window
+import json2
 
 fn test_webview_backend_loads_manifest_and_merges_policy() {
 	manifest_json := '{"id":"dev.vulpi.notes","name":"Notes","windows":[{"id":"main","url":"vulpi://app/index.html"}],"allow":[{"window":"main","command":"notes.list","origins":["vulpi://app"]}],"remote":{"allow_remote":true,"navigation_allowlist":["https://docs.vulpi.dev"],"csp":"default-src \'self\' vulpi:"}}'
@@ -300,4 +303,219 @@ fn test_webview_backend_wires_desktop_host_and_full_track_c_and_dez_shutdown() {
 
 	wb.run_cleanup_hooks()
 	assert ads.sidecar_manager().active_runs().len == 0
+}
+
+@[heap]
+struct TestUiAffinityState {
+mut:
+	mu         sync.Mutex
+	last_title string
+	menu_count int
+}
+
+struct TestUiAffinityView {
+	state &TestUiAffinityState = &TestUiAffinityState{}
+}
+
+fn (v TestUiAffinityView) navigate(_url string) ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) eval(_js string) ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) set_title(title string) ! {
+	webview.assert_main_thread()!
+	mut st := v.state
+	st.mu.lock()
+	st.last_title = title
+	st.mu.unlock()
+}
+
+fn (v TestUiAffinityView) set_menu(_items []webview.MenuItem) ! {
+	webview.assert_main_thread()!
+	mut st := v.state
+	st.mu.lock()
+	st.menu_count++
+	st.mu.unlock()
+}
+
+fn (v TestUiAffinityView) show_context_menu(_items []webview.MenuItem) ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) show() ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) hide() ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) focus() ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) is_focused() !bool {
+	webview.assert_main_thread()!
+	return true
+}
+
+fn (v TestUiAffinityView) set_size(_w int, _h int, _logical bool) ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) set_position(_x int, _y int, _logical bool) ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) maximize() ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) unmaximize() ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) minimize() ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) is_maximized() !bool {
+	webview.assert_main_thread()!
+	return false
+}
+
+fn (v TestUiAffinityView) is_minimized() !bool {
+	webview.assert_main_thread()!
+	return false
+}
+
+fn (v TestUiAffinityView) is_fullscreen() !bool {
+	webview.assert_main_thread()!
+	return false
+}
+
+fn (v TestUiAffinityView) set_fullscreen(_enabled bool) ! {
+	webview.assert_main_thread()!
+}
+
+fn (v TestUiAffinityView) inner_size() !webview.WindowSize {
+	webview.assert_main_thread()!
+	return webview.WindowSize{
+		width:  1024
+		height: 768
+	}
+}
+
+fn (v TestUiAffinityView) outer_size() !webview.WindowSize {
+	webview.assert_main_thread()!
+	return webview.WindowSize{
+		width:  1024
+		height: 768
+	}
+}
+
+fn (v TestUiAffinityView) outer_position() !webview.WindowPosition {
+	webview.assert_main_thread()!
+	return webview.WindowPosition{
+		x: 10
+		y: 20
+	}
+}
+
+fn (v TestUiAffinityView) scale_factor() !f64 {
+	webview.assert_main_thread()!
+	return 2.0
+}
+
+fn test_webview_backend_async_workers_marshals_ui_calls_to_main_thread() {
+	root := os.join_path(os.temp_dir(), 'vulpi_rt_async_ui_${os.getpid()}')
+	os.rmdir_all(root) or {}
+	os.mkdir_all(root)!
+	defer { os.rmdir_all(root) or {} }
+
+	webview.reset_dispatcher()
+	webview.record_main_thread(true)
+	defer { webview.reset_dispatcher() }
+
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		url:           'vulpi://app/'
+		async_workers: 2
+	})!
+	defer {
+		if wb.queue != unsafe { nil } {
+			wb.queue.close()
+			wb.queue = unsafe { nil }
+		}
+	}
+
+	scoped := fs.new_scoped_fs(root)!
+	mut logger := log.new_logger(.info)
+	mut perms := capabilities.new_permission_set()
+	for cmd in [adapters.command_window_set_title, adapters.command_window_inner_size,
+		adapters.command_menu_set, adapters.command_file_drop_dragged_paths] {
+		perms.grant(capabilities.Capability{
+			window:  'main'
+			command: cmd
+		})
+	}
+	ads := adapters.new_adapters(scoped, mut logger, perms, 'main', '')
+	wb.register_adapters(ads)!
+	assert wb.router().has_handler(adapters.command_window_set_title)
+	assert wb.grants_registry() == wb.grants()
+	assert !isnil(wb.asset_registry())
+	assert !isnil(wb.binary_store())
+	assert wb.confinement_capabilities().os != ''
+
+	mock_view := TestUiAffinityView{}
+	wb.mu.lock()
+	wb.views[1] = webview.WebView(mock_view)
+	wb.windows[1] = window.new_window(window.WindowConfig{
+		title:  'Initial'
+		width:  800
+		height: 600
+	})!
+	wb.mu.unlock()
+
+	done_ch := chan string{cap: 4}
+	mut q := wb.queue
+	q.submit(ipc.new_message('t1', adapters.command_window_set_title, '{"window_id":1,"title":"OffThreadTitle"}'),
+		5000, fn [done_ch] (_id string, res string, err_msg string) {
+			done_ch <- 'title:${res}:${err_msg}'
+		})!
+	q.submit(ipc.new_message('t2', adapters.command_window_inner_size, '{"window_id":1}'),
+		5000, fn [done_ch] (_id string, res string, err_msg string) {
+			done_ch <- 'size:${res}:${err_msg}'
+		})!
+	q.submit(ipc.new_message('t3', adapters.command_menu_set, '[]'), 5000, fn [done_ch] (_id string, res string, err_msg string) {
+		done_ch <- 'menu:${res}:${err_msg}'
+	})!
+
+	mut outcomes := []string{}
+	for _ in 0 .. 200 {
+		webview.flush_pending_dispatches()
+		for outcomes.len < 3 {
+			select {
+				out := <-done_ch {
+					outcomes << out
+				}
+				else {
+					break
+				}
+			}
+		}
+		if outcomes.len == 3 {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert outcomes.len == 3, 'outcomes=${outcomes}'
+	assert outcomes.any(it == 'title:ok:'), 'outcomes=${outcomes}'
+	assert outcomes.any(it.starts_with('size:') && it.contains('"width":1024') && it.ends_with(':')), 'outcomes=${outcomes}'
+	assert outcomes.any(it == 'menu:ok:'), 'outcomes=${outcomes}'
+	assert mock_view.state.last_title == 'OffThreadTitle'
+	assert mock_view.state.menu_count == 1
+	assert wb.window_state(1)!.config.title == 'OffThreadTitle'
 }

@@ -3,8 +3,8 @@
 // token sealing, and Content-Security-Policy helpers for vulpi.webview.
 module webview
 
+import json2
 import net.urllib
-import x.json2
 
 // default_csp_header is the default Content-Security-Policy applied to
 // `vulpi://app/` documents when no explicit `Config.csp` is set.

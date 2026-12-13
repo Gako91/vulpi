@@ -6,7 +6,7 @@ module updater
 import crypto.ed25519
 import crypto.rand
 import encoding.hex
-import x.json2
+import json2
 
 // KeyPair represents a generated Ed25519 release signing keypair.
 pub struct KeyPair {

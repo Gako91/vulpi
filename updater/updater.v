@@ -16,6 +16,7 @@ import crypto.ed25519
 import crypto.sha256
 import encoding.base64
 import encoding.hex
+import semver
 
 // UpdateManifest describes one available update.
 pub struct UpdateManifest {
@@ -199,111 +200,12 @@ pub fn verify_hash(data []u8, expected string) bool {
 // and `+build` metadata is ignored for ordering. It returns an error when
 // either version is not semver-ish.
 pub fn compare_versions(a string, b string) !int {
-	if !is_semver(a) {
-		return error('version "${a}" is not semver-ish')
-	}
-	if !is_semver(b) {
-		return error('version "${b}" is not semver-ish')
-	}
-	pa := parse_core(a) or { return error('version "${a}" is not semver-ish') }
-	pb := parse_core(b) or { return error('version "${b}" is not semver-ish') }
-	for i in 0 .. 3 {
-		if pa[i] < pb[i] {
-			return -1
-		}
-		if pa[i] > pb[i] {
-			return 1
-		}
-	}
-	pre_a := extract_prerelease(a)
-	pre_b := extract_prerelease(b)
-	if pre_a == '' && pre_b == '' {
-		return 0
-	}
-	if pre_a == '' {
-		return 1
-	}
-	if pre_b == '' {
+	va := parse_strict_semver(a) or { return error('version "${a}" is not semver-ish') }
+	vb := parse_strict_semver(b) or { return error('version "${b}" is not semver-ish') }
+	if va < vb {
 		return -1
 	}
-	return compare_prerelease(pre_a, pre_b)
-}
-
-// extract_prerelease returns the `-prerelease` portion of `version` without
-// `+build` metadata, or empty if none is present.
-fn extract_prerelease(version string) string {
-	mut core := version
-	if plus := core.index('+') {
-		core = core[..plus]
-	}
-	if dash := core.index('-') {
-		return core[dash + 1..]
-	}
-	return ''
-}
-
-// compare_prerelease compares two dot-separated SemVer 2.0.0 prerelease
-// strings and returns -1, 0, or 1.
-fn compare_prerelease(a string, b string) int {
-	parts_a := a.split('.')
-	parts_b := b.split('.')
-	limit := if parts_a.len < parts_b.len { parts_a.len } else { parts_b.len }
-	for i in 0 .. limit {
-		pa := parts_a[i]
-		pb := parts_b[i]
-		if pa == pb {
-			continue
-		}
-		num_a := is_all_digits(pa)
-		num_b := is_all_digits(pb)
-		if num_a && num_b {
-			cmp := compare_numeric_strings(pa, pb)
-			if cmp != 0 {
-				return cmp
-			}
-			continue
-		}
-		if num_a != num_b {
-			return if num_a { -1 } else { 1 }
-		}
-		return if pa < pb { -1 } else { 1 }
-	}
-	if parts_a.len < parts_b.len {
-		return -1
-	}
-	if parts_a.len > parts_b.len {
-		return 1
-	}
-	return 0
-}
-
-// is_all_digits reports whether `s` is non-empty and contains only ASCII digits.
-fn is_all_digits(s string) bool {
-	if s.len == 0 {
-		return false
-	}
-	for ch in s {
-		if ch < `0` || ch > `9` {
-			return false
-		}
-	}
-	return true
-}
-
-// compare_numeric_strings compares two non-negative ASCII integer strings.
-fn compare_numeric_strings(a string, b string) int {
-	ta := a.trim_left('0')
-	tb := b.trim_left('0')
-	if ta.len < tb.len {
-		return -1
-	}
-	if ta.len > tb.len {
-		return 1
-	}
-	if ta < tb {
-		return -1
-	}
-	if ta > tb {
+	if va > vb {
 		return 1
 	}
 	return 0
@@ -314,38 +216,30 @@ fn compare_numeric_strings(a string, b string) int {
 // dot-separated alphanumeric or hyphen parts and an optional `+build`
 // suffix of the same form.
 pub fn is_semver(version string) bool {
-	parse_core(version) or { return false }
-	// Validate any prerelease or build suffix as well.
+	return parse_strict_semver(version) != none
+}
+
+fn parse_strict_semver(version string) ?semver.Version {
+	if version == '' || version.contains(' ') {
+		return none
+	}
 	mut core := version
 	if plus := core.index('+') {
 		if !is_dot_parts(core[plus + 1..]) {
-			return false
+			return none
 		}
 		core = core[..plus]
 	}
 	if dash := core.index('-') {
 		if !is_dot_parts(core[dash + 1..]) {
-			return false
+			return none
 		}
-	}
-	return true
-}
-
-// parse_core returns the numeric MAJOR, MINOR, and PATCH components
-// of a semver-ish version, ignoring any suffix.
-fn parse_core(version string) ?[]int {
-	mut core := version
-	if plus := core.index('+') {
-		core = core[..plus]
-	}
-	if dash := core.index('-') {
 		core = core[..dash]
 	}
 	parts := core.split('.')
 	if parts.len != 3 {
 		return none
 	}
-	mut numbers := []int{cap: 3}
 	for part in parts {
 		if part == '' {
 			return none
@@ -355,9 +249,8 @@ fn parse_core(version string) ?[]int {
 				return none
 			}
 		}
-		numbers << part.int()
 	}
-	return numbers
+	return semver.from(version) or { return none }
 }
 
 // is_dot_parts reports whether `value` is a non-empty dot-separated

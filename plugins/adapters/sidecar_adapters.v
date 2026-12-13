@@ -4,10 +4,10 @@
 module adapters
 
 import encoding.base64
+import json2
 import sync
 import vulpi.ipc
 import vulpi.plugins.sidecar
-import x.json2
 
 // command_sidecar_run is the capability and IPC command name for launching a sidecar.
 pub const command_sidecar_run = 'sidecar.run'

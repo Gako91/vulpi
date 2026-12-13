@@ -2,8 +2,8 @@
 // deterministic TypeScript + `.d.ts` binding generation for vulpi.ipc.
 module ipc
 
+import json2
 import strings
-import x.json2
 
 // SchemaKind identifies the primitive or composite type of a command
 // input/output field or top-level command return value.

@@ -238,11 +238,19 @@ pub fn redact_entry(entry Entry) Entry {
 // replaced by `'` and a space so the entry stays on one line.
 pub fn format_entry(entry Entry) string {
 	safe_message := entry.message.replace('"', "'").replace('\n', ' ')
-	mut line := 'level=${level_name(entry.level)} message="${safe_message}"'
+	mut line := strings.new_builder(128)
+	line.write_string('level=')
+	line.write_string(level_name(entry.level))
+	line.write_string(' message="')
+	line.write_string(safe_message)
+	line.write_u8(`"`)
 	for field in entry.fields {
-		line += ' ${sanitize(field.key)}=${sanitize(field.value)}'
+		line.write_u8(` `)
+		line.write_string(sanitize(field.key))
+		line.write_u8(`=`)
+		line.write_string(sanitize(field.value))
 	}
-	return line
+	return line.str()
 }
 
 // log records `entry` when its level is at or above the logger

@@ -2,9 +2,9 @@
 // preserving full backward compatibility for `v.mod`-only Vulpi projects.
 module main
 
+import json2
 import os
 import vulpi.capabilities
-import x.json2
 
 // VulpiBundleConfig holds optional bundle metadata from `vulpi.config.json`.
 pub struct VulpiBundleConfig {

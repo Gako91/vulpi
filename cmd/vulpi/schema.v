@@ -4,9 +4,9 @@
 // bundle `manifest.json`.
 module main
 
+import json2
 import os
 import regex
-import x.json2
 
 // vulpi_config_schema_uri is the canonical v1 schema URI for `vulpi.config.json`.
 pub const vulpi_config_schema_uri = 'https://vulpi-apps.github.io/schemas/v1/vulpi.config.schema.json'

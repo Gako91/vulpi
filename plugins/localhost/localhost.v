@@ -10,6 +10,8 @@
 module localhost
 
 import net
+import net.http.mime
+import net.urllib
 import os
 import sync
 import time
@@ -366,21 +368,24 @@ fn verify_within_root(root_real string, candidate string) !string {
 
 // mime_type_for returns a safe Content-Type header value for `path`.
 pub fn mime_type_for(path string) string {
-	ext := os.file_ext(path).to_lower()
-	return match ext {
-		'.html', '.htm' { 'text/html; charset=utf-8' }
-		'.js', '.mjs' { 'application/javascript; charset=utf-8' }
-		'.css' { 'text/css; charset=utf-8' }
-		'.json' { 'application/json; charset=utf-8' }
-		'.svg' { 'image/svg+xml' }
-		'.png' { 'image/png' }
-		'.jpg', '.jpeg' { 'image/jpeg' }
-		'.webp' { 'image/webp' }
-		'.ico' { 'image/x-icon' }
-		'.wasm' { 'application/wasm' }
-		'.txt' { 'text/plain; charset=utf-8' }
-		else { 'application/octet-stream' }
+	ext := os.file_ext(path).trim_left('.').to_lower()
+	match ext {
+		'html', 'htm' { return 'text/html; charset=utf-8' }
+		'js', 'mjs' { return 'application/javascript; charset=utf-8' }
+		'css' { return 'text/css; charset=utf-8' }
+		'json' { return 'application/json; charset=utf-8' }
+		'ico' { return 'image/x-icon' }
+		'txt' { return 'text/plain; charset=utf-8' }
+		else {}
 	}
+	mt := mime.get_mime_type(ext)
+	if mt == '' {
+		return 'application/octet-stream'
+	}
+	if mt.starts_with('text/') {
+		return '${mt}; charset=utf-8'
+	}
+	return mt
 }
 
 // parse_query_params parses a URL query string into decoded key/value pairs.
@@ -389,17 +394,9 @@ pub fn parse_query_params(raw_query string) map[string]string {
 	if raw_query.trim_space() == '' {
 		return out
 	}
-	for pair in raw_query.split('&') {
-		if pair == '' {
-			continue
-		}
-		if eq := pair.index('=') {
-			k := percent_decode(pair[..eq].replace('+', ' '))
-			v := percent_decode(pair[eq + 1..].replace('+', ' '))
-			out[k] = v
-		} else {
-			out[percent_decode(pair.replace('+', ' '))] = ''
-		}
+	vals := urllib.parse_query(raw_query) or { return out }
+	for k, v_list in vals.to_map() {
+		out[k] = if v_list.len > 0 { v_list[0] } else { '' }
 	}
 	return out
 }
@@ -432,46 +429,13 @@ fn decode_path_layers(input string) !string {
 				return error('vulpi.plugins.localhost: traversal denied (.. segment)')
 			}
 		}
-		next := percent_decode(cur)
+		next := urllib.path_unescape(cur) or {
+			return error('vulpi.plugins.localhost: malformed percent-encoded path')
+		}
 		if next == cur {
 			break
 		}
 		cur = next
 	}
 	return cur
-}
-
-fn hex_val(ch u8) int {
-	if ch >= `0` && ch <= `9` {
-		return int(ch - `0`)
-	}
-	if ch >= `a` && ch <= `f` {
-		return int(ch - `a`) + 10
-	}
-	if ch >= `A` && ch <= `F` {
-		return int(ch - `A`) + 10
-	}
-	return -1
-}
-
-fn percent_decode(s string) string {
-	if !s.contains('%') {
-		return s
-	}
-	mut out := []u8{cap: s.len}
-	mut i := 0
-	for i < s.len {
-		if s[i] == `%` && i + 2 < s.len {
-			hi := hex_val(s[i + 1])
-			lo := hex_val(s[i + 2])
-			if hi >= 0 && lo >= 0 {
-				out << u8((hi << 4) | lo)
-				i += 3
-				continue
-			}
-		}
-		out << s[i]
-		i++
-	}
-	return out.bytestr()
 }

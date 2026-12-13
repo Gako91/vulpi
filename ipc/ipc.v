@@ -9,9 +9,9 @@
 // `CommandSpec` schemas.
 module ipc
 
+import json2
 import sync
 import time
-import x.json2
 
 // default_max_message_bytes is the default ceiling for raw decoded IPC
 // message envelopes: 1 MiB.

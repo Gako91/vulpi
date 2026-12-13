@@ -369,25 +369,9 @@ pub fn build_result_json(plan BuildPlan, ok bool, exit_code int) string {
 	return '{"command":"build","ok":${ok},"exit_code":${exit_code},"project_dir":"${json_escape(plan.project_dir)}","project_name":"${json_escape(plan.project_name)}","profile":"${json_escape(plan.profile)}","entry":"${json_escape(plan.entry)}","output":"${json_escape(plan.output)}","build_cmd":${json_string_array(plan.build_cmd)}}'
 }
 
-// run_exec_in runs an argv array via os.exec inside dir and prints output.
+// run_exec_in runs an argv array inside dir via os.new_process and prints output.
 pub fn run_exec_in(dir string, args []string) int {
-	if args.len == 0 {
-		return 2
-	}
-	prev := os.getwd()
-	os.chdir(dir) or {
-		eprintln('error: cannot enter project directory: ${dir}')
-		return 1
-	}
-	result := os.exec(args)
-	if result.output.len > 0 {
-		print(result.output)
-		if !result.output.ends_with('\n') {
-			println('')
-		}
-	}
-	os.chdir(prev) or {}
-	return result.exit_code
+	return run_exec_in_with_env(dir, args, map[string]string{})
 }
 
 // run_exec_in_with_env runs `args` inside `dir` with additional environment overrides.
@@ -395,25 +379,43 @@ pub fn run_exec_in_with_env(dir string, args []string, extra_env map[string]stri
 	if args.len == 0 {
 		return 2
 	}
-	if extra_env.len == 0 {
-		return run_exec_in(dir, args)
+	if !os.is_dir(dir) {
+		eprintln('error: cannot enter project directory: ${dir}')
+		return 1
 	}
-	mut saved := map[string]string{}
-	mut had := map[string]bool{}
-	for k, v in extra_env {
-		cur := os.getenv(k)
-		if cur != '' {
-			had[k] = true
-			saved[k] = cur
+	exe := if os.is_abs_path(args[0]) || args[0].contains('/') || args[0].contains('\\') {
+		args[0]
+	} else {
+		os.find_abs_path_of_executable(args[0]) or { args[0] }
+	}
+	mut p := os.new_process(exe)
+	p.set_args(args[1..])
+	p.set_work_folder(dir)
+	p.set_redirect_stdio_merged()
+	if extra_env.len > 0 {
+		mut env := os.environ()
+		for k, v in extra_env {
+			env[k] = v
 		}
-		os.setenv(k, v, true)
+		p.set_environment(env)
 	}
-	code := run_exec_in(dir, args)
-	for k, _ in extra_env {
-		if k in had {
-			os.setenv(k, saved[k], true)
-		} else {
-			os.unsetenv(k)
+	p.run()
+	if p.status == .aborted {
+		msg := p.err
+		p.close()
+		if msg != '' {
+			eprintln(msg)
+		}
+		return 1
+	}
+	output := p.stdout_slurp()
+	p.wait()
+	code := p.code
+	p.close()
+	if output.len > 0 {
+		print(output)
+		if !output.ends_with('\n') {
+			println('')
 		}
 	}
 	return code

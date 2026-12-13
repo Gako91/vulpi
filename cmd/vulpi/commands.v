@@ -2,13 +2,13 @@
 // `permissions`, `update`, `migrate`, `benchmark`, `clean`, `codegen`, and `init`.
 module main
 
+import json2
 import os
 import time
 import vulpi.bundler
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.updater
-import x.json2
 
 // OfficialPluginInfo describes one official non-reserved Vulpi plugin.
 pub struct OfficialPluginInfo {

@@ -4,8 +4,8 @@
 // `channel:<id>:ack`).
 module ipc
 
+import json2
 import sync
-import x.json2
 
 // default_channel_window is the default number of unacknowledged data
 // frames a producer may emit before backpressure blocks or fails.

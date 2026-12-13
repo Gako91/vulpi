@@ -1,8 +1,8 @@
 module main
 
+import json2
 import os
 import vulpi.bundler
-import x.json2
 
 // supported_bundle_formats lists every `--format` accepted by `bundle`/`package`.
 pub const supported_bundle_formats = ['bundle', 'deb', 'appimage', 'rpm', 'tar.gz', 'app', 'dmg',

@@ -196,7 +196,7 @@ pub fn info() PowerInfo {
 	$if linux {
 		return query_linux_power()
 	} $else $if macos {
-		res := os.execute('pmset -g batt')
+		res := os.exec(['pmset', '-g', 'batt'])
 		if res.exit_code == 0 {
 			return parse_pmset_batt(res.output)
 		}

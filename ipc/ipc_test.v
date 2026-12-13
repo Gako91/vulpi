@@ -1,7 +1,7 @@
 module ipc
 
+import json2
 import time
-import x.json2
 
 // echo_handler returns the payload prefixed with `echo:`.
 fn echo_handler(msg Message) !string {

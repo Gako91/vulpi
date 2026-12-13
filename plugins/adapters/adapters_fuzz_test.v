@@ -1,5 +1,6 @@
 module adapters
 
+import json2
 import os
 import vulpi.capabilities
 import vulpi.ipc
@@ -7,7 +8,6 @@ import vulpi.plugins.fs
 import vulpi.plugins.i18n
 import vulpi.plugins.log
 import vulpi.plugins.osinfo
-import x.json2
 
 // AdaptersPrng holds deterministic xorshift64 state for adapter fuzzing.
 struct AdaptersPrng {

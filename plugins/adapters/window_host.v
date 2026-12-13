@@ -2,9 +2,9 @@
 // for `vulpi.plugins.adapters`.
 module adapters
 
+import json2
 import vulpi.ipc
 import vulpi.plugins.osinfo
-import x.json2
 
 // command_window_set_title is the capability and IPC command name for setting window title.
 pub const command_window_set_title = 'window.set_title'

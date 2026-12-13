@@ -1,6 +1,7 @@
 module webview
 
 import os
+import time
 
 // test_custom_scheme_registry_headers_cors_and_csp tests custom scheme registration,
 // CORS, no-store, X-Content-Type-Options, HEAD requests, and per-route CSP overrides.
@@ -202,4 +203,22 @@ fn test_content_rules_and_custom_scheme_config() {
 	assert check_navigation('dezapp://localhost/view', cfg)
 	assert check_navigation('asset://localhost/clip.mp4', cfg)
 	assert !check_navigation('https://evil.example/', cfg)
+}
+
+// test_scheme_gate_wait_ready_channel verifies event-driven SchemeGate wakeup and reset.
+fn test_scheme_gate_wait_ready_channel() {
+	mut gate := new_scheme_gate()
+	assert !gate.wait_ready(15)
+
+	t := spawn fn (mut g SchemeGate) {
+		time.sleep(20 * time.millisecond)
+		g.set_ready()
+	}(mut gate)
+	assert gate.wait_ready(1000)
+	t.wait()
+	assert gate.wait_ready(0)
+
+	gate.reset()
+	assert !gate.is_ready()
+	assert !gate.wait_ready(10)
 }

@@ -3,7 +3,9 @@
 // HMR coordination for `vulpi build` / `vulpi dev`.
 module main
 
+import net.http.mime
 import os
+import strings
 
 // default_dist_candidates returns conventional frontend build directories.
 pub fn default_dist_candidates() []string {
@@ -138,11 +140,7 @@ fn compute_rel_prefix(entry_dir_rel string) string {
 		return ''
 	}
 	depth := clean.split('/').len
-	mut out := ''
-	for _ in 0 .. depth {
-		out += '../'
-	}
-	return out
+	return strings.repeat_string('../', depth)
 }
 
 // run_frontend_build_if_configured executes `cfg.frontend_build` (or `npm run build`
@@ -219,24 +217,20 @@ pub fn dev_url_from_project(project_dir string, cfg VulpiProjectConfig) string {
 
 // mime_hint_for_asset infers a Content-Type string from `path`'s extension.
 pub fn mime_hint_for_asset(path string) string {
-	lower := path.to_lower()
-	if lower.ends_with('.html') || lower.ends_with('.htm') {
-		return 'text/html; charset=utf-8'
+	ext := os.file_ext(path).trim_left('.').to_lower()
+	match ext {
+		'html', 'htm' { return 'text/html; charset=utf-8' }
+		'js', 'mjs' { return 'application/javascript; charset=utf-8' }
+		'css' { return 'text/css; charset=utf-8' }
+		'json', 'map' { return 'application/json; charset=utf-8' }
+		else {}
 	}
-	if lower.ends_with('.js') || lower.ends_with('.mjs') {
-		return 'application/javascript; charset=utf-8'
+	mt := mime.get_mime_type(ext)
+	if mt == '' {
+		return 'application/octet-stream'
 	}
-	if lower.ends_with('.css') {
-		return 'text/css; charset=utf-8'
+	if mt.starts_with('text/') {
+		return '${mt}; charset=utf-8'
 	}
-	if lower.ends_with('.json') || lower.ends_with('.map') {
-		return 'application/json; charset=utf-8'
-	}
-	if lower.ends_with('.svg') {
-		return 'image/svg+xml'
-	}
-	if lower.ends_with('.png') {
-		return 'image/png'
-	}
-	return 'application/octet-stream'
+	return mt
 }

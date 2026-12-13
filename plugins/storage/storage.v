@@ -16,7 +16,10 @@
 // store survives process restarts without any extra index file.
 module storage
 
+import json2
 import os
+import strconv
+import strings
 import vulpi.plugins.fs
 
 // file_suffix is the suffix appended to every key to form its file name.
@@ -133,25 +136,7 @@ pub fn (s Store) list() ![]string {
 // encode_json_string returns `value` as one JSON string literal, with
 // quotes, backslashes, and control characters escaped.
 pub fn encode_json_string(value string) string {
-	mut out := '"'
-	for ch in value {
-		match ch {
-			`"` { out += '\\"' }
-			`\\` { out += '\\\\' }
-			`\n` { out += '\\n' }
-			`\r` { out += '\\r' }
-			`\t` { out += '\\t' }
-			else {
-				if ch < 0x20 {
-					out += '\\u${ch:04x}'
-				} else {
-					out += ch.ascii_str()
-				}
-			}
-		}
-	}
-	out += '"'
-	return out
+	return json2.encode(value)
 }
 
 // decode_json_string returns the string held in one JSON string literal.
@@ -163,12 +148,12 @@ pub fn decode_json_string(text string) !string {
 		return error('vulpi.plugins.storage: entry is not a JSON string')
 	}
 	body := trimmed[1..trimmed.len - 1]
-	mut out := ''
+	mut out := strings.new_builder(body.len)
 	mut i := 0
 	for i < body.len {
 		ch := body[i]
 		if ch != `\\` {
-			out += ch.ascii_str()
+			out.write_u8(ch)
 			i++
 			continue
 		}
@@ -177,29 +162,29 @@ pub fn decode_json_string(text string) !string {
 		}
 		esc := body[i + 1]
 		match esc {
-			`"` { out += '"' }
-			`\\` { out += '\\' }
-			`/` { out += '/' }
-			`n` { out += '\n' }
-			`r` { out += '\r' }
-			`t` { out += '\t' }
-			`b` { out += '\x08' }
-			`f` { out += '\x0c' }
+			`"` { out.write_u8(`"`) }
+			`\\` { out.write_u8(`\\`) }
+			`/` { out.write_u8(`/`) }
+			`n` { out.write_u8(`\n`) }
+			`r` { out.write_u8(`\r`) }
+			`t` { out.write_u8(`\t`) }
+			`b` { out.write_u8(`\x08`) }
+			`f` { out.write_u8(`\x0c`) }
 			`u` {
 				if i + 5 >= body.len {
 					return error('vulpi.plugins.storage: entry has a short unicode escape')
 				}
 				hex := body[i + 2..i + 6]
-				code := parse_hex(hex) or {
+				code := strconv.parse_uint(hex, 16, 16) or {
 					return error('vulpi.plugins.storage: entry has a bad unicode escape')
 				}
 				if code < 0x80 {
-					out += u8(code).ascii_str()
+					out.write_u8(u8(code))
 				} else {
 					// Non-ASCII escapes were never produced by the
 					// encoder (it writes UTF-8 bytes verbatim); keep
 					// the raw escape instead of inventing a decoding.
-					out += '\\u${hex}'
+					out.write_string('\\u${hex}')
 				}
 				i += 4
 			}
@@ -209,27 +194,5 @@ pub fn decode_json_string(text string) !string {
 		}
 		i += 2
 	}
-	return out
-}
-
-// parse_hex returns the value of a non-empty hexadecimal string.
-// It returns an error for any non-hex character.
-fn parse_hex(value string) !int {
-	if value == '' {
-		return error('empty hex')
-	}
-	mut result := 0
-	for ch in value {
-		result *= 16
-		if ch >= `0` && ch <= `9` {
-			result += int(ch - `0`)
-		} else if ch >= `a` && ch <= `f` {
-			result += int(ch - `a`) + 10
-		} else if ch >= `A` && ch <= `F` {
-			result += int(ch - `A`) + 10
-		} else {
-			return error('bad hex digit')
-		}
-	}
-	return result
+	return out.str()
 }

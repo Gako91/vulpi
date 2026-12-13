@@ -190,7 +190,7 @@ pub fn detect_native_locale() Locale {
 			}
 		}
 	} $else $if macos {
-		res := os.execute('defaults read -g AppleLocale')
+		res := os.exec(['defaults', 'read', '-g', 'AppleLocale'])
 		if res.exit_code == 0 {
 			parsed := parse_locale(res.output.trim_space())
 			if parsed.language != '' {
