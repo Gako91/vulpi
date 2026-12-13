@@ -82,22 +82,23 @@ pub:
 @[heap]
 pub struct WebviewBackend {
 mut:
-	mu             &sync.Mutex = sync.new_mutex()
-	cfg            WebviewBackendConfig
-	manifest_cfg   capabilities.ManifestConfig
-	has_manifest   bool
-	perms          capabilities.PermissionSet
-	router         ipc.Router
-	queue          &ipc.DispatchQueue = unsafe { nil }
-	binary_store   ipc.BinaryStore
-	grants         &capabilities.GrantRegistry = capabilities.new_grant_registry()
-	asset_registry &webview.AssetRegistry      = webview.new_asset_registry()
-	bound_adapters []adapters.Adapters
-	cleanup_hooks  []CleanupHook
-	next_id        int = 1
-	channel_seqs   map[string]u64
-	views          map[int]webview.WebView
-	windows        map[int]window.Window
+	mu                   &sync.Mutex = sync.new_mutex()
+	cfg                  WebviewBackendConfig
+	manifest_cfg         capabilities.ManifestConfig
+	has_manifest         bool
+	perms                capabilities.PermissionSet
+	router               ipc.Router
+	queue                &ipc.DispatchQueue = unsafe { nil }
+	binary_store         ipc.BinaryStore
+	grants               &capabilities.GrantRegistry = capabilities.new_grant_registry()
+	asset_registry       &webview.AssetRegistry      = webview.new_asset_registry()
+	bound_adapters       []adapters.Adapters
+	cleanup_hooks        []CleanupHook
+	notification_tickets []webview.NotificationTicket
+	next_id              int = 1
+	channel_seqs         map[string]u64
+	views                map[int]webview.WebView
+	windows              map[int]window.Window
 }
 
 // new_webview_backend creates a configured `WebviewBackend`, loading any
@@ -798,6 +799,276 @@ pub fn (mut b WebviewBackend) as_window_host() adapters.WindowHost {
 	}
 }
 
+// WebviewDesktopHost adapts a `WebviewBackend` to `adapters.DesktopHost` so
+// Track C-1 native capabilities (`menu.*`, `dialog.*`, `notification.*`,
+// `file_drop.*`, `clipboard.*`, `secure_storage.*`, `window_bounds.*`)
+// dispatch directly to the host OS and open windows.
+struct WebviewDesktopHost {
+mut:
+	backend &WebviewBackend
+}
+
+fn desktop_menu_role_from_name(raw string) !webview.MenuItemRole {
+	return match raw.trim_space().to_lower() {
+		'', 'none' { webview.MenuItemRole.none }
+		'separator' { webview.MenuItemRole.separator }
+		'about' { webview.MenuItemRole.about }
+		'cut' { webview.MenuItemRole.cut }
+		'copy' { webview.MenuItemRole.copy }
+		'paste' { webview.MenuItemRole.paste }
+		'select_all' { webview.MenuItemRole.select_all }
+		'hide' { webview.MenuItemRole.hide }
+		'hide_others' { webview.MenuItemRole.hide_others }
+		'show_all' { webview.MenuItemRole.show_all }
+		'services' { webview.MenuItemRole.services }
+		'quit' { webview.MenuItemRole.quit }
+		else { return error('vulpi.runtime: unknown menu item role "${raw}"') }
+	}
+}
+
+fn desktop_menu_items_to_webview(items []adapters.DesktopMenuItem) ![]webview.MenuItem {
+	mut out := []webview.MenuItem{cap: items.len}
+	for item in items {
+		kind := match item.kind.trim_space().to_lower() {
+			'', 'action' { webview.MenuItemKind.action }
+			'submenu' { webview.MenuItemKind.submenu }
+			'separator' { webview.MenuItemKind.separator }
+			else { return error('vulpi.runtime: unknown menu item kind "${item.kind}"') }
+		}
+		role := desktop_menu_role_from_name(item.role)!
+		children := if item.children.len > 0 {
+			desktop_menu_items_to_webview(item.children)!
+		} else {
+			[]webview.MenuItem{}
+		}
+		about_opts := if opts := item.about_options {
+			?webview.AboutOptions(webview.AboutOptions{
+				app_name:  opts.app_name
+				version:   opts.version
+				copyright: opts.copyright
+				website:   opts.website
+				icon_path: opts.icon_path
+			})
+		} else {
+			none
+		}
+		out << webview.MenuItem{
+			kind:          kind
+			id:            item.id
+			label:         item.label
+			enabled:       item.enabled
+			children:      children
+			accelerator:   item.accelerator
+			role:          role
+			checked:       item.checked
+			is_check:      item.is_check
+			visible:       item.visible
+			icon_path:     item.icon_path
+			about_options: about_opts
+		}
+	}
+	return out
+}
+
+fn desktop_filters_to_webview(filters []adapters.DesktopDialogFilter) []webview.FileFilter {
+	mut out := []webview.FileFilter{cap: filters.len}
+	for flt in filters {
+		out << webview.FileFilter{
+			name:       flt.name
+			extensions: flt.extensions.clone()
+		}
+	}
+	return out
+}
+
+fn (mut h WebviewDesktopHost) menu_set(items []adapters.DesktopMenuItem) ! {
+	wv_items := desktop_menu_items_to_webview(items)!
+	_, view := h.backend.get_view(0)!
+	view.set_menu(wv_items)!
+}
+
+fn (mut h WebviewDesktopHost) menu_popup(items []adapters.DesktopMenuItem) ! {
+	wv_items := desktop_menu_items_to_webview(items)!
+	_, view := h.backend.get_view(0)!
+	view.show_context_menu(wv_items)!
+}
+
+fn (mut h WebviewDesktopHost) menu_set_accelerator(id string, accelerator string) ! {
+	_, view := h.backend.get_view(0)!
+	webview.set_menu_accelerator(view, id, accelerator)!
+}
+
+fn (mut h WebviewDesktopHost) menu_set_checked(id string, checked bool) ! {
+	_, view := h.backend.get_view(0)!
+	webview.set_menu_checked(view, id, checked)!
+}
+
+fn (mut h WebviewDesktopHost) menu_set_enabled(id string, enabled bool) ! {
+	_, view := h.backend.get_view(0)!
+	webview.set_menu_enabled(view, id, enabled)!
+}
+
+fn (mut h WebviewDesktopHost) dialog_open(inp adapters.DesktopDialogInput) !adapters.DesktopDialogPayload {
+	kind := if inp.directory { webview.DialogKind.folder } else { webview.DialogKind.open_file }
+	res := webview.pick_path(webview.DialogOptions{
+		kind:         kind
+		title:        inp.title
+		default_path: inp.default_path
+		filters:      desktop_filters_to_webview(inp.filters)
+		multiple:     inp.multiple
+	})!
+	return adapters.DesktopDialogPayload{
+		cancelled: res.cancelled
+		path:      res.path
+		paths:     res.paths
+	}
+}
+
+fn (mut h WebviewDesktopHost) dialog_save(inp adapters.DesktopDialogInput) !adapters.DesktopDialogPayload {
+	res := webview.pick_path(webview.DialogOptions{
+		kind:              .save_file
+		title:             inp.title
+		default_path:      inp.default_path
+		default_name:      inp.default_name
+		filters:           desktop_filters_to_webview(inp.filters)
+		confirm_overwrite: inp.confirm_overwrite
+	})!
+	return adapters.DesktopDialogPayload{
+		cancelled: res.cancelled
+		path:      res.path
+		paths:     res.paths
+	}
+}
+
+fn (mut h WebviewDesktopHost) dialog_message(inp adapters.DesktopMessageInput) !adapters.DesktopMessagePayload {
+	kind := match inp.kind.trim_space().to_lower() {
+		'', 'info' { webview.MessageDialogKind.info }
+		'warning' { webview.MessageDialogKind.warning }
+		'error' { webview.MessageDialogKind.error }
+		'confirm' { webview.MessageDialogKind.confirm }
+		else { return error('vulpi.runtime: unknown message dialog kind "${inp.kind}"') }
+	}
+	buttons := match inp.buttons.trim_space().to_lower() {
+		'', 'ok' { webview.MessageDialogButtons.ok }
+		'ok_cancel' { webview.MessageDialogButtons.ok_cancel }
+		'yes_no' { webview.MessageDialogButtons.yes_no }
+		else { return error('vulpi.runtime: unknown message dialog buttons "${inp.buttons}"') }
+	}
+	res := webview.show_message_dialog(webview.MessageDialogOptions{
+		kind:         kind
+		buttons:      buttons
+		title:        inp.title
+		message:      inp.message
+		ok_label:     inp.ok_label
+		cancel_label: inp.cancel_label
+	})!
+	return adapters.DesktopMessagePayload{
+		confirmed: res.confirmed
+		button:    res.button
+	}
+}
+
+fn (mut h WebviewDesktopHost) notification_show(inp adapters.DesktopNotificationInput) !adapters.DesktopNotificationPayload {
+	ticket := webview.show_notification(webview.NotificationOptions{
+		id:           inp.id
+		title:        inp.title
+		body:         inp.body
+		action_label: inp.action_label
+	})!
+	state := ticket.state() or { webview.NotificationState.submitted }
+	state_str := match state {
+		.pending { 'pending' }
+		.submitted { 'submitted' }
+		.failed { 'failed' }
+	}
+	h.backend.mu.lock()
+	if h.backend.notification_tickets.len >= 64 {
+		mut oldest := h.backend.notification_tickets[0]
+		h.backend.notification_tickets.delete(0)
+		oldest.close()
+	}
+	h.backend.notification_tickets << ticket
+	h.backend.mu.unlock()
+	return adapters.DesktopNotificationPayload{
+		id:    ticket.notification_id()
+		state: state_str
+	}
+}
+
+fn (mut h WebviewDesktopHost) file_drop_dragged_paths() []string {
+	return webview.dragged_file_paths()
+}
+
+fn (mut h WebviewDesktopHost) clipboard_read_text() !adapters.DesktopClipboardTextPayload {
+	res := webview.read_clipboard_text()!
+	return adapters.DesktopClipboardTextPayload{
+		has_text: res.has_text
+		text:     res.text
+	}
+}
+
+fn (mut h WebviewDesktopHost) clipboard_write_text(text string) ! {
+	webview.write_clipboard_text(text)!
+}
+
+fn (mut h WebviewDesktopHost) secure_storage_get(app_id string, key string) !adapters.DesktopSecretValuePayload {
+	ns := if app_id.trim_space() != '' { app_id.trim_space() } else { h.backend.cfg.app_id }
+	store := webview.CredentialStore{
+		app_id: ns
+	}
+	res := store.get(key)!
+	return adapters.DesktopSecretValuePayload{
+		found: res.found
+		value: res.value
+	}
+}
+
+fn (mut h WebviewDesktopHost) secure_storage_set(app_id string, key string, value string) ! {
+	ns := if app_id.trim_space() != '' { app_id.trim_space() } else { h.backend.cfg.app_id }
+	store := webview.CredentialStore{
+		app_id: ns
+	}
+	store.set(key, value)!
+}
+
+fn (mut h WebviewDesktopHost) secure_storage_delete(app_id string, key string) ! {
+	ns := if app_id.trim_space() != '' { app_id.trim_space() } else { h.backend.cfg.app_id }
+	store := webview.CredentialStore{
+		app_id: ns
+	}
+	store.delete(key)!
+}
+
+fn (mut h WebviewDesktopHost) window_bounds_capture(window_id int) !adapters.DesktopWindowBoundsPayload {
+	_, view := h.backend.get_view(window_id)!
+	bounds := webview.capture_window_bounds(view)!
+	return adapters.DesktopWindowBoundsPayload{
+		x:            bounds.x
+		y:            bounds.y
+		width:        bounds.width
+		height:       bounds.height
+		has_position: bounds.has_position
+	}
+}
+
+fn (mut h WebviewDesktopHost) window_bounds_restore(window_id int, bounds adapters.DesktopWindowBoundsPayload) ! {
+	_, view := h.backend.get_view(window_id)!
+	webview.restore_window_bounds(view, webview.WindowBounds{
+		x:            bounds.x
+		y:            bounds.y
+		width:        bounds.width
+		height:       bounds.height
+		has_position: bounds.has_position
+	})!
+}
+
+// as_desktop_host returns an `adapters.DesktopHost` backed by this `WebviewBackend`.
+pub fn (mut b WebviewBackend) as_desktop_host() adapters.DesktopHost {
+	return WebviewDesktopHost{
+		backend: b
+	}
+}
+
 // on_cleanup registers a cleanup hook executed when the backend closes its last window.
 pub fn (mut b WebviewBackend) on_cleanup(hook CleanupHook) {
 	b.mu.lock()
@@ -811,12 +1082,17 @@ pub fn (mut b WebviewBackend) run_cleanup_hooks() {
 	b.mu.lock()
 	ads_list := b.bound_adapters.clone()
 	hooks := b.cleanup_hooks.clone()
+	mut tickets := b.notification_tickets.clone()
 	b.cleanup_hooks.clear()
+	b.notification_tickets.clear()
 	mut gr := b.grants
 	mut ar := b.asset_registry
 	b.mu.unlock()
 	for ads in ads_list {
 		ads.close_resources()
+	}
+	for mut ticket in tickets {
+		ticket.close()
 	}
 	if !isnil(ar) {
 		ar.revoke_all()
@@ -852,10 +1128,13 @@ fn (mut h WebviewAssetHost) revoke_scoped_asset(target string) bool {
 	return h.registry.revoke(target)
 }
 
-// bind_window_adapters wires `b` into `ads` so `window.*`, `binary_store`,
-// `channel_emit`, `GrantRegistry`, and `AssetRegistry` are connected cleanly.
+// bind_window_adapters wires `b` into `ads` so `window.*`, `DesktopHost`
+// (`menu.*`, `dialog.*`, `notification.*`, `file_drop.*`, `clipboard.*`,
+// `secure_storage.*`, `window_bounds.*`), `binary_store`, `channel_emit`,
+// `GrantRegistry`, and `AssetRegistry` are connected cleanly.
 pub fn (mut b WebviewBackend) bind_window_adapters(ads adapters.Adapters) {
 	ads.set_window_host(b.as_window_host())
+	ads.set_desktop_host(b.as_desktop_host())
 	ads.set_binary_store(mut b.binary_store)
 	if !isnil(b.grants) {
 		mut gr := b.grants

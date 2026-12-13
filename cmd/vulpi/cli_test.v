@@ -710,9 +710,16 @@ fn test_verify_bundle_manifest_and_tauri_v2_migration() {
 	assert t_rep.findings.any(it.message.contains('externalBin'))
 	assert t_rep.findings.any(it.message.contains('Tauri shell capability'))
 
-	// Codegen specs cover Track B+D+F commands
+	// Codegen specs cover Track B+D+F + Track C-1 + Track C-2 commands (103 total)
+	specs := core_command_specs()
+	assert specs.len == 103
 	ts := generate_codegen_output('ts')
 	assert ts.contains('fsMove') && ts.contains('httpStream') && ts.contains('grantCheck')
 		&& ts.contains('openerOpenUrl') && ts.contains('idleUserIdleMs')
-		&& ts.contains('confinementCapabilities')
+		&& ts.contains('confinementCapabilities') && ts.contains('menuSet')
+		&& ts.contains('dialogOpen') && ts.contains('notificationShow')
+		&& ts.contains('fileDropGrantPaths') && ts.contains('clipboardReadText')
+		&& ts.contains('secureStorageGet') && ts.contains('windowBoundsCapture')
+		&& ts.contains('sidecarRun') && ts.contains('sidecarWriteStdin')
+		&& ts.contains('sidecarCancel') && ts.contains('sidecarList')
 }

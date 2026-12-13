@@ -15,6 +15,7 @@ import vulpi.plugins.opener
 import vulpi.plugins.osinfo
 import vulpi.plugins.printing
 import vulpi.plugins.process_info
+import vulpi.plugins.sidecar
 import x.json2
 
 // make_test_root returns a unique temporary root and ensures it is empty.
@@ -213,7 +214,7 @@ fn test_json_escaping_in_os_info_and_i18n_locale() {
 // test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
 fn test_command_specs_covers_all_non_reserved_plugins() {
 	specs := command_specs()
-	assert specs.len == 99
+	assert specs.len == 103
 	ts := ipc.generate_typescript_bindings(specs)
 	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
 		'logWrite', 'osInfo', 'i18nLocale', 'i18nNative', 'localhostStatus', 'localhostStart',
@@ -224,7 +225,7 @@ fn test_command_specs_covers_all_non_reserved_plugins() {
 		'confinementCapabilities', 'openerOpenUrl', 'idleUserIdleMs', 'pathsAppDataDir', 'menuSet',
 		'menuSetAccelerator', 'dialogOpen', 'dialogSave', 'dialogMessage', 'notificationShow',
 		'fileDropDraggedPaths', 'fileDropGrantPaths', 'clipboardReadText', 'secureStorageGet',
-		'windowBoundsCapture'] {
+		'windowBoundsCapture', 'sidecarRun', 'sidecarWriteStdin', 'sidecarCancel', 'sidecarList'] {
 		assert ts.contains(expected), 'missing TS binding for ${expected}'
 	}
 }
@@ -1183,4 +1184,98 @@ fn test_track_c_adapters_deny_by_default_and_dispatch() {
 fn reg_json_extract_id(raw string) string {
 	out := json2.decode[AssetRegisterOutput](raw) or { return '' }
 	return out.id
+}
+
+fn compile_adapters_sleeper(dir string) !string {
+	os.mkdir_all(dir)!
+	src := os.join_path(dir, 'ads_sleeper.c')
+	os.write_file(src, '
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+int main(void) {
+	for (int i = 0; i < 200; i++) {
+#ifdef _WIN32
+		Sleep(100);
+#else
+		usleep(100000);
+#endif
+	}
+	return 0;
+}
+')!
+	exe_ext := $if windows { '.exe' } $else { '' }
+	out := os.join_path(dir, 'ads-sleeper${exe_ext}')
+	cc := $if macos {
+		os.find_abs_path_of_executable('clang') or {
+			os.find_abs_path_of_executable('gcc') or {
+				os.find_abs_path_of_executable('cc') or {
+					return error('no C compiler found')
+				}
+			}
+		}
+	} $else {
+		os.find_abs_path_of_executable('gcc') or {
+			os.find_abs_path_of_executable('clang') or {
+				os.find_abs_path_of_executable('cc') or {
+					return error('no C compiler found')
+				}
+			}
+		}
+	}
+	res := os.exec([cc, '-O2', '-o', out, src])
+	if res.exit_code != 0 {
+		return error('compile failed: ${res.output}')
+	}
+	return out
+}
+
+fn test_register_dez_plugins_with_specs_and_close_resources() {
+	root := make_test_root('dez_wire')
+	defer { os.rmdir_all(root) or {} }
+	helper := compile_adapters_sleeper(root)!
+
+	scoped := fs.new_scoped_fs(root)!
+	mut logger := log.new_logger(.debug)
+	mut perms := capabilities.new_permission_set()
+	for spec in dez_command_specs() {
+		perms.grant(capabilities.Capability{
+			window:  'main'
+			command: spec.command
+		})
+	}
+	for spec in sidecar_command_specs() {
+		perms.grant(capabilities.Capability{
+			window:  'main'
+			command: spec.command
+		})
+	}
+	ads := new_adapters(scoped, mut logger, perms, 'main', '')
+	ads.register_sidecar_profile(sidecar.SidecarProfile{
+		name:       'dez-sleeper'
+		executable: helper
+		fixed_args: ['sleep']
+		clear_env:  true
+	})!
+
+	mut router := ipc.new_router()
+	register_dez_plugins_with_specs(mut router, ads)!
+	for spec in dez_command_specs() {
+		assert router.has_handler(spec.command)
+		_ = router.get_spec(spec.command)!
+	}
+	for spec in sidecar_command_specs() {
+		assert router.has_handler(spec.command)
+		_ = router.get_spec(spec.command)!
+	}
+
+	_ = router.dispatch(ipc.new_message('ds1', command_sidecar_run, '{"name":"dez-sleeper","run_id":"dez-run-1","channel_id":"dez-ch-1","stream":true}'))!
+	list_json := router.dispatch(ipc.new_message('dl1', command_sidecar_list, ''))!
+	assert list_json.contains('"name":"dez-sleeper"')
+	assert ads.sidecar_manager().active_runs().any(it.run_id == 'dez-run-1')
+
+	ads.close_resources()
+	assert ads.sidecar_manager().active_runs().len == 0
 }

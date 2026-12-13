@@ -3,7 +3,12 @@ module runtime
 import os
 import vulpi.capabilities
 import vulpi.ipc
+import vulpi.plugins.adapters
+import vulpi.plugins.fs
+import vulpi.plugins.log
+import vulpi.plugins.sidecar
 import vulpi.webview
+import x.json2
 
 fn test_webview_backend_loads_manifest_and_merges_policy() {
 	manifest_json := '{"id":"dev.vulpi.notes","name":"Notes","windows":[{"id":"main","url":"vulpi://app/index.html"}],"allow":[{"window":"main","command":"notes.list","origins":["vulpi://app"]}],"remote":{"allow_remote":true,"navigation_allowlist":["https://docs.vulpi.dev"],"csp":"default-src \'self\' vulpi:"}}'
@@ -169,4 +174,130 @@ fn test_webview_backend_track_a_config_and_emit_channel_validation() {
 	assert unwrapped == '{"channel_id":"stream-2","credits":0,"event":"channel:stream-2:data","kind":"data","payload":{"ok":true},"seq":4}'
 
 	assert wb.gdk_backend(0) != ''
+}
+
+fn compile_runtime_sidecar_sleeper(dir string) !string {
+	os.mkdir_all(dir)!
+	src := os.join_path(dir, 'rt_sleeper.c')
+	os.write_file(src, '
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+int main(void) {
+	for (int i = 0; i < 200; i++) {
+#ifdef _WIN32
+		Sleep(100);
+#else
+		usleep(100000);
+#endif
+	}
+	return 0;
+}
+')!
+	exe_ext := $if windows { '.exe' } $else { '' }
+	out := os.join_path(dir, 'rt-sleeper${exe_ext}')
+	cc := $if macos {
+		os.find_abs_path_of_executable('clang') or {
+			os.find_abs_path_of_executable('gcc') or {
+				os.find_abs_path_of_executable('cc') or {
+					return error('no C compiler found')
+				}
+			}
+		}
+	} $else {
+		os.find_abs_path_of_executable('gcc') or {
+			os.find_abs_path_of_executable('clang') or {
+				os.find_abs_path_of_executable('cc') or {
+					return error('no C compiler found')
+				}
+			}
+		}
+	}
+	res := os.exec([cc, '-O2', '-o', out, src])
+	if res.exit_code != 0 {
+		return error('compile failed: ${res.output}')
+	}
+	return out
+}
+
+fn test_webview_backend_wires_desktop_host_and_full_track_c_and_dez_shutdown() {
+	root := os.join_path(os.temp_dir(), 'vulpi_rt_track_c_wire_${os.getpid()}')
+	os.rmdir_all(root) or {}
+	os.mkdir_all(root)!
+	defer { os.rmdir_all(root) or {} }
+	helper := compile_runtime_sidecar_sleeper(root)!
+
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		url:    'vulpi://app/'
+		app_id: 'dev.vulpi.trackc.test'
+	})!
+	scoped := fs.new_scoped_fs(root)!
+	mut logger := log.new_logger(.info)
+	mut perms := capabilities.new_permission_set()
+	for spec in adapters.command_specs() {
+		perms.grant(capabilities.Capability{
+			window:  'main'
+			command: spec.command
+		})
+	}
+	ads := adapters.new_adapters(scoped, mut logger, perms, 'main', '')
+	wb.bind_window_adapters(ads)
+	ads.register_with_specs(mut wb.router)!
+
+	assert wb.router.specs().len == 103
+	for cmd in [adapters.command_menu_set, adapters.command_dialog_open,
+		adapters.command_notification_show, adapters.command_file_drop_dragged_paths,
+		adapters.command_file_drop_grant_paths, adapters.command_clipboard_read_text,
+		adapters.command_secure_storage_get, adapters.command_window_bounds_capture,
+		adapters.command_sidecar_run, adapters.command_sidecar_write_stdin,
+		adapters.command_sidecar_cancel, adapters.command_sidecar_list] {
+		assert wb.router.has_handler(cmd)
+		_ = wb.router.get_spec(cmd)!
+	}
+
+	// Verify DesktopHost is bound to WebviewDesktopHost (window-dependent calls fail
+	// cleanly with "no open window available" rather than "no DesktopHost attached").
+	mut menu_failed := false
+	wb.router.dispatch(ipc.new_message('m1', adapters.command_menu_set, '[]')) or {
+		assert err.msg().contains('no open window available')
+		assert !err.msg().contains('no DesktopHost attached')
+		menu_failed = true
+	}
+	assert menu_failed
+
+	mut bounds_failed := false
+	wb.router.dispatch(ipc.new_message('wb1', adapters.command_window_bounds_capture, '')) or {
+		assert err.msg().contains('no open window available')
+		assert !err.msg().contains('no DesktopHost attached')
+		bounds_failed = true
+	}
+	assert bounds_failed
+
+	dragged_raw := wb.router.dispatch(ipc.new_message('fd1', adapters.command_file_drop_dragged_paths,
+		''))!
+	assert dragged_raw.starts_with('[')
+
+	drop_file := os.join_path(root, 'dropped.txt')
+	os.write_file(drop_file, 'hello')!
+	grants_json := wb.router.dispatch(ipc.new_message('fd2', adapters.command_file_drop_grant_paths,
+		json2.encode({
+			'paths': json2.Any([json2.Any(drop_file)])
+		})))!
+	assert grants_json.contains('dropped.txt')
+	assert wb.grants.check(drop_file, .read, 'main')
+
+	// Spawn a live streaming sidecar via wb.router and verify run_cleanup_hooks()
+	// triggers close_resources() -> close_sidecar_resources() cleanly.
+	ads.register_sidecar_profile(sidecar.SidecarProfile{
+		name:       'rt-sleeper'
+		executable: helper
+		clear_env:  true
+	})!
+	_ = wb.router.dispatch(ipc.new_message('sr1', adapters.command_sidecar_run, '{"name":"rt-sleeper","run_id":"rt-run-1","channel_id":"rt-ch-1","stream":true}'))!
+	assert ads.sidecar_manager().active_runs().any(it.run_id == 'rt-run-1')
+
+	wb.run_cleanup_hooks()
+	assert ads.sidecar_manager().active_runs().len == 0
 }

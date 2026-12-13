@@ -538,6 +538,17 @@ pub fn register_dez_plugins(mut router ipc.Router, a Adapters) {
 	router.register(command_paths_temp_dir, fn [a] (msg ipc.Message) !string {
 		return a.handle_paths_temp_dir(msg)!
 	})
+	register_sidecar_commands(mut router, a)
+}
+
+// register_dez_plugins_with_specs registers all Track B+D+F and Track C-2
+// `sidecar.*` IPC handlers and canonical `ipc.CommandSpec` descriptors on `router`.
+pub fn register_dez_plugins_with_specs(mut router ipc.Router, a Adapters) ! {
+	register_dez_plugins(mut router, a)
+	for spec in dez_command_specs() {
+		router.register_spec(spec)!
+	}
+	register_sidecar_commands_with_specs(mut router, a)!
 }
 
 // handle_grant_check handles `grant.check`.
