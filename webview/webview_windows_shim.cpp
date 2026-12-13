@@ -654,7 +654,7 @@ bool parse_win32_accel(const char *canon, UINT id, ACCEL *out_accel) {
     else if (kl == "pageup") vk = VK_PRIOR;
     else if (kl == "pagedown") vk = VK_NEXT;
     else if (kl.size() >= 2 && kl[0] == 'f') {
-        int fn = std::atoi(kl.c_str() + 1);
+        int fn = static_cast<int>(std::strtol(kl.c_str() + 1, nullptr, 10));
         if (fn >= 1 && fn <= 24) vk = static_cast<WORD>(VK_F1 + fn - 1);
     }
     if (vk == 0) return false;

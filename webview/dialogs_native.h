@@ -22,8 +22,6 @@ static void vulpi_dialog_free(char *text) { free(text); }
 #if defined(_WIN32)
 #include <windows.h>
 #include <shobjidl.h>
-#include <vector>
-#include <string>
 
 static wchar_t *vulpi_dialog_wide(const char *text) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
@@ -45,6 +43,111 @@ static char *vulpi_dialog_utf8_from_wide(const wchar_t *wide) {
         out = NULL;
     }
     return out;
+}
+
+static wchar_t *vulpi_dialog_wide_slice(const char *start, size_t len) {
+    if (!start || len == 0 || len > 4096) return NULL;
+    char *tmp = (char *)calloc(len + 1, 1);
+    if (!tmp) return NULL;
+    for (size_t i = 0; i < len; ++i) tmp[i] = start[i];
+    wchar_t *w = vulpi_dialog_wide(tmp);
+    free(tmp);
+    return w;
+}
+
+static wchar_t *vulpi_dialog_wide_filter_spec(const char *exts, size_t exts_len) {
+    if (!exts || exts_len == 0 || exts_len > 2048) return NULL;
+    size_t cap = exts_len * 3 + 4;
+    char *pat = (char *)calloc(cap, 1);
+    if (!pat) return NULL;
+    size_t pos = 0;
+    size_t i = 0;
+    while (i < exts_len) {
+        size_t j = i;
+        while (j < exts_len && exts[j] != ',') ++j;
+        size_t elen = j - i;
+        if (elen > 0 && pos + elen + 4 < cap) {
+            if (pos > 0) pat[pos++] = ';';
+            pat[pos++] = '*';
+            pat[pos++] = '.';
+            for (size_t k = 0; k < elen; ++k) pat[pos++] = exts[i + k];
+        }
+        i = j + 1;
+    }
+    wchar_t *w = (pos > 0) ? vulpi_dialog_wide(pat) : NULL;
+    free(pat);
+    return w;
+}
+
+static void vulpi_dialog_apply_win_filters(IFileDialog *dialog, const char *filters_spec) {
+    if (!dialog || !filters_spec || !*filters_spec) return;
+    size_t cap = 8;
+    size_t count = 0;
+    wchar_t **names = (wchar_t **)calloc(cap, sizeof(wchar_t *));
+    wchar_t **specs = (wchar_t **)calloc(cap, sizeof(wchar_t *));
+    COMDLG_FILTERSPEC *cspecs = NULL;
+    if (!names || !specs) {
+        free(names);
+        free(specs);
+        return;
+    }
+    const char *p = filters_spec;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl ? (size_t)(nl - p) : strnlen(p, 4096);
+        const char *bar = NULL;
+        for (size_t i = 0; i < line_len; ++i) {
+            if (p[i] == '|') { bar = p + i; break; }
+        }
+        if (bar && bar > p && (size_t)(bar - p) + 1 < line_len) {
+            size_t name_len = (size_t)(bar - p);
+            size_t exts_len = line_len - name_len - 1;
+            wchar_t *wn = vulpi_dialog_wide_slice(p, name_len);
+            wchar_t *wp = vulpi_dialog_wide_filter_spec(bar + 1, exts_len);
+            if (wn && wp) {
+                if (count >= cap) {
+                    size_t ncap = cap * 2;
+                    wchar_t **nn = (wchar_t **)realloc(names, ncap * sizeof(wchar_t *));
+                    wchar_t **ns = (wchar_t **)realloc(specs, ncap * sizeof(wchar_t *));
+                    if (!nn || !ns) {
+                        free(wn);
+                        free(wp);
+                        if (nn) names = nn;
+                        if (ns) specs = ns;
+                        break;
+                    }
+                    names = nn;
+                    specs = ns;
+                    cap = ncap;
+                }
+                names[count] = wn;
+                specs[count] = wp;
+                ++count;
+            } else {
+                free(wn);
+                free(wp);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (count > 0) {
+        cspecs = (COMDLG_FILTERSPEC *)calloc(count, sizeof(COMDLG_FILTERSPEC));
+        if (cspecs) {
+            for (size_t i = 0; i < count; ++i) {
+                cspecs[i].pszName = names[i];
+                cspecs[i].pszSpec = specs[i];
+            }
+            dialog->lpVtbl->SetFileTypes(dialog, (UINT)count, cspecs);
+            free(cspecs);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        free(names[i]);
+        free(specs[i]);
+    }
+    free(names);
+    free(specs);
 }
 
 static char *vulpi_dialog_pick_ex(int kind, const char *title, const char *default_path,
@@ -95,50 +198,7 @@ static char *vulpi_dialog_pick_ex(int kind, const char *title, const char *defau
         }
     }
     if (kind != 2 && filters_spec && *filters_spec) {
-        std::vector<std::wstring> names;
-        std::vector<std::wstring> specs;
-        const char *p = filters_spec;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            std::string line = nl ? std::string(p, (size_t)(nl - p)) : std::string(p);
-            size_t bar = line.find('|');
-            if (bar != std::string::npos && bar > 0 && bar + 1 < line.size()) {
-                std::string fname = line.substr(0, bar);
-                std::string exts = line.substr(bar + 1);
-                std::string pat;
-                size_t ep = 0;
-                while (ep < exts.size()) {
-                    size_t comma = exts.find(',', ep);
-                    std::string ext = (comma == std::string::npos) ? exts.substr(ep) : exts.substr(ep, comma - ep);
-                    if (!ext.empty()) {
-                        if (!pat.empty()) pat += ";";
-                        pat += "*." + ext;
-                    }
-                    if (comma == std::string::npos) break;
-                    ep = comma + 1;
-                }
-                if (!pat.empty()) {
-                    wchar_t *wn = vulpi_dialog_wide(fname.c_str());
-                    wchar_t *wp = vulpi_dialog_wide(pat.c_str());
-                    if (wn && wp) {
-                        names.emplace_back(wn);
-                        specs.emplace_back(wp);
-                    }
-                    free(wn);
-                    free(wp);
-                }
-            }
-            if (!nl) break;
-            p = nl + 1;
-        }
-        if (!names.empty()) {
-            std::vector<COMDLG_FILTERSPEC> cspecs(names.size());
-            for (size_t i = 0; i < names.size(); ++i) {
-                cspecs[i].pszName = names[i].c_str();
-                cspecs[i].pszSpec = specs[i].c_str();
-            }
-            dialog->lpVtbl->SetFileTypes(dialog, (UINT)cspecs.size(), cspecs.data());
-        }
+        vulpi_dialog_apply_win_filters(dialog, filters_spec);
     }
     hr = dialog->lpVtbl->Show(dialog, GetActiveWindow());
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) { *status = 0; goto done; }
@@ -149,24 +209,42 @@ static char *vulpi_dialog_pick_ex(int kind, const char *title, const char *defau
             if (SUCCEEDED(open_dlg->lpVtbl->GetResults(open_dlg, &items)) && items) {
                 DWORD count = 0;
                 items->lpVtbl->GetCount(items, &count);
-                std::string joined;
-                for (DWORD i = 0; i < count; ++i) {
-                    IShellItem *el = NULL;
-                    if (SUCCEEDED(items->lpVtbl->GetItemAt(items, i, &el)) && el) {
-                        PWSTR el_path = NULL;
-                        if (SUCCEEDED(el->lpVtbl->GetDisplayName(el, SIGDN_FILESYSPATH, &el_path)) && el_path) {
-                            char *u8 = vulpi_dialog_utf8_from_wide(el_path);
-                            if (u8) {
-                                if (!joined.empty()) joined.push_back('\x1e');
-                                joined += u8;
-                                free(u8);
+                size_t buf_cap = 1024;
+                size_t buf_len = 0;
+                char *joined = (char *)calloc(buf_cap, 1);
+                if (joined) {
+                    for (DWORD i = 0; i < count; ++i) {
+                        IShellItem *el = NULL;
+                        if (SUCCEEDED(items->lpVtbl->GetItemAt(items, i, &el)) && el) {
+                            PWSTR el_path = NULL;
+                            if (SUCCEEDED(el->lpVtbl->GetDisplayName(el, SIGDN_FILESYSPATH, &el_path)) && el_path) {
+                                char *u8 = vulpi_dialog_utf8_from_wide(el_path);
+                                if (u8) {
+                                    size_t ulen = strnlen(u8, 32768);
+                                    size_t need = buf_len + ulen + 2;
+                                    if (need > buf_cap) {
+                                        size_t ncap = need * 2;
+                                        char *nb = (char *)realloc(joined, ncap);
+                                        if (nb) {
+                                            joined = nb;
+                                            buf_cap = ncap;
+                                        }
+                                    }
+                                    if (buf_len + ulen + 2 <= buf_cap) {
+                                        if (buf_len > 0) joined[buf_len++] = '\x1e';
+                                        for (size_t k = 0; k < ulen; ++k) joined[buf_len++] = u8[k];
+                                        joined[buf_len] = '\0';
+                                    }
+                                    free(u8);
+                                }
+                                CoTaskMemFree(el_path);
                             }
-                            CoTaskMemFree(el_path);
+                            el->lpVtbl->Release(el);
                         }
-                        el->lpVtbl->Release(el);
                     }
+                    if (buf_len > 0) out = joined;
+                    else free(joined);
                 }
-                if (!joined.empty()) out = vulpi_dialog_copy(joined.c_str());
             }
             open_dlg->lpVtbl->Release(open_dlg);
         }

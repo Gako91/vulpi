@@ -71,7 +71,7 @@ static gboolean vulpi_gtk_parse_accel(const char *canon, guint *out_key, GdkModi
     GString *gs = g_string_new("");
     char buf[129];
     size_t len = strnlen(canon, 128);
-    memcpy(buf, canon, len);
+    for (size_t i = 0; i < len; ++i) buf[i] = canon[i];
     buf[len] = '\0';
     char *saveptr = NULL;
     char *tok = strtok_r(buf, "+", &saveptr);
@@ -100,7 +100,7 @@ static gboolean vulpi_gtk_parse_accel(const char *canon, guint *out_key, GdkModi
         else if (strcmp(last, "/") == 0) g_string_append(gs, "slash");
         else if (strcmp(last, "-") == 0) g_string_append(gs, "minus");
         else if (strcmp(last, "=") == 0) g_string_append(gs, "equal");
-        else if (strlen(last) == 1 && last[0] >= 'A' && last[0] <= 'Z') {
+        else if (last[0] != '\0' && last[1] == '\0' && last[0] >= 'A' && last[0] <= 'Z') {
             g_string_append_c(gs, (gchar)(last[0] + 32));
         } else {
             g_string_append(gs, last);

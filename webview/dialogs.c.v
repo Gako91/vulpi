@@ -7,7 +7,7 @@ $if linux {
 	#flag darwin -framework Cocoa
 	#include "@VMODROOT/dialogs_native.h"
 } $else $if windows {
-	#flag windows -lole32 -luuid -luser32
+	#flag windows -lole32 -luuid -luser32 -lshell32
 	#include "@VMODROOT/dialogs_native.h"
 }
 
