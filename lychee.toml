@@ -2,6 +2,7 @@
 exclude = [
   '^https://vulpi\.dev(?:/.*)?$',
   '^https://vulpi-apps\.github\.io/schemas/.*$',
+  '^https?://localhost(?::[0-9]+)?(?:/.*)?$',
   '^https://api\.nuget\.org/v3-flatcontainer/microsoft\.web\.webview2/\$',
 ]
 

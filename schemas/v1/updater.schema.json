@@ -72,19 +72,6 @@
       }
     }
   },
-  "examples": [
-    {
-      "$schema": "https://vulpi-apps.github.io/schemas/v1/updater.schema.json",
-      "version": "1.2.0",
-      "pub_date": "2026-12-01T12:00:00Z",
-      "notes": "Bug fixes and WebView2 performance improvements.",
-      "url": "https://releases.example.com/myapp-1.2.0-linux-amd64.tar.gz",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "channel": "stable",
-      "key_id": "0123456789abcdef",
-      "signature": "base64-ed25519-signature"
-    }
-  ],
   "$defs": {
     "platformArtifact": {
       "type": "object",

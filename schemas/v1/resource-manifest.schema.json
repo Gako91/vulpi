@@ -40,18 +40,6 @@
       ]
     }
   },
-  "examples": [
-    {
-      "$schema": "https://vulpi-apps.github.io/schemas/v1/resource-manifest.schema.json",
-      "files": [
-        {
-          "path": "assets/app.txt",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "size": 14
-        }
-      ]
-    }
-  ],
   "$defs": {
     "safeRelPath": {
       "type": "string",
