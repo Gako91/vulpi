@@ -371,3 +371,9 @@ fn C.vulpi_gtk_gdk_backend_name(window voidptr) &char
 
 // vulpi_gtk_connect_configure connects geometry change events for `window:moved` / `window:resized`.
 fn C.vulpi_gtk_connect_configure(window voidptr, fn_cb voidptr, user_data voidptr) u64
+
+// vulpi_gtk_connect_dnd connects GTK3 OS file drag-and-drop hooks on `view`.
+fn C.vulpi_gtk_connect_dnd(view voidptr, fn_cb voidptr, user_data voidptr)
+
+// vulpi_gtk_disconnect_dnd disconnects GTK3 OS file drag-and-drop hooks on `view`.
+fn C.vulpi_gtk_disconnect_dnd(view voidptr, user_data voidptr)

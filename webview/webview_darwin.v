@@ -88,6 +88,37 @@ $if darwin {
 		}
 	}
 
+	// on_darwin_dnd_event maps macOS WKWebView drag events onto `FileDropEvent`.
+	fn on_darwin_dnd_event(user_data voidptr, kind int, paths_ptr &&char, count int, x f64, y f64) {
+		if user_data == unsafe { nil } {
+			return
+		}
+		ctx := &BridgeContext(user_data)
+		mut paths := []string{}
+		unsafe {
+			if paths_ptr != nil && count > 0 {
+				for i in 0 .. count {
+					p := paths_ptr[i]
+					if p != nil {
+						paths << p.vstring().clone()
+					}
+				}
+			}
+		}
+		ev_kind := match kind {
+			0 { FileDropEventKind.enter }
+			1 { FileDropEventKind.over }
+			2 { FileDropEventKind.drop }
+			else { FileDropEventKind.leave }
+		}
+		emit_file_drop_event(ctx, FileDropEvent{
+			kind:  ev_kind
+			paths: paths
+			x:     x
+			y:     y
+		})
+	}
+
 	// on_darwin_filter_ready opens gated custom schemes when WKContentRuleList finishes.
 	fn on_darwin_filter_ready(user_data voidptr, ok int) {
 		if user_data == unsafe { nil } {
@@ -230,7 +261,7 @@ $if darwin {
 				exit_flag, subframes_flag, auto_flag, preconnect_flag, webrtc_flag,
 				limit, voidptr(on_darwin_script_message), voidptr(on_darwin_scheme_request),
 				voidptr(on_darwin_nav_policy), voidptr(on_darwin_geometry_event),
-				voidptr(bridge_ctx))
+				voidptr(on_darwin_dnd_event), voidptr(bridge_ctx))
 			if handle == nil {
 				reg.mu.lock()
 				reg.guards.delete(view_id)
@@ -280,6 +311,14 @@ $if darwin {
 			return
 		}
 		wv.bridge_ctx.dispatch_queue = &queue
+	}
+
+	// on_file_drop registers a native main-webview OS file drag-and-drop callback.
+	pub fn (mut wv DarwinWebView) on_file_drop(cb FileDropCallback) {
+		if wv.bridge_ctx == unsafe { nil } {
+			return
+		}
+		wv.bridge_ctx.file_drop_cb = cb
 	}
 
 	// on_darwin_script_message is the shim callback for script messages.
@@ -737,6 +776,7 @@ $if darwin {
 		reg.guards.delete(wv.view_id)
 		reg.mu.unlock()
 		release_bridge_context(wv.view_id)
+		store_menu_tree(u64(wv.handle), []MenuItem{})
 		unsafe {
 			if wv.handle != nil {
 				C.vulpi_darwin_destroy(wv.handle)

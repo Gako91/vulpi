@@ -1,5 +1,8 @@
 module webview
 
+import os
+import vulpi.capabilities
+
 fn test_file_drop_title_validation() {
 	validate_drop_title('Drop a file')!
 }
@@ -19,4 +22,42 @@ fn test_file_drop_closed_zone() {
 	zone.close()
 	zone.close()
 	assert zone.handle == unsafe { nil }
+}
+
+fn test_file_drop_event_json_and_bridge_script() {
+	ev := FileDropEvent{
+		kind:  .drop
+		paths: ['/tmp/audio.mp3', '/tmp/café 🦊/track.wav']
+		x:     128.5
+		y:     256.25
+	}
+	payload := file_drop_event_json(ev)
+	assert payload.contains('"kind":"drop"')
+	assert payload.contains('/tmp/audio.mp3')
+	assert payload.contains('café')
+	script := bridge_file_drop_script(ev)
+	assert script.contains('window.__vulpi__.emit("file_drop:event"')
+	assert file_drop_kind_name(.enter) == 'enter'
+	assert file_drop_kind_name(.over) == 'over'
+	assert file_drop_kind_name(.leave) == 'leave'
+}
+
+fn test_grant_dropped_paths_and_dragged_pasteboard() {
+	tmp_dir := os.join_path(os.temp_dir(), 'vulpi_drop_grant_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer { os.rmdir_all(tmp_dir) or {} }
+	file_path := os.join_path(tmp_dir, 'dropped.txt')
+	drop_dir := os.join_path(tmp_dir, 'drop-folder')
+	os.mkdir_all(drop_dir) or { panic(err) }
+	os.write_file(file_path, 'ok') or { panic(err) }
+
+	mut grants := capabilities.new_grant_registry()
+	issued := grant_dropped_paths(mut grants, [file_path, drop_dir], 'main', false)!
+	assert issued.len == 2
+	assert grants.check(file_path, .read, 'main')
+	assert !grants.check(file_path, .write, 'main')
+	assert grants.check(os.join_path(drop_dir, 'sub/item.txt'), .write, 'main')
+
+	// Headless / idle drag pasteboard returns safely without crashing.
+	_ = dragged_file_paths()
 }

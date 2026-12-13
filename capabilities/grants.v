@@ -363,6 +363,47 @@ fn grant_path_within_dir(candidate string, dir_path string) bool {
 	return candidate == norm_dir || candidate.starts_with('${norm_dir}/')
 }
 
+// grant_dropped_paths validates and records dynamic grants for user-dropped
+// local paths (`.dir` for directories, `.read` for files) scoped to `webview_id`.
+pub fn (mut r GrantRegistry) grant_dropped_paths(paths []string, webview_id string, persistent bool) ![]DynamicGrant {
+	mut out := []DynamicGrant{cap: paths.len}
+	for raw in paths {
+		trimmed := raw.trim_space()
+		if trimmed == '' {
+			continue
+		}
+		mode := if os.is_dir(trimmed) { GrantMode.dir } else { GrantMode.read }
+		out << r.grant(GrantRequest{
+			path:       trimmed
+			mode:       mode
+			persistent: persistent
+			webview_id: webview_id
+		})!
+	}
+	return out
+}
+
+// grant_dialog_paths validates and records dynamic grants for user-chosen
+// dialog paths (`.dir` when `mode == .dir` or the target is a directory,
+// otherwise `mode`) scoped to `webview_id`.
+pub fn (mut r GrantRegistry) grant_dialog_paths(paths []string, mode GrantMode, webview_id string, persistent bool) ![]DynamicGrant {
+	mut out := []DynamicGrant{cap: paths.len}
+	for raw in paths {
+		trimmed := raw.trim_space()
+		if trimmed == '' {
+			continue
+		}
+		eff_mode := if mode == .dir || os.is_dir(trimmed) { GrantMode.dir } else { mode }
+		out << r.grant(GrantRequest{
+			path:       trimmed
+			mode:       eff_mode
+			persistent: persistent
+			webview_id: webview_id
+		})!
+	}
+	return out
+}
+
 // canonicalize_grant_path resolves existing ancestor symlinks (e.g. macOS
 // `/tmp` -> `/private/tmp`) while keeping non-existent suffixes normalized.
 fn canonicalize_grant_path(cleaned string) string {

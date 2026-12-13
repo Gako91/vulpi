@@ -37,6 +37,59 @@ static void vulpi_drop_clear(VulpiDropQueue *queue) {
 }
 static void vulpi_drop_free(char *path) { free(path); }
 
+static void vulpi_dragged_file_paths_free(char **paths, int count) {
+    if (!paths) return;
+    for (int i = 0; i < count; ++i) {
+        free(paths[i]);
+    }
+    free(paths);
+}
+
+#if defined(__APPLE__)
+#import <Cocoa/Cocoa.h>
+static char **vulpi_dragged_file_paths(int *out_count) {
+    if (out_count) *out_count = 0;
+    if (![NSThread isMainThread]) return NULL;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+        if (!pb) return NULL;
+        NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]]
+            options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+        if (!urls || urls.count == 0) return NULL;
+        NSUInteger cap = urls.count;
+        if (cap > VULPI_DROP_CAPACITY) cap = VULPI_DROP_CAPACITY;
+        char **list = (char **)calloc(cap, sizeof(char *));
+        if (!list) return NULL;
+        int n = 0;
+        for (NSURL *url in urls) {
+            if (n >= (int)cap) break;
+            if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) continue; // DevSkim: ignore DS162092 (file://localhost URI host check)
+            NSString *path = url.path;
+            if (!path.isAbsolutePath) continue;
+            const char *utf8 = path.UTF8String;
+            if (!utf8 || !*utf8) continue;
+            size_t len = strnlen(utf8, VULPI_DROP_PATH_LIMIT + 1);
+            if (len > VULPI_DROP_PATH_LIMIT) continue;
+            char *copy = (char *)calloc(len + 1, 1);
+            if (!copy) continue;
+            for (size_t j = 0; j <= len; ++j) copy[j] = utf8[j];
+            list[n++] = copy;
+        }
+        if (n == 0) {
+            free(list);
+            return NULL;
+        }
+        if (out_count) *out_count = n;
+        return list;
+    }
+}
+#else
+static char **vulpi_dragged_file_paths(int *out_count) {
+    if (out_count) *out_count = 0;
+    return NULL;
+}
+#endif
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <shellapi.h>

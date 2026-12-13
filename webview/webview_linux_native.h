@@ -10,6 +10,7 @@
 
 typedef void (*VulpiLinuxFilterReadyFn)(void *user_data, int ok);
 typedef void (*VulpiLinuxGeometryFn)(void *user_data, int is_resize, int a, int b);
+typedef void (*VulpiLinuxDndFn)(void *user_data, int kind, const char * const *paths, int count, double x, double y);
 
 // --- Bounded GInputStream wrapper for O(1)-memory ranged file streaming ---
 
@@ -468,6 +469,159 @@ static gulong vulpi_gtk_connect_configure(void *win_ptr, VulpiLinuxGeometryFn fn
     g_object_set_data(G_OBJECT(win_ptr), "vulpi-geo-fn", (gpointer)fn);
     return g_signal_connect_data(win_ptr, "configure-event",
         G_CALLBACK(vulpi_gtk_configure_callback), user_data, NULL, (GConnectFlags)0);
+}
+
+static gboolean vulpi_gtk_dnd_has_uri_target(GdkDragContext *ctx) {
+    if (ctx == NULL) return FALSE;
+    GdkAtom uri_atom = gdk_atom_intern_static_string("text/uri-list");
+    GList *targets = gdk_drag_context_list_targets(ctx);
+    for (GList *l = targets; l != NULL; l = l->next) {
+        if (l->data == (gpointer)uri_atom) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static GPtrArray *vulpi_gtk_dnd_extract_paths(GtkSelectionData *sel) {
+    GPtrArray *arr = g_ptr_array_new_with_free_func(g_free);
+    if (sel == NULL) return arr;
+    gchar **uris = gtk_selection_data_get_uris(sel);
+    if (uris != NULL) {
+        for (guint i = 0; uris[i] != NULL; ++i) {
+            gchar *host = NULL;
+            gchar *path = g_filename_from_uri(uris[i], &host, NULL);
+            if (path != NULL &&
+                (host == NULL || host[0] == '\0' || g_ascii_strcasecmp(host, "localhost") == 0) && // DevSkim: ignore DS162092 (file://localhost URI host check)
+                g_path_is_absolute(path)) {
+                gchar *utf8 = g_filename_to_utf8(path, -1, NULL, NULL, NULL);
+                if (utf8 != NULL && utf8[0] != '\0') {
+                    g_ptr_array_add(arr, utf8);
+                } else {
+                    g_free(utf8);
+                }
+            }
+            g_free(host);
+            g_free(path);
+        }
+        g_strfreev(uris);
+    }
+    return arr;
+}
+
+static gboolean vulpi_gtk_dnd_motion_cb(GtkWidget *widget, GdkDragContext *ctx,
+    gint x, gint y, guint time, gpointer user_data) {
+    if (!vulpi_gtk_dnd_has_uri_target(ctx)) {
+        return FALSE;
+    }
+    VulpiLinuxDndFn fn = (VulpiLinuxDndFn)g_object_get_data(G_OBJECT(widget), "vulpi-dnd-fn");
+    if (fn == NULL) return FALSE;
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-x", GINT_TO_POINTER(x));
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-y", GINT_TO_POINTER(y));
+    int active = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-active"));
+    int entered = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-entered"));
+    if (!active) {
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-active", GINT_TO_POINTER(1));
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-entered", GINT_TO_POINTER(0));
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-probing", GINT_TO_POINTER(1));
+        GdkAtom uri_atom = gdk_atom_intern_static_string("text/uri-list");
+        gtk_drag_get_data(widget, ctx, uri_atom, time);
+    } else {
+        if (!entered) {
+            g_object_set_data(G_OBJECT(widget), "vulpi-dnd-entered", GINT_TO_POINTER(1));
+            g_object_set_data(G_OBJECT(widget), "vulpi-dnd-probing", GINT_TO_POINTER(0));
+            fn(user_data, 0, NULL, 0, (double)x, (double)y);
+        }
+        fn(user_data, 1, NULL, 0, (double)x, (double)y);
+    }
+    gdk_drag_status(ctx, GDK_ACTION_COPY, time);
+    return TRUE;
+}
+
+static gboolean vulpi_gtk_dnd_drop_cb(GtkWidget *widget, GdkDragContext *ctx,
+    gint x, gint y, guint time, gpointer user_data) {
+    (void)user_data;
+    if (!vulpi_gtk_dnd_has_uri_target(ctx)) {
+        return FALSE;
+    }
+    if (g_object_get_data(G_OBJECT(widget), "vulpi-dnd-fn") == NULL) return FALSE;
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-x", GINT_TO_POINTER(x));
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-y", GINT_TO_POINTER(y));
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-drop", GINT_TO_POINTER(1));
+    GdkAtom uri_atom = gdk_atom_intern_static_string("text/uri-list");
+    gtk_drag_get_data(widget, ctx, uri_atom, time);
+    return TRUE;
+}
+
+static void vulpi_gtk_dnd_data_cb(GtkWidget *widget, GdkDragContext *ctx,
+    gint x, gint y, GtkSelectionData *sel, guint info, guint time, gpointer user_data) {
+    (void)info;
+    VulpiLinuxDndFn fn = (VulpiLinuxDndFn)g_object_get_data(G_OBJECT(widget), "vulpi-dnd-fn");
+    int is_drop = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-drop"));
+    int probing = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-probing"));
+    if (fn == NULL || (!is_drop && !probing)) {
+        return;
+    }
+    int px = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-x"));
+    int py = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-y"));
+    if (x > 0 || y > 0) {
+        px = x;
+        py = y;
+    }
+    GPtrArray *arr = vulpi_gtk_dnd_extract_paths(sel);
+    const char * const *ptrs = arr->len > 0 ? (const char * const *)arr->pdata : NULL;
+    if (is_drop) {
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-drop", GINT_TO_POINTER(0));
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-probing", GINT_TO_POINTER(0));
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-active", GINT_TO_POINTER(0));
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-entered", GINT_TO_POINTER(0));
+        fn(user_data, 2, ptrs, (int)arr->len, (double)px, (double)py);
+        gtk_drag_finish(ctx, arr->len > 0, FALSE, time);
+    } else if (probing) {
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-probing", GINT_TO_POINTER(0));
+        g_object_set_data(G_OBJECT(widget), "vulpi-dnd-entered", GINT_TO_POINTER(1));
+        fn(user_data, 0, ptrs, (int)arr->len, (double)px, (double)py);
+    }
+    g_ptr_array_free(arr, TRUE);
+    g_signal_stop_emission_by_name(widget, "drag-data-received");
+}
+
+static void vulpi_gtk_dnd_leave_cb(GtkWidget *widget, GdkDragContext *ctx,
+    guint time, gpointer user_data) {
+    (void)ctx;
+    (void)time;
+    int active = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "vulpi-dnd-active"));
+    if (!active) return;
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-active", GINT_TO_POINTER(0));
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-entered", GINT_TO_POINTER(0));
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-probing", GINT_TO_POINTER(0));
+    g_object_set_data(G_OBJECT(widget), "vulpi-dnd-drop", GINT_TO_POINTER(0));
+    VulpiLinuxDndFn fn = (VulpiLinuxDndFn)g_object_get_data(G_OBJECT(widget), "vulpi-dnd-fn");
+    if (fn != NULL) {
+        fn(user_data, 3, NULL, 0, 0.0, 0.0);
+    }
+}
+
+static void vulpi_gtk_connect_dnd(void *view_ptr, VulpiLinuxDndFn fn, void *user_data) {
+    if (view_ptr == NULL || fn == NULL) return;
+    GObject *obj = G_OBJECT(view_ptr);
+    g_object_set_data(obj, "vulpi-dnd-fn", (gpointer)fn);
+    g_signal_connect_data(view_ptr, "drag-motion",
+        G_CALLBACK(vulpi_gtk_dnd_motion_cb), user_data, NULL, (GConnectFlags)0);
+    g_signal_connect_data(view_ptr, "drag-drop",
+        G_CALLBACK(vulpi_gtk_dnd_drop_cb), user_data, NULL, (GConnectFlags)0);
+    g_signal_connect_data(view_ptr, "drag-data-received",
+        G_CALLBACK(vulpi_gtk_dnd_data_cb), user_data, NULL, (GConnectFlags)0);
+    g_signal_connect_data(view_ptr, "drag-leave",
+        G_CALLBACK(vulpi_gtk_dnd_leave_cb), user_data, NULL, (GConnectFlags)0);
+}
+
+static void vulpi_gtk_disconnect_dnd(void *view_ptr, void *user_data) {
+    if (view_ptr == NULL) return;
+    g_object_set_data(G_OBJECT(view_ptr), "vulpi-dnd-fn", NULL);
+    if (user_data != NULL) {
+        g_signal_handlers_disconnect_by_data(view_ptr, user_data);
+    }
 }
 
 #endif

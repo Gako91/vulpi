@@ -248,6 +248,7 @@ mut:
 	print_manager    printing.PrintManager
 	process_tracker  process_info.Tracker        = process_info.new_tracker()
 	window_host      WindowHost                  = UnboundWindowHost{}
+	desktop_host     DesktopHost                 = UnboundDesktopHost{}
 	grants           &capabilities.GrantRegistry = capabilities.new_grant_registry()
 	asset_host       AssetHost                   = new_default_asset_host()
 	root_config      fs.RootConfig
@@ -409,6 +410,7 @@ pub fn (a Adapters) register(mut router ipc.Router) {
 	register_process_info(mut router, a)
 	register_window(mut router, a)
 	register_dez_plugins(mut router, a)
+	register_track_c(mut router, a)
 }
 
 // register_with_specs registers every non-reserved plugin command and its
@@ -1391,6 +1393,7 @@ pub fn command_specs() []ipc.CommandSpec {
 	]
 	specs << window_command_specs()
 	specs << dez_command_specs()
+	specs << track_c_command_specs()
 	return specs
 }
 

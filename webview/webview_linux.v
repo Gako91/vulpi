@@ -302,6 +302,37 @@ fn on_linux_geometry_event(user_data voidptr, is_resize int, a int, b int) {
 	}
 }
 
+// on_linux_dnd_event maps GTK3 drag signals onto `FileDropEvent`.
+fn on_linux_dnd_event(user_data voidptr, kind int, paths_ptr &&char, count int, x f64, y f64) {
+	if user_data == unsafe { nil } {
+		return
+	}
+	ctx := &BridgeContext(user_data)
+	mut paths := []string{}
+	unsafe {
+		if paths_ptr != nil && count > 0 {
+			for i in 0 .. count {
+				p := paths_ptr[i]
+				if p != nil {
+					paths << p.vstring().clone()
+				}
+			}
+		}
+	}
+	ev_kind := match kind {
+		0 { FileDropEventKind.enter }
+		1 { FileDropEventKind.over }
+		2 { FileDropEventKind.drop }
+		else { FileDropEventKind.leave }
+	}
+	emit_file_drop_event(ctx, FileDropEvent{
+		kind:  ev_kind
+		paths: paths
+		x:     x
+		y:     y
+	})
+}
+
 // on_linux_filter_ready opens the associated SchemeGates when WebKit content rules compile.
 fn on_linux_filter_ready(user_data voidptr, ok int) {
 	if user_data == unsafe { nil } {
@@ -465,6 +496,9 @@ fn new_linux_webview(cfg Config) !LinuxWebView {
 			frame_token:            token
 		}
 		retain_bridge_context(view_id, bridge_ctx)
+		if cfg.drag_drop_enabled {
+			C.vulpi_gtk_connect_dnd(view, voidptr(on_linux_dnd_event), voidptr(bridge_ctx))
+		}
 		manager, signal_id := install_bridge(view, bridge_ctx, cfg) or {
 			release_bridge_context(view_id)
 			mark_window_closed(view_id)
@@ -555,6 +589,14 @@ pub fn (mut wv LinuxWebView) attach_async_queue(mut queue ipc.DispatchQueue) {
 		return
 	}
 	wv.bridge_ctx.dispatch_queue = &queue
+}
+
+// on_file_drop registers a native main-webview OS file drag-and-drop callback.
+pub fn (mut wv LinuxWebView) on_file_drop(cb FileDropCallback) {
+	if wv.bridge_ctx == unsafe { nil } {
+		return
+	}
+	wv.bridge_ctx.file_drop_cb = cb
 }
 
 // on_script_message_received is the native callback for the
@@ -1133,6 +1175,9 @@ pub fn (mut wv LinuxWebView) close() {
 			if wv.view != nil && wv.policy_handler_id != 0 {
 				C.g_signal_handler_disconnect(wv.view, wv.policy_handler_id)
 			}
+			if wv.view != nil {
+				C.vulpi_gtk_disconnect_dnd(wv.view, voidptr(wv.bridge_ctx))
+			}
 			if wv.window != nil && wv.configure_handler_id != 0 {
 				C.g_signal_handler_disconnect(wv.window, wv.configure_handler_id)
 			}
@@ -1149,6 +1194,7 @@ pub fn (mut wv LinuxWebView) close() {
 	reg.guards.delete(wv.view_id)
 	reg.mu.unlock()
 	release_bridge_context(wv.view_id)
+	store_menu_tree(u64(wv.window), []MenuItem{})
 	unsafe {
 		if wv.window != nil && !native_closed {
 			C.gtk_widget_destroy(wv.window)

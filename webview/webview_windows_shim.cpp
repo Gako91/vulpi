@@ -478,12 +478,20 @@ struct VulpiWv2Handle {
     VulpiWv2NavCallback nav_cb = nullptr;
     VulpiWv2RuleCallback rule_cb = nullptr;
     VulpiWv2GeometryCallback geo_cb = nullptr;
+    VulpiWv2DndCallback dnd_cb = nullptr;
     void *ctx = nullptr;
+    HWND dnd_hwnd = nullptr;
+    IDropTarget *dnd_target = nullptr;
     std::wstring bridge_script;
     std::vector<std::string> custom_schemes;
     std::vector<std::string> menu_scripts;
+    std::vector<int> menu_roles;
+    std::vector<std::string> menu_about;
+    HACCEL menu_accel = nullptr;
     HMENU pending_popup = nullptr;
     std::vector<std::string> popup_scripts;
+    std::vector<int> popup_roles;
+    std::vector<std::string> popup_about;
     int min_width = 0;
     int min_height = 0;
     int resizable = 1;
@@ -570,31 +578,135 @@ void update_bounds(VulpiWv2Handle *handle) {
 // All captions and scripts are copied before returning across the C ABI.
 constexpr UINT kPopupMessage = WM_APP + 1;
 
-std::wstring literal_menu_label(const char *label) {
+std::wstring literal_menu_label(const char *label, const char *accel) {
     std::wstring wide = utf8_to_utf16(label);
     std::wstring escaped;
     for (wchar_t ch : wide) {
         if (ch == L'&') escaped += L'&';
         escaped += ch;
     }
+    if (accel != nullptr && accel[0] != '\0') {
+        std::string a(accel);
+        std::string disp;
+        size_t pos = 0;
+        while (pos < a.size()) {
+            size_t next = a.find('+', pos);
+            std::string tok = (next == std::string::npos) ? a.substr(pos) : a.substr(pos, next - pos);
+            if (tok == "CmdOrCtrl") disp += "Ctrl";
+            else disp += tok;
+            if (next != std::string::npos) disp += "+";
+            else break;
+            pos = next + 1;
+        }
+        escaped += L"\t" + utf8_to_utf16(disp.c_str());
+    }
     return escaped;
 }
 
+bool parse_win32_accel(const char *canon, UINT id, ACCEL *out_accel) {
+    if (canon == nullptr || canon[0] == '\0' || out_accel == nullptr) return false;
+    BYTE fvirt = FVIRTKEY;
+    std::string s(canon);
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t next = s.find('+', pos);
+        if (next == std::string::npos) {
+            parts.push_back(s.substr(pos));
+            break;
+        }
+        parts.push_back(s.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    if (parts.empty()) return false;
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        std::string m = parts[i];
+        for (char &c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (m == "cmdorctrl" || m == "ctrl") fvirt |= FCONTROL;
+        else if (m == "alt") fvirt |= FALT;
+        else if (m == "shift") fvirt |= FSHIFT;
+    }
+    std::string k = parts.back();
+    std::string kl = k;
+    for (char &c : kl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    WORD vk = 0;
+    if (k.size() == 1) {
+        unsigned char ch = static_cast<unsigned char>(k[0]);
+        if (ch >= 'a' && ch <= 'z') vk = static_cast<WORD>(ch - 32);
+        else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) vk = ch;
+        else if (ch == ',') vk = VK_OEM_COMMA;
+        else if (ch == '.') vk = VK_OEM_PERIOD;
+        else if (ch == '/') vk = VK_OEM_2;
+        else if (ch == '-') vk = VK_OEM_MINUS;
+        else if (ch == '=') vk = VK_OEM_PLUS;
+    } else if (kl == "space") vk = VK_SPACE;
+    else if (kl == "return") vk = VK_RETURN;
+    else if (kl == "tab") vk = VK_TAB;
+    else if (kl == "escape") vk = VK_ESCAPE;
+    else if (kl == "backspace") vk = VK_BACK;
+    else if (kl == "delete") vk = VK_DELETE;
+    else if (kl == "up") vk = VK_UP;
+    else if (kl == "down") vk = VK_DOWN;
+    else if (kl == "left") vk = VK_LEFT;
+    else if (kl == "right") vk = VK_RIGHT;
+    else if (kl == "home") vk = VK_HOME;
+    else if (kl == "end") vk = VK_END;
+    else if (kl == "pageup") vk = VK_PRIOR;
+    else if (kl == "pagedown") vk = VK_NEXT;
+    else if (kl.size() >= 2 && kl[0] == 'f') {
+        int fn = std::atoi(kl.c_str() + 1);
+        if (fn >= 1 && fn <= 24) vk = static_cast<WORD>(VK_F1 + fn - 1);
+    }
+    if (vk == 0) return false;
+    out_accel->fVirt = fvirt;
+    out_accel->key = vk;
+    out_accel->cmd = static_cast<WORD>(id);
+    return true;
+}
+
+std::string build_about_text(const VulpiMenuEntry &entry) {
+    std::string out;
+    if (entry.about_app_name != nullptr && entry.about_app_name[0] != '\0') {
+        out += entry.about_app_name;
+    }
+    if (entry.about_version != nullptr && entry.about_version[0] != '\0') {
+        if (!out.empty()) out += " ";
+        out += entry.about_version;
+    }
+    if (entry.about_copyright != nullptr && entry.about_copyright[0] != '\0') {
+        if (!out.empty()) out += "\n";
+        out += entry.about_copyright;
+    }
+    if (entry.about_website != nullptr && entry.about_website[0] != '\0') {
+        if (!out.empty()) out += "\n";
+        out += entry.about_website;
+    }
+    return out.empty() ? std::string("About") : out;
+}
+
 HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
-    bool application, std::vector<std::string> &scripts) {
+    bool application, std::vector<std::string> &scripts,
+    std::vector<int> &roles, std::vector<std::string> &about_texts,
+    std::vector<ACCEL> &accels) {
     HMENU root = application ? CreateMenu() : CreatePopupMenu();
     if (root == nullptr) return nullptr;
     std::vector<HMENU> parents(static_cast<size_t>(count), nullptr);
     scripts.resize(static_cast<size_t>(count));
+    roles.assign(static_cast<size_t>(count), 0);
+    about_texts.resize(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
         const VulpiMenuEntry &entry = entries[i];
         HMENU parent = entry.parent < 0 ? root : parents[entry.parent];
+        if (!entry.visible) {
+            continue;
+        }
         UINT flags = entry.enabled ? MF_ENABLED : MF_GRAYED;
+        if (entry.is_check && entry.checked) flags |= MF_CHECKED;
         BOOL ok = FALSE;
-        if (entry.kind == 2) {
+        if (entry.kind == 2 || entry.role == 1) {
             ok = AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
         } else {
-            std::wstring label = literal_menu_label(entry.label);
+            std::wstring label = literal_menu_label(entry.label, entry.kind == 0 ? entry.accelerator : nullptr);
             if (entry.kind == 1) {
                 HMENU child = CreatePopupMenu();
                 if (child != nullptr) {
@@ -606,7 +718,15 @@ HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
             } else {
                 ok = AppendMenuW(parent, flags | MF_STRING,
                     static_cast<UINT_PTR>(i + 1), label.c_str());
-                if (ok && entry.enabled) scripts[i] = entry.script;
+                if (ok && entry.enabled) {
+                    if (entry.script != nullptr) scripts[i] = entry.script;
+                    roles[i] = entry.role;
+                    if (entry.role == 2) about_texts[i] = build_about_text(entry);
+                    ACCEL ac{};
+                    if (parse_win32_accel(entry.accelerator, static_cast<UINT>(i + 1), &ac)) {
+                        accels.push_back(ac);
+                    }
+                }
             }
         }
         if (!ok) {
@@ -618,15 +738,35 @@ HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
 }
 
 void dispatch_menu_action(VulpiWv2Handle *handle,
-    const std::vector<std::string> &scripts, UINT id) {
+    const std::vector<std::string> &scripts,
+    const std::vector<int> &roles,
+    const std::vector<std::string> &about_texts, UINT id) {
     if (handle == nullptr || handle->closed || id == 0 || id > scripts.size()) return;
-    if (!scripts[id - 1].empty()) vulpi_wv2_eval(handle, scripts[id - 1].c_str());
+    size_t idx = id - 1;
+    int role = idx < roles.size() ? roles[idx] : 0;
+    if (role == 2) {
+        std::wstring msg = utf8_to_utf16(idx < about_texts.size() ? about_texts[idx].c_str() : "About");
+        MessageBoxW(handle->hwnd, msg.c_str(), L"About", MB_OK | MB_ICONINFORMATION);
+    } else if (role == 3) {
+        vulpi_wv2_eval(handle, "document.execCommand('cut');");
+    } else if (role == 4) {
+        vulpi_wv2_eval(handle, "document.execCommand('copy');");
+    } else if (role == 5) {
+        vulpi_wv2_eval(handle, "document.execCommand('paste');");
+    } else if (role == 6) {
+        vulpi_wv2_eval(handle, "document.execCommand('selectAll');");
+    } else if (role == 11 && handle->hwnd != nullptr) {
+        PostMessageW(handle->hwnd, WM_CLOSE, 0, 0);
+    }
+    if (!scripts[idx].empty()) vulpi_wv2_eval(handle, scripts[idx].c_str());
 }
 
 void clear_pending_popup(VulpiWv2Handle *handle) {
     if (handle->pending_popup != nullptr) DestroyMenu(handle->pending_popup);
     handle->pending_popup = nullptr;
     handle->popup_scripts.clear();
+    handle->popup_roles.clear();
+    handle->popup_about.clear();
 }
 
 constexpr UINT kTrayMessage = WM_APP + 31;
@@ -713,8 +853,9 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             }
             break;
         case WM_COMMAND:
-            if (handle != nullptr && HIWORD(wparam) == 0 && lparam == 0) {
-                dispatch_menu_action(handle, handle->menu_scripts, LOWORD(wparam));
+            if (handle != nullptr && (HIWORD(wparam) == 0 || HIWORD(wparam) == 1) && lparam == 0) {
+                dispatch_menu_action(handle, handle->menu_scripts, handle->menu_roles,
+                    handle->menu_about, LOWORD(wparam));
                 return 0;
             }
             break;
@@ -723,6 +864,8 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
                 HMENU menu = handle->pending_popup;
                 handle->pending_popup = nullptr;
                 auto scripts = std::move(handle->popup_scripts);
+                auto roles = std::move(handle->popup_roles);
+                auto abouts = std::move(handle->popup_about);
                 POINT point{};
                 UINT chosen = 0;
                 if (GetCursorPos(&point)) {
@@ -730,7 +873,7 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
                         TPM_RIGHTBUTTON, point.x, point.y, hwnd, nullptr);
                 }
                 DestroyMenu(menu);
-                if (IsWindow(hwnd)) dispatch_menu_action(handle_from_hwnd(hwnd), scripts, chosen);
+                if (IsWindow(hwnd)) dispatch_menu_action(handle_from_hwnd(hwnd), scripts, roles, abouts, chosen);
             }
             return 0;
         case kTrayMessage:
@@ -1062,6 +1205,185 @@ struct ExecuteScriptHandler final : ICoreWebView2ExecuteScriptCompletedHandler {
     }
 };
 
+struct VulpiWv2DropTarget final : IDropTarget {
+    std::atomic<long> ref{1};
+    VulpiWv2Handle *owner = nullptr;
+    IDropTarget *orig = nullptr;
+    bool active_file_drag = false;
+    bool forwarding = false;
+
+    VulpiWv2DropTarget(VulpiWv2Handle *h, IDropTarget *orig_target)
+        : owner(h), orig(orig_target) {
+        if (orig != nullptr) orig->AddRef();
+    }
+    ~VulpiWv2DropTarget() {
+        if (orig != nullptr) {
+            orig->Release();
+            orig = nullptr;
+        }
+    }
+
+    static bool has_hdrop(IDataObject *obj) {
+        if (obj == nullptr) return false;
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        return obj->QueryGetData(&fmt) == S_OK;
+    }
+
+    static std::vector<std::string> extract_paths(IDataObject *obj) {
+        std::vector<std::string> out;
+        if (obj == nullptr) return out;
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (FAILED(obj->GetData(&fmt, &stg))) return out;
+        HDROP drop = static_cast<HDROP>(stg.hGlobal);
+        if (drop != nullptr) {
+            UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+            for (UINT i = 0; i < count && out.size() < 256; ++i) {
+                UINT n = DragQueryFileW(drop, i, nullptr, 0);
+                if (n == 0 || n > 32768) continue;
+                std::wstring wide(static_cast<size_t>(n) + 1, L'\0');
+                if (DragQueryFileW(drop, i, &wide[0], n + 1) == n) {
+                    wide.resize(n);
+                    if (n >= 3 &&
+                        ((wide[0] >= L'A' && wide[0] <= L'Z') || (wide[0] >= L'a' && wide[0] <= L'z')) &&
+                        wide[1] == L':' && (wide[2] == L'\\' || wide[2] == L'/')) {
+                        std::string u8 = utf16_to_utf8(wide.c_str());
+                        if (!u8.empty()) out.push_back(std::move(u8));
+                    }
+                }
+            }
+        }
+        ReleaseStgMedium(&stg);
+        return out;
+    }
+
+    void emit(int kind, const std::vector<std::string> &paths, POINTL pt) const {
+        if (owner == nullptr || owner->closed || owner->dnd_cb == nullptr || owner->ctx == nullptr) {
+            return;
+        }
+        POINT cpt{pt.x, pt.y};
+        if (owner->hwnd != nullptr) ScreenToClient(owner->hwnd, &cpt);
+        double scale = static_cast<double>(get_hwnd_dpi(owner->hwnd)) / 96.0;
+        if (scale <= 0.0) scale = 1.0;
+        double lx = static_cast<double>(cpt.x) / scale;
+        double ly = static_cast<double>(cpt.y) / scale;
+        if (paths.empty()) {
+            owner->dnd_cb(owner->ctx, kind, nullptr, 0, lx, ly);
+            return;
+        }
+        std::vector<const char *> ptrs;
+        ptrs.reserve(paths.size());
+        for (const auto &p : paths) ptrs.push_back(p.c_str());
+        owner->dnd_cb(owner->ctx, kind, ptrs.data(), static_cast<int>(ptrs.size()), lx, ly);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_IDropTarget)) {
+            *ppv = static_cast<IDropTarget *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        long n = --ref;
+        if (n == 0) delete this;
+        return static_cast<ULONG>(n);
+    }
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *pDataObj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) override {
+        if (owner != nullptr && owner->drag_drop_enabled && has_hdrop(pDataObj)) {
+            active_file_drag = true;
+            forwarding = false;
+            auto paths = extract_paths(pDataObj);
+            emit(0, paths, pt);
+            if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_COPY;
+            return S_OK;
+        }
+        active_file_drag = false;
+        if (orig != nullptr) {
+            forwarding = true;
+            return orig->DragEnter(pDataObj, grfKeyState, pt, pdwEffect);
+        }
+        if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) override {
+        if (active_file_drag) {
+            emit(1, {}, pt);
+            if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_COPY;
+            return S_OK;
+        }
+        if (forwarding && orig != nullptr) {
+            return orig->DragOver(grfKeyState, pt, pdwEffect);
+        }
+        if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (active_file_drag) {
+            active_file_drag = false;
+            emit(3, {}, POINTL{0, 0});
+            return S_OK;
+        }
+        if (forwarding && orig != nullptr) {
+            forwarding = false;
+            return orig->DragLeave();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject *pDataObj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) override {
+        if (active_file_drag || (owner != nullptr && owner->drag_drop_enabled && has_hdrop(pDataObj))) {
+            active_file_drag = false;
+            auto paths = extract_paths(pDataObj);
+            emit(2, paths, pt);
+            if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_COPY;
+            return S_OK;
+        }
+        if (forwarding && orig != nullptr) {
+            forwarding = false;
+            return orig->Drop(pDataObj, grfKeyState, pt, pdwEffect);
+        }
+        if (pdwEffect != nullptr) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+};
+
+BOOL CALLBACK find_wv2_drop_child_proc(HWND child, LPARAM lParam) {
+    auto *out = reinterpret_cast<HWND *>(lParam);
+    if (out != nullptr && GetPropW(child, L"OleDropTargetInterface") != nullptr) {
+        *out = child;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void attach_wv2_drop_target(VulpiWv2Handle *h) {
+    if (h == nullptr || !h->drag_drop_enabled || h->dnd_cb == nullptr || h->hwnd == nullptr) {
+        return;
+    }
+    HWND target_hwnd = nullptr;
+    EnumChildWindows(h->hwnd, find_wv2_drop_child_proc, reinterpret_cast<LPARAM>(&target_hwnd));
+    if (target_hwnd == nullptr) {
+        target_hwnd = h->hwnd;
+    }
+    auto *orig = reinterpret_cast<IDropTarget *>(GetPropW(target_hwnd, L"OleDropTargetInterface"));
+    if (orig != nullptr) {
+        orig->AddRef();
+        RevokeDragDrop(target_hwnd);
+    }
+    auto *dt = new VulpiWv2DropTarget(h, orig);
+    if (orig != nullptr) orig->Release();
+    if (SUCCEEDED(RegisterDragDrop(target_hwnd, dt))) {
+        h->dnd_hwnd = target_hwnd;
+        h->dnd_target = dt;
+    } else {
+        dt->Release();
+    }
+}
+
 struct ControllerHandler final : ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
     std::atomic<long> ref{1};
     VulpiWv2Handle *owner = nullptr;
@@ -1167,6 +1489,7 @@ struct ControllerHandler final : ICoreWebView2CreateCoreWebView2ControllerComple
         }
         controller->put_IsVisible(h->visible_flag ? TRUE : FALSE);
         update_bounds(h);
+        attach_wv2_drop_target(h);
         h->create_hr = S_OK;
         h->create_done = true;
         return S_OK;
@@ -1365,12 +1688,16 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     int disable_webrtc, int has_content_rules, int max_payload_bytes,
     VulpiWv2MessageCallback callback, VulpiWv2SchemeCallback scheme_cb,
     VulpiWv2NavCallback nav_cb, VulpiWv2RuleCallback rule_cb,
-    VulpiWv2GeometryCallback geo_cb, void *ctx, int timeout_ms, long *out_hresult) {
+    VulpiWv2GeometryCallback geo_cb, VulpiWv2DndCallback dnd_cb,
+    void *ctx, int timeout_ms, long *out_hresult) {
     if (out_hresult != nullptr) *out_hresult = S_OK;
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hr = OleInitialize(nullptr);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
-        if (out_hresult != nullptr) *out_hresult = static_cast<long>(hr);
-        return nullptr;
+        hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+            if (out_hresult != nullptr) *out_hresult = static_cast<long>(hr);
+            return nullptr;
+        }
     }
     vulpi_wv2_init_dispatcher();
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -1389,6 +1716,7 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     handle->nav_cb = nav_cb;
     handle->rule_cb = rule_cb;
     handle->geo_cb = geo_cb;
+    handle->dnd_cb = dnd_cb;
     handle->ctx = ctx;
     handle->min_width = min_width;
     handle->min_height = min_height;
@@ -1534,7 +1862,20 @@ extern "C" void vulpi_wv2_destroy(void *handle_ptr) {
     if (handle == nullptr) return;
     handle->closed = true;
     handle->geo_cb = nullptr;
+    handle->dnd_cb = nullptr;
+    if (handle->dnd_hwnd != nullptr) {
+        RevokeDragDrop(handle->dnd_hwnd);
+        handle->dnd_hwnd = nullptr;
+    }
+    if (handle->dnd_target != nullptr) {
+        handle->dnd_target->Release();
+        handle->dnd_target = nullptr;
+    }
     clear_pending_popup(handle);
+    if (handle->menu_accel != nullptr) {
+        DestroyAcceleratorTable(handle->menu_accel);
+        handle->menu_accel = nullptr;
+    }
     tray_remove(handle);
     // Disable the bridge before releasing anything it can reach.
     handle->callback = nullptr;
@@ -1786,6 +2127,10 @@ extern "C" void vulpi_wv2_run(void *handle_ptr) {
     if (handle == nullptr || handle->closed) return;
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (handle->menu_accel != nullptr && handle->hwnd != nullptr &&
+            TranslateAcceleratorW(handle->hwnd, handle->menu_accel, &msg)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
         if (handle->closed && g_wv2_open_windows.load() <= 0) break;
@@ -1797,7 +2142,10 @@ extern "C" int vulpi_wv2_menu_set(void *handle_ptr,
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
     std::vector<std::string> scripts;
-    HMENU menu = count > 0 ? build_native_menu(entries, count, true, scripts) : nullptr;
+    std::vector<int> roles;
+    std::vector<std::string> abouts;
+    std::vector<ACCEL> accels;
+    HMENU menu = count > 0 ? build_native_menu(entries, count, true, scripts, roles, abouts, accels) : nullptr;
     if (count > 0 && menu == nullptr) return 0;
     HMENU old = GetMenu(handle->hwnd);
     if (!SetMenu(handle->hwnd, menu)) {
@@ -1805,7 +2153,16 @@ extern "C" int vulpi_wv2_menu_set(void *handle_ptr,
         return 0;
     }
     if (old != nullptr) DestroyMenu(old);
+    if (handle->menu_accel != nullptr) {
+        DestroyAcceleratorTable(handle->menu_accel);
+        handle->menu_accel = nullptr;
+    }
+    if (!accels.empty()) {
+        handle->menu_accel = CreateAcceleratorTableW(accels.data(), static_cast<int>(accels.size()));
+    }
     handle->menu_scripts = std::move(scripts);
+    handle->menu_roles = std::move(roles);
+    handle->menu_about = std::move(abouts);
     DrawMenuBar(handle->hwnd);
     update_bounds(handle);
     return 1;
@@ -1817,10 +2174,15 @@ extern "C" int vulpi_wv2_menu_popup(void *handle_ptr,
     if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd) ||
         count <= 0 || handle->pending_popup != nullptr) return 0;
     std::vector<std::string> scripts;
-    HMENU menu = build_native_menu(entries, count, false, scripts);
+    std::vector<int> roles;
+    std::vector<std::string> abouts;
+    std::vector<ACCEL> accels;
+    HMENU menu = build_native_menu(entries, count, false, scripts, roles, abouts, accels);
     if (menu == nullptr) return 0;
     handle->pending_popup = menu;
     handle->popup_scripts = std::move(scripts);
+    handle->popup_roles = std::move(roles);
+    handle->popup_about = std::move(abouts);
     if (!PostMessageW(handle->hwnd, kPopupMessage, 0, 0)) {
         clear_pending_popup(handle);
         return 0;

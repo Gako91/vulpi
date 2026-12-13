@@ -1,6 +1,7 @@
 // Shared native application and context menu model.
 module webview
 
+import sync
 import x.json2
 
 // MenuItemKind identifies the native representation of a menu item.
@@ -10,7 +11,38 @@ pub enum MenuItemKind {
 	separator
 }
 
-// MenuItem describes an action, submenu or separator.
+// MenuItemRole identifies standard OS predefined roles for menu items.
+pub enum MenuItemRole {
+	none
+	separator
+	about
+	cut
+	copy
+	paste
+	select_all
+	hide
+	hide_others
+	show_all
+	services
+	quit
+}
+
+// AboutOptions configures the native About dialog/panel when `role == .about`.
+pub struct AboutOptions {
+pub:
+	// app_name is the displayed application name.
+	app_name string
+	// version is the displayed application version string.
+	version string
+	// copyright is the displayed copyright notice.
+	copyright string
+	// website is an optional URL shown or linked inside the About panel.
+	website string
+	// icon_path is an optional local filesystem path to an application icon.
+	icon_path string
+}
+
+// MenuItem describes an action, submenu, separator, check item, or OS role.
 pub struct MenuItem {
 pub:
 	// kind selects the native representation.
@@ -23,26 +55,358 @@ pub:
 	enabled bool = true
 	// children contains the items in a submenu.
 	children []MenuItem
+	// accelerator is an optional keyboard shortcut (e.g. `CmdOrCtrl+S`).
+	accelerator string
+	// role selects an optional OS predefined role (`about`, `cut`, `quit`, etc.).
+	role MenuItemRole = .none
+	// checked sets the active state when `is_check` is true.
+	checked bool
+	// is_check renders the item as a checkable/toggle menu item.
+	is_check bool
+	// visible controls whether the item is shown (default true).
+	visible bool = true
+	// icon_path is an optional local icon path for the menu item.
+	icon_path string
+	// about_options supplies metadata when `role == .about`.
+	about_options ?AboutOptions
+}
+
+// NormalizedAccelerator holds a validated, cross-platform keyboard accelerator.
+pub struct NormalizedAccelerator {
+pub:
+	// ctrl is true when Control was explicitly specified.
+	ctrl bool
+	// alt is true when Alt/Option was specified.
+	alt bool
+	// shift is true when Shift was specified.
+	shift bool
+	// meta is true when Super/Cmd/Meta was explicitly specified.
+	meta bool
+	// cmd_or_ctrl is true when `CmdOrCtrl` / `CommandOrControl` was specified.
+	cmd_or_ctrl bool
+	// key is the normalized trailing key token (e.g. `S`, `F11`, `Comma`).
+	key string
+	// canonical is the normalized `+`-delimited accelerator string.
+	canonical string
+}
+
+// MenuUpdateHost is an optional sub-interface implemented by webviews that
+// support runtime menu item mutation (`set_accelerator`, `set_checked`, `set_enabled`).
+pub interface MenuUpdateHost {
+	// set_accelerator updates the keyboard shortcut of item `id`.
+	set_accelerator(id string, accel string) !
+	// set_checked updates the check state of item `id`.
+	set_checked(id string, checked bool) !
+	// set_enabled updates the enabled state of item `id`.
+	set_enabled(id string, enabled bool) !
 }
 
 // menu_action_event is the bridge event emitted for a native selection.
 pub const menu_action_event = 'menu:action'
+
+// set_menu_accelerator updates the keyboard shortcut of menu item `id` on `view`.
+pub fn set_menu_accelerator(view WebView, id string, accel string) ! {
+	if view is MenuUpdateHost {
+		view.set_accelerator(id, accel)!
+		return
+	}
+	return unsupported_error('menu update')
+}
+
+// set_menu_checked updates the checked state of menu item `id` on `view`.
+pub fn set_menu_checked(view WebView, id string, checked bool) ! {
+	if view is MenuUpdateHost {
+		view.set_checked(id, checked)!
+		return
+	}
+	return unsupported_error('menu update')
+}
+
+// set_menu_enabled updates the enabled state of menu item `id` on `view`.
+pub fn set_menu_enabled(view WebView, id string, enabled bool) ! {
+	if view is MenuUpdateHost {
+		view.set_enabled(id, enabled)!
+		return
+	}
+	return unsupported_error('menu update')
+}
+
+// parse_accelerator validates and normalizes a shortcut string such as
+// `'CmdOrCtrl+Shift+S'` or `'Alt+F4'`.
+pub fn parse_accelerator(raw string) !NormalizedAccelerator {
+	trimmed := raw.trim_space()
+	if trimmed == '' {
+		return NormalizedAccelerator{}
+	}
+	if trimmed.contains('\x00') || trimmed.len > 128 {
+		return InvalidConfigError{
+			message: 'webview: invalid menu accelerator'
+		}
+	}
+	parts := trimmed.split('+')
+	mut ctrl := false
+	mut alt := false
+	mut shift := false
+	mut meta := false
+	mut cmd_or_ctrl := false
+	mut key := ''
+	for i, part in parts {
+		tok := part.trim_space()
+		if tok == '' {
+			return InvalidConfigError{
+				message: 'webview: empty segment in accelerator "${raw}"'
+			}
+		}
+		is_last := i == parts.len - 1
+		if !is_last {
+			match tok.to_lower() {
+				'cmdorctrl', 'commandorcontrol' {
+					cmd_or_ctrl = true
+				}
+				'ctrl', 'control' {
+					ctrl = true
+				}
+				'alt', 'option' {
+					alt = true
+				}
+				'shift' {
+					shift = true
+				}
+				'cmd', 'command', 'super', 'meta', 'win' {
+					meta = true
+				}
+				else {
+					return InvalidConfigError{
+						message: 'webview: unknown modifier "${tok}" in accelerator "${raw}"'
+					}
+				}
+			}
+		} else {
+			key = normalize_accel_key(tok)!
+		}
+	}
+	if key == '' {
+		return InvalidConfigError{
+			message: 'webview: accelerator "${raw}" is missing a key'
+		}
+	}
+	mut canon := []string{}
+	if cmd_or_ctrl {
+		canon << 'CmdOrCtrl'
+	}
+	if ctrl {
+		canon << 'Ctrl'
+	}
+	if alt {
+		canon << 'Alt'
+	}
+	if shift {
+		canon << 'Shift'
+	}
+	if meta {
+		canon << 'Meta'
+	}
+	canon << key
+	return NormalizedAccelerator{
+		ctrl:        ctrl
+		alt:         alt
+		shift:       shift
+		meta:        meta
+		cmd_or_ctrl: cmd_or_ctrl
+		key:         key
+		canonical:   canon.join('+')
+	}
+}
+
+fn normalize_accel_key(tok string) !string {
+	if tok.len == 1 {
+		ch := tok[0]
+		if ch >= `a` && ch <= `z` {
+			return tok.to_upper()
+		}
+		if (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`) {
+			return tok
+		}
+		if ch in [u8(`,`), `.`, `/`, `-`, `=`, `[`, `]`, `;`, `'`, `\\`, 96] {
+			return tok
+		}
+		return InvalidConfigError{
+			message: 'webview: unsupported accelerator key "${tok}"'
+		}
+	}
+	low := tok.to_lower()
+	if low.starts_with('f') && low.len >= 2 && low.len <= 3 {
+		num := low[1..].int()
+		if num >= 1 && num <= 24 {
+			return 'F${num}'
+		}
+	}
+	return match low {
+		'space' { 'Space' }
+		'enter', 'return' { 'Return' }
+		'tab' { 'Tab' }
+		'esc', 'escape' { 'Escape' }
+		'backspace' { 'Backspace' }
+		'del', 'delete' { 'Delete' }
+		'up', 'arrowup' { 'Up' }
+		'down', 'arrowdown' { 'Down' }
+		'left', 'arrowleft' { 'Left' }
+		'right', 'arrowright' { 'Right' }
+		'home' { 'Home' }
+		'end' { 'End' }
+		'pageup' { 'PageUp' }
+		'pagedown' { 'PageDown' }
+		'plus' { 'Plus' }
+		'comma' { ',' }
+		'period' { '.' }
+		else {
+			return InvalidConfigError{
+				message: 'webview: unsupported accelerator key "${tok}"'
+			}
+		}
+	}
+}
+
+// default_role_label returns the canonical English display label for a `MenuItemRole`.
+pub fn default_role_label(role MenuItemRole) string {
+	return match role {
+		.none { '' }
+		.separator { '' }
+		.about { 'About' }
+		.cut { 'Cut' }
+		.copy { 'Copy' }
+		.paste { 'Paste' }
+		.select_all { 'Select All' }
+		.hide { 'Hide' }
+		.hide_others { 'Hide Others' }
+		.show_all { 'Show All' }
+		.services { 'Services' }
+		.quit { 'Quit' }
+	}
+}
+
+enum MenuMutationKind {
+	set_accelerator
+	set_checked
+	set_enabled
+}
+
+@[heap]
+struct MenuTreeRegistry {
+mut:
+	mu    &sync.Mutex = sync.new_mutex()
+	trees map[u64][]MenuItem
+}
+
+const g_menu_trees = &MenuTreeRegistry{
+	mu: sync.new_mutex()
+}
+
+fn store_menu_tree(key u64, items []MenuItem) {
+	if key == 0 {
+		return
+	}
+	mut reg := g_menu_trees
+	reg.mu.lock()
+	defer { reg.mu.unlock() }
+	if items.len == 0 {
+		reg.trees.delete(key)
+	} else {
+		reg.trees[key] = items.clone()
+	}
+}
+
+fn mutate_stored_menu_tree(key u64, id string, op MenuMutationKind, str_val string, bool_val bool) ![]MenuItem {
+	if id.trim_space() == '' {
+		return InvalidConfigError{
+			message: 'webview: menu item id must not be empty'
+		}
+	}
+	mut reg := g_menu_trees
+	reg.mu.lock()
+	current := reg.trees[key] or {
+		reg.mu.unlock()
+		return BackendError{
+			message: 'webview: no application menu is currently installed'
+		}
+	}
+	reg.mu.unlock()
+	updated, found := update_menu_item_in_tree(current, id, op, str_val, bool_val)
+	if !found {
+		return InvalidConfigError{
+			message: 'webview: unknown menu item id "${id}"'
+		}
+	}
+	return updated
+}
+
+// update_menu_item_in_tree returns a copy of `items` with the matching item `id`
+// updated according to `op`.
+fn update_menu_item_in_tree(items []MenuItem, id string, op MenuMutationKind, str_val string, bool_val bool) ([]MenuItem, bool) {
+	mut out := []MenuItem{cap: items.len}
+	mut found := false
+	for item in items {
+		mut next_children := item.children.clone()
+		if item.children.len > 0 {
+			updated_children, child_found := update_menu_item_in_tree(item.children, id,
+				op, str_val, bool_val)
+			next_children = updated_children.clone()
+			if child_found {
+				found = true
+			}
+		}
+		if item.id == id {
+			found = true
+			out << MenuItem{
+				kind:          item.kind
+				id:            item.id
+				label:         item.label
+				enabled:       if op == .set_enabled { bool_val } else { item.enabled }
+				children:      next_children
+				accelerator:   if op == .set_accelerator { str_val } else { item.accelerator }
+				role:          item.role
+				checked:       if op == .set_checked { bool_val } else { item.checked }
+				is_check:      if op == .set_checked { true } else { item.is_check }
+				visible:       item.visible
+				icon_path:     item.icon_path
+				about_options: item.about_options
+			}
+		} else {
+			out << MenuItem{
+				kind:          item.kind
+				id:            item.id
+				label:         item.label
+				enabled:       item.enabled
+				children:      next_children
+				accelerator:   item.accelerator
+				role:          item.role
+				checked:       item.checked
+				is_check:      item.is_check
+				visible:       item.visible
+				icon_path:     item.icon_path
+				about_options: item.about_options
+			}
+		}
+	}
+	return out, found
+}
 
 // menu_action_script encodes the id as data, not executable input.
 fn menu_action_script(id string) string {
 	return 'window.__vulpi__ && window.__vulpi__.emit(${json2.encode(menu_action_event)}, ${json2.encode(id)});'
 }
 
-// PreparedMenu retains generated action script strings alongside the flattened
+// PreparedMenu retains generated strings alongside the flattened
 // `C.VulpiMenuEntry` array so V's GC cannot reclaim string pointers before
 // the synchronous native C call copies them.
 struct PreparedMenu {
 	entries []C.VulpiMenuEntry
 	scripts []string
+	strings []string
 }
 
 // prepare_menu_owned validates and flattens `items` while retaining backing
-// `scripts` for the caller's FFI call lifetime.
+// `scripts` and string buffers for the caller's FFI call lifetime.
 fn prepare_menu_owned(items []MenuItem, application bool) !PreparedMenu {
 	if !application && items.len == 0 {
 		return InvalidConfigError{
@@ -51,15 +415,25 @@ fn prepare_menu_owned(items []MenuItem, application bool) !PreparedMenu {
 	}
 	mut entries := []C.VulpiMenuEntry{}
 	mut scripts := []string{}
+	mut strings := []string{}
 	mut ids := map[string]bool{}
-	flatten_menu(items, -1, 0, application, mut entries, mut scripts, mut ids)!
+	flatten_menu(items, -1, 0, application, mut entries, mut scripts, mut strings, mut ids)!
 	return PreparedMenu{
 		entries: entries
 		scripts: scripts
+		strings: strings
 	}
 }
 
-fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut entries []C.VulpiMenuEntry, mut scripts []string, mut ids map[string]bool) ! {
+fn check_menu_text(val string, field string) ! {
+	if val.contains('\x00') || val.len > 1024 {
+		return InvalidConfigError{
+			message: 'webview: invalid menu ${field}'
+		}
+	}
+}
+
+fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut entries []C.VulpiMenuEntry, mut scripts []string, mut strings []string, mut ids map[string]bool) ! {
 	if depth >= 16 {
 		return InvalidConfigError{
 			message: 'webview: menu nesting exceeds 16 levels'
@@ -71,56 +445,116 @@ fn flatten_menu(items []MenuItem, parent int, depth int, application bool, mut e
 				message: 'webview: menu exceeds 4096 entries'
 			}
 		}
+		is_sep := item.kind == .separator || item.role == .separator
 		if application && parent == -1 && item.kind != .submenu {
 			return InvalidConfigError{
 				message: 'webview: application menu roots must be submenus'
 			}
 		}
-		if item.label.contains('\x00') || item.id.contains('\x00') || item.label.len > 1024
-			|| item.id.len > 1024 {
-			return InvalidConfigError{
-				message: 'webview: invalid menu label or id'
-			}
+		check_menu_text(item.label, 'label')!
+		check_menu_text(item.id, 'id')!
+		check_menu_text(item.icon_path, 'icon_path')!
+		mut about_app := ''
+		mut about_ver := ''
+		mut about_copy := ''
+		mut about_web := ''
+		mut about_icon := ''
+		if ab := item.about_options {
+			check_menu_text(ab.app_name, 'about_options.app_name')!
+			check_menu_text(ab.version, 'about_options.version')!
+			check_menu_text(ab.copyright, 'about_options.copyright')!
+			check_menu_text(ab.website, 'about_options.website')!
+			check_menu_text(ab.icon_path, 'about_options.icon_path')!
+			about_app = ab.app_name
+			about_ver = ab.version
+			about_copy = ab.copyright
+			about_web = ab.website
+			about_icon = ab.icon_path
 		}
+		mut accel := ''
+		if item.accelerator.trim_space() != '' {
+			parsed := parse_accelerator(item.accelerator)!
+			accel = parsed.canonical
+		}
+		mut eff_kind := item.kind
+		mut eff_label := item.label
+		mut eff_id := item.id
 		mut script := ''
-		match item.kind {
-			.action {
-				if item.id.trim_space() == '' || item.label.trim_space() == ''
-					|| item.children.len != 0 || item.id in ids {
+		if is_sep {
+			if item.id != '' || item.label != '' || item.children.len != 0 {
+				return InvalidConfigError{
+					message: 'webview: separator cannot have an id, label or children'
+				}
+			}
+			eff_kind = .separator
+		} else if eff_kind == .submenu {
+			if item.id != '' || item.label.trim_space() == '' || item.children.len == 0 {
+				return InvalidConfigError{
+					message: 'webview: submenu needs a label and children, but no id'
+				}
+			}
+		} else {
+			if item.children.len != 0 {
+				return InvalidConfigError{
+					message: 'webview: action cannot have children'
+				}
+			}
+			if item.role != .none {
+				if eff_label.trim_space() == '' {
+					eff_label = default_role_label(item.role)
+				}
+				if eff_id != '' {
+					if eff_id in ids {
+						return InvalidConfigError{
+							message: 'webview: duplicate menu id "${eff_id}"'
+						}
+					}
+					ids[eff_id] = true
+					script = menu_action_script(eff_id)
+				}
+			} else {
+				if eff_id.trim_space() == '' || eff_label.trim_space() == '' || eff_id in ids {
 					return InvalidConfigError{
 						message: 'webview: action needs a unique id, a label and no children'
 					}
 				}
-				ids[item.id] = true
-				script = menu_action_script(item.id)
-			}
-			.submenu {
-				if item.id != '' || item.label.trim_space() == '' || item.children.len == 0 {
-					return InvalidConfigError{
-						message: 'webview: submenu needs a label and children, but no id'
-					}
-				}
-			}
-			.separator {
-				if item.id != '' || item.label != '' || item.children.len != 0 {
-					return InvalidConfigError{
-						message: 'webview: separator cannot have an id, label or children'
-					}
-				}
+				ids[eff_id] = true
+				script = menu_action_script(eff_id)
 			}
 		}
 		index := entries.len
 		scripts << script
+		strings << eff_label
+		strings << eff_id
+		strings << accel
+		strings << item.icon_path
+		strings << about_app
+		strings << about_ver
+		strings << about_copy
+		strings << about_web
+		strings << about_icon
 		entries << C.VulpiMenuEntry{
-			parent:  parent
-			kind:    int(item.kind)
-			enabled: if item.enabled { 1 } else { 0 }
-			label:   item.label.str
-			script:  script.str
+			parent:          parent
+			kind:            int(eff_kind)
+			enabled:         if item.enabled { 1 } else { 0 }
+			label:           eff_label.str
+			script:          script.str
+			id:              eff_id.str
+			accelerator:     accel.str
+			role:            int(item.role)
+			checked:         if item.checked { 1 } else { 0 }
+			is_check:        if item.is_check || item.checked { 1 } else { 0 }
+			visible:         if item.visible { 1 } else { 0 }
+			icon_path:       item.icon_path.str
+			about_app_name:  about_app.str
+			about_version:   about_ver.str
+			about_copyright: about_copy.str
+			about_website:   about_web.str
+			about_icon_path: about_icon.str
 		}
-		if item.kind == .submenu {
-			flatten_menu(item.children, index, depth + 1, application, mut entries, mut scripts,
-				mut ids)!
+		if eff_kind == .submenu {
+			flatten_menu(item.children, index, depth + 1, application, mut entries, mut
+				scripts, mut strings, mut ids)!
 		}
 	}
 }

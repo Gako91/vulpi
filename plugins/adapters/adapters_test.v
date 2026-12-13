@@ -213,7 +213,7 @@ fn test_json_escaping_in_os_info_and_i18n_locale() {
 // test_command_specs_covers_all_non_reserved_plugins verifies TS codegen coverage.
 fn test_command_specs_covers_all_non_reserved_plugins() {
 	specs := command_specs()
-	assert specs.len == 81
+	assert specs.len == 99
 	ts := ipc.generate_typescript_bindings(specs)
 	for expected in ['fsRead', 'fsWrite', 'fsStat', 'storageGet', 'storageSet', 'httpGet', 'httpRequest',
 		'logWrite', 'osInfo', 'i18nLocale', 'i18nNative', 'localhostStatus', 'localhostStart',
@@ -221,7 +221,10 @@ fn test_command_specs_covers_all_non_reserved_plugins() {
 		'printingExportPdf', 'processInfo', 'windowSetTitle', 'windowShow', 'windowSetSize',
 		'windowAvailableMonitors', 'windowGdkBackend', 'windowOpenDevtools', 'grantCheck',
 		'assetRegister', 'fsMove', 'fsTree', 'httpRequestV2', 'httpStream', 'httpDownload',
-		'confinementCapabilities', 'openerOpenUrl', 'idleUserIdleMs', 'pathsAppDataDir'] {
+		'confinementCapabilities', 'openerOpenUrl', 'idleUserIdleMs', 'pathsAppDataDir', 'menuSet',
+		'menuSetAccelerator', 'dialogOpen', 'dialogSave', 'dialogMessage', 'notificationShow',
+		'fileDropDraggedPaths', 'fileDropGrantPaths', 'clipboardReadText', 'secureStorageGet',
+		'windowBoundsCapture'] {
 		assert ts.contains(expected), 'missing TS binding for ${expected}'
 	}
 }
@@ -898,6 +901,283 @@ fn test_dez_track_bdf_adapters() {
 	assert ts.contains('grant.check') && ts.contains('fs.move') && ts.contains('http.stream')
 		&& ts.contains('opener.open_url') && ts.contains('idle.user_idle_ms')
 		&& ts.contains('paths.app_data_dir') && ts.contains('confinement.capabilities')
+		&& ts.contains('menu.set_accelerator') && ts.contains('dialog.save')
+		&& ts.contains('notification.show') && ts.contains('file_drop.dragged_paths')
+		&& ts.contains('clipboard.read_text') && ts.contains('secure_storage.set')
+		&& ts.contains('window_bounds.capture')
+}
+
+struct MockDesktopHost {
+mut:
+	calls     []string
+	clipboard string
+	secrets   map[string]string
+	bounds    DesktopWindowBoundsPayload = DesktopWindowBoundsPayload{
+		x:            12
+		y:            34
+		width:        1200
+		height:       800
+		has_position: true
+	}
+}
+
+fn (mut m MockDesktopHost) menu_set(items []DesktopMenuItem) ! {
+	m.calls << 'menu_set:${items.len}'
+}
+
+fn (mut m MockDesktopHost) menu_popup(items []DesktopMenuItem) ! {
+	m.calls << 'menu_popup:${items.len}'
+}
+
+fn (mut m MockDesktopHost) menu_set_accelerator(id string, accel string) ! {
+	m.calls << 'menu_accel:${id}:${accel}'
+}
+
+fn (mut m MockDesktopHost) menu_set_checked(id string, checked bool) ! {
+	m.calls << 'menu_checked:${id}:${checked}'
+}
+
+fn (mut m MockDesktopHost) menu_set_enabled(id string, enabled bool) ! {
+	m.calls << 'menu_enabled:${id}:${enabled}'
+}
+
+fn (mut m MockDesktopHost) dialog_open(_inp DesktopDialogInput) !DesktopDialogPayload {
+	return DesktopDialogPayload{
+		path:  '/tmp/picked.mp3'
+		paths: ['/tmp/picked.mp3', '/tmp/second.wav']
+	}
+}
+
+fn (mut m MockDesktopHost) dialog_save(_inp DesktopDialogInput) !DesktopDialogPayload {
+	return DesktopDialogPayload{
+		path:  '/tmp/exported.mp4'
+		paths: ['/tmp/exported.mp4']
+	}
+}
+
+fn (mut m MockDesktopHost) dialog_message(inp DesktopMessageInput) !DesktopMessagePayload {
+	return DesktopMessagePayload{
+		confirmed: inp.buttons != 'ok'
+		button:    if inp.ok_label != '' { inp.ok_label } else { 'ok' }
+	}
+}
+
+fn (mut m MockDesktopHost) notification_show(inp DesktopNotificationInput) !DesktopNotificationPayload {
+	return DesktopNotificationPayload{
+		id:    if inp.id != '' { inp.id } else { 'notif-1' }
+		state: 'submitted'
+	}
+}
+
+fn (mut m MockDesktopHost) file_drop_dragged_paths() []string {
+	return ['/tmp/dragged-1.png', '/tmp/dragged-2.mp3']
+}
+
+fn (mut m MockDesktopHost) clipboard_read_text() !DesktopClipboardTextPayload {
+	return DesktopClipboardTextPayload{
+		has_text: m.clipboard != ''
+		text:     m.clipboard
+	}
+}
+
+fn (mut m MockDesktopHost) clipboard_write_text(text string) ! {
+	m.clipboard = text
+}
+
+fn (mut m MockDesktopHost) secure_storage_get(app_id string, key string) !DesktopSecretValuePayload {
+	val := m.secrets['${app_id}:${key}'] or {
+		return DesktopSecretValuePayload{
+			found: false
+		}
+	}
+	return DesktopSecretValuePayload{
+		found: true
+		value: val
+	}
+}
+
+fn (mut m MockDesktopHost) secure_storage_set(app_id string, key string, value string) ! {
+	m.secrets['${app_id}:${key}'] = value
+}
+
+fn (mut m MockDesktopHost) secure_storage_delete(app_id string, key string) ! {
+	m.secrets.delete('${app_id}:${key}')
+}
+
+fn (mut m MockDesktopHost) window_bounds_capture(_id int) !DesktopWindowBoundsPayload {
+	return m.bounds
+}
+
+fn (mut m MockDesktopHost) window_bounds_restore(_id int, b DesktopWindowBoundsPayload) ! {
+	m.bounds = b
+}
+
+fn test_track_c_adapters_deny_by_default_and_dispatch() {
+	dir := os.join_path(os.temp_dir(), 'vulpi_track_c_test_${os.getpid()}')
+	os.mkdir_all(dir) or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	scoped := fs.new_scoped_fs(dir) or { panic(err) }
+	mut logger := log.new_logger(.info)
+
+	// Deny-by-default verification across all Track C-1 commands.
+	mut denied_router := ipc.new_router()
+	denied_ads := new_adapters(scoped, mut logger, capabilities.new_permission_set(), 'main',
+		'https://app.local')
+	denied_ads.register(mut denied_router)
+	for spec in track_c_command_specs() {
+		denied_router.dispatch(ipc.new_message('deny', spec.command, '{}')) or {
+			assert err.msg().contains('capability denied')
+			continue
+		}
+		assert false, 'expected capability denial for ${spec.command}'
+	}
+
+	// Granted end-to-end verification with MockDesktopHost.
+	mut perms := capabilities.new_permission_set()
+	for spec in track_c_command_specs() {
+		perms.grant(capabilities.Capability{
+			window:  'main'
+			command: spec.command
+			scopes:  ['https://app.local']
+		})
+	}
+	mut host := MockDesktopHost{}
+	ads := new_adapters(scoped, mut logger, perms, 'main', 'https://app.local')
+	ads.set_desktop_host(host)
+	mut router := ipc.new_router()
+	ads.register_with_specs(mut router)!
+
+	// Menu
+	assert router.dispatch(ipc.new_message('m1', command_menu_set, json2.encode([
+		DesktopMenuItem{
+			kind:     'submenu'
+			label:    'File'
+			children: [
+				DesktopMenuItem{
+					id:          'save'
+					label:       'Save'
+					accelerator: 'CmdOrCtrl+S'
+				},
+			]
+		},
+	])))! == 'ok'
+	assert router.dispatch(ipc.new_message('m2', command_menu_popup, json2.encode([
+		DesktopMenuItem{
+			id:    'cut'
+			label: 'Cut'
+			role:  'cut'
+		},
+	])))! == 'ok'
+	assert router.dispatch(ipc.new_message('m3', command_menu_set_accelerator, json2.encode({
+		'id':          'save'
+		'accelerator': 'Ctrl+Shift+S'
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('m4', command_menu_set_checked, json2.encode({
+		'id':      json2.Any('save')
+		'checked': json2.Any(true)
+	})))! == 'ok'
+	assert router.dispatch(ipc.new_message('m5', command_menu_set_enabled, json2.encode({
+		'id':      json2.Any('save')
+		'enabled': json2.Any(false)
+	})))! == 'ok'
+
+	// Dialogs + automatic GrantRegistry grant issuance
+	open_res := json2.decode[DesktopDialogPayload](router.dispatch(ipc.new_message('d1',
+		command_dialog_open, json2.encode({
+			'title':    json2.Any('Pick audio')
+			'multiple': json2.Any(true)
+		})))!)!
+	assert open_res.paths.len == 2
+	assert open_res.granted_ids.len == 2
+	mut gr := ads.grants()
+	assert gr.check('/tmp/picked.mp3', .read, 'main')
+	assert !gr.check('/tmp/picked.mp3', .write, 'main')
+
+	save_res := json2.decode[DesktopDialogPayload](router.dispatch(ipc.new_message('d2',
+		command_dialog_save, json2.encode({
+			'title':        json2.Any('Export')
+			'default_name': json2.Any('exported.mp4')
+		})))!)!
+	assert save_res.path == '/tmp/exported.mp4'
+	assert save_res.granted_ids.len == 1
+	assert gr.check('/tmp/exported.mp4', .write, 'main')
+
+	msg_res := json2.decode[DesktopMessagePayload](router.dispatch(ipc.new_message('d3',
+		command_dialog_message, json2.encode({
+			'kind':     'confirm'
+			'buttons':  'yes_no'
+			'title':    'Confirm'
+			'message':  'Proceed?'
+			'ok_label': 'Proceed'
+		})))!)!
+	assert msg_res.confirmed && msg_res.button == 'Proceed'
+
+	// Notifications + File drop
+	notif_res := json2.decode[DesktopNotificationPayload](router.dispatch(ipc.new_message('n1',
+		command_notification_show, json2.encode({
+			'id':    'n-1'
+			'title': 'Done'
+			'body':  'Export complete'
+		})))!)!
+	assert notif_res.id == 'n-1' && notif_res.state == 'submitted'
+
+	dragged := json2.decode[[]string](router.dispatch(ipc.new_message('fd1',
+		command_file_drop_dragged_paths, ''))!)!
+	assert dragged == ['/tmp/dragged-1.png', '/tmp/dragged-2.mp3']
+
+	drop_grants := json2.decode[[]capabilities.DynamicGrant](router.dispatch(ipc.new_message('fd2',
+		command_file_drop_grant_paths, json2.encode({
+			'paths': json2.Any([json2.Any('/tmp/drop-file.png')])
+		})))!)!
+	assert drop_grants.len == 1
+	assert gr.check('/tmp/drop-file.png', .read, 'main')
+
+	// Clipboard
+	assert router.dispatch(ipc.new_message('cb1', command_clipboard_write_text, json2.encode({
+		'text': 'hello vulpi'
+	})))! == 'ok'
+	cb_res := json2.decode[DesktopClipboardTextPayload](router.dispatch(ipc.new_message('cb2',
+		command_clipboard_read_text, ''))!)!
+	assert cb_res.has_text && cb_res.text == 'hello vulpi'
+
+	// Secure Storage
+	assert router.dispatch(ipc.new_message('ss1', command_secure_storage_set, json2.encode({
+		'app_id': 'dev.vulpi.app'
+		'key':    'api_key'
+		'value':  'secret-123'
+	})))! == 'ok'
+	ss_get := json2.decode[DesktopSecretValuePayload](router.dispatch(ipc.new_message('ss2',
+		command_secure_storage_get, json2.encode({
+			'app_id': 'dev.vulpi.app'
+			'key':    'api_key'
+		})))!)!
+	assert ss_get.found && ss_get.value == 'secret-123'
+	assert router.dispatch(ipc.new_message('ss3', command_secure_storage_delete, json2.encode({
+		'app_id': 'dev.vulpi.app'
+		'key':    'api_key'
+	})))! == 'ok'
+	ss_gone := json2.decode[DesktopSecretValuePayload](router.dispatch(ipc.new_message('ss4',
+		command_secure_storage_get, json2.encode({
+			'app_id': 'dev.vulpi.app'
+			'key':    'api_key'
+		})))!)!
+	assert !ss_gone.found
+
+	// Window bounds
+	wb_cap := json2.decode[DesktopWindowBoundsPayload](router.dispatch(ipc.new_message('wb1',
+		command_window_bounds_capture, ''))!)!
+	assert wb_cap.width == 1200 && wb_cap.height == 800
+	assert router.dispatch(ipc.new_message('wb2', command_window_bounds_restore, json2.encode({
+		'window_id':    json2.Any(0)
+		'x':            json2.Any(20)
+		'y':            json2.Any(40)
+		'width':        json2.Any(1000)
+		'height':       json2.Any(700)
+		'has_position': json2.Any(true)
+	})))! == 'ok'
+	wb_cap2 := json2.decode[DesktopWindowBoundsPayload](router.dispatch(ipc.new_message('wb3',
+		command_window_bounds_capture, ''))!)!
+	assert wb_cap2.width == 1000 && wb_cap2.x == 20
 }
 
 fn reg_json_extract_id(raw string) string {
