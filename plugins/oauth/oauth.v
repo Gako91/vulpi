@@ -12,6 +12,7 @@ module oauth
 
 import crypto.rand
 import crypto.sha256
+import crypto.subtle
 import encoding.base64
 import net.urllib
 
@@ -102,7 +103,7 @@ pub mut:
 
 // base64url_no_pad encodes `bytes` using unpadded URL-safe base64 (RFC 7636).
 pub fn base64url_no_pad(bytes []u8) string {
-	return base64.encode(bytes).replace('+', '-').replace('/', '_').trim_right('=')
+	return base64.url_encode(bytes)
 }
 
 // compute_s256_challenge computes the RFC 7636 `S256` PKCE challenge for `verifier`.
@@ -290,14 +291,10 @@ pub fn (mut f OAuthFlow) mark_exchanged() ! {
 
 // constant_time_eq compares two strings in constant time relative to length.
 fn constant_time_eq(a string, b string) bool {
-	if a.len != b.len {
+	if a.len != b.len || a.len == 0 {
 		return false
 	}
-	mut diff := u8(0)
-	for i in 0 .. a.len {
-		diff |= a[i] ^ b[i]
-	}
-	return diff == 0 && a.len > 0
+	return subtle.constant_time_compare(a.bytes(), b.bytes()) == 1
 }
 
 // state_name returns the string label of a `FlowState`.

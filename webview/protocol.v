@@ -5,6 +5,7 @@
 // CORS/security headers, MIME type mapping, SPA fallback, and Content-Security-Policy.
 module webview
 
+import net.http.mime as http_mime
 import net.urllib
 import os
 import sync
@@ -104,12 +105,14 @@ mut:
 	mu        &sync.Mutex = sync.new_mutex()
 	ready     bool
 	error_msg string
+	ready_ch  chan bool = chan bool{}
 }
 
 // new_scheme_gate allocates a new unready `SchemeGate`.
 pub fn new_scheme_gate() &SchemeGate {
 	return &SchemeGate{
-		mu: sync.new_mutex()
+		mu:       sync.new_mutex()
+		ready_ch: chan bool{}
 	}
 }
 
@@ -124,14 +127,21 @@ pub fn (g &SchemeGate) is_ready() bool {
 // set_ready opens the gate so requests on the associated scheme may proceed.
 pub fn (mut g SchemeGate) set_ready() {
 	g.mu.lock()
+	was_ready := g.ready
 	g.ready = true
 	g.error_msg = ''
+	if !was_ready {
+		g.ready_ch.close()
+	}
 	g.mu.unlock()
 }
 
 // set_failed marks the gate failed closed with `reason`.
 pub fn (mut g SchemeGate) set_failed(reason string) {
 	g.mu.lock()
+	if g.ready {
+		g.ready_ch = chan bool{}
+	}
 	g.ready = false
 	g.error_msg = reason
 	g.mu.unlock()
@@ -140,6 +150,9 @@ pub fn (mut g SchemeGate) set_failed(reason string) {
 // reset closes the gate back to the unready state.
 pub fn (mut g SchemeGate) reset() {
 	g.mu.lock()
+	if g.ready {
+		g.ready_ch = chan bool{}
+	}
 	g.ready = false
 	g.error_msg = ''
 	g.mu.unlock()
@@ -147,15 +160,26 @@ pub fn (mut g SchemeGate) reset() {
 
 // wait_ready blocks up to `timeout_ms` waiting for `is_ready()` to become true.
 pub fn (g &SchemeGate) wait_ready(timeout_ms int) bool {
-	deadline := time.now().unix_milli() + i64(if timeout_ms > 0 { timeout_ms } else { 0 })
-	for {
-		if g.is_ready() {
-			return true
+	mut gate := unsafe { g }
+	gate.mu.lock()
+	if gate.ready {
+		gate.mu.unlock()
+		return true
+	}
+	if timeout_ms <= 0 {
+		gate.mu.unlock()
+		return false
+	}
+	ch := gate.ready_ch
+	gate.mu.unlock()
+	timeout := i64(timeout_ms) * time.millisecond
+	select {
+		_ := <-ch {
+			return g.is_ready()
 		}
-		if timeout_ms <= 0 || time.now().unix_milli() >= deadline {
-			return false
+		timeout {
+			return g.is_ready()
 		}
-		time.sleep(5 * time.millisecond)
 	}
 	return false
 }
@@ -987,105 +1011,32 @@ fn has_file_extension(path string) bool {
 
 // mime_type_for_path infers a safe Content-Type header from `path`'s extension.
 pub fn mime_type_for_path(path string) string {
-	lower := path.to_lower()
-	if lower.ends_with('.html') || lower.ends_with('.htm') {
-		return 'text/html; charset=utf-8'
+	ext := os.file_ext(path).trim_left('.').to_lower()
+	match ext {
+		'html', 'htm' { return 'text/html; charset=utf-8' }
+		'js', 'mjs' { return 'application/javascript; charset=utf-8' }
+		'css' { return 'text/css; charset=utf-8' }
+		'json', 'map' { return 'application/json; charset=utf-8' }
+		'ico' { return 'image/x-icon' }
+		'bmp' { return 'image/bmp' }
+		'opus' { return 'audio/opus' }
+		'm4a' { return 'audio/mp4' }
+		'wav' { return 'audio/wav' }
+		'aac' { return 'audio/aac' }
+		'flac' { return 'audio/flac' }
+		'm4v' { return 'video/mp4' }
+		'txt' { return 'text/plain; charset=utf-8' }
+		'csv' { return 'text/csv; charset=utf-8' }
+		'md' { return 'text/markdown; charset=utf-8' }
+		'xml' { return 'application/xml; charset=utf-8' }
+		else {}
 	}
-	if lower.ends_with('.js') || lower.ends_with('.mjs') {
-		return 'application/javascript; charset=utf-8'
+	mt := http_mime.get_mime_type(ext)
+	if mt == '' {
+		return 'application/octet-stream'
 	}
-	if lower.ends_with('.css') {
-		return 'text/css; charset=utf-8'
+	if mt.starts_with('text/') {
+		return '${mt}; charset=utf-8'
 	}
-	if lower.ends_with('.json') || lower.ends_with('.map') {
-		return 'application/json; charset=utf-8'
-	}
-	if lower.ends_with('.svg') {
-		return 'image/svg+xml'
-	}
-	if lower.ends_with('.png') {
-		return 'image/png'
-	}
-	if lower.ends_with('.jpg') || lower.ends_with('.jpeg') {
-		return 'image/jpeg'
-	}
-	if lower.ends_with('.gif') {
-		return 'image/gif'
-	}
-	if lower.ends_with('.webp') {
-		return 'image/webp'
-	}
-	if lower.ends_with('.avif') {
-		return 'image/avif'
-	}
-	if lower.ends_with('.bmp') {
-		return 'image/bmp'
-	}
-	if lower.ends_with('.ico') {
-		return 'image/x-icon'
-	}
-	if lower.ends_with('.woff2') {
-		return 'font/woff2'
-	}
-	if lower.ends_with('.woff') {
-		return 'font/woff'
-	}
-	if lower.ends_with('.ttf') {
-		return 'font/ttf'
-	}
-	if lower.ends_with('.otf') {
-		return 'font/otf'
-	}
-	if lower.ends_with('.mp3') {
-		return 'audio/mpeg'
-	}
-	if lower.ends_with('.wav') {
-		return 'audio/wav'
-	}
-	if lower.ends_with('.ogg') {
-		return 'audio/ogg'
-	}
-	if lower.ends_with('.opus') {
-		return 'audio/opus'
-	}
-	if lower.ends_with('.m4a') {
-		return 'audio/mp4'
-	}
-	if lower.ends_with('.aac') {
-		return 'audio/aac'
-	}
-	if lower.ends_with('.flac') {
-		return 'audio/flac'
-	}
-	if lower.ends_with('.weba') {
-		return 'audio/webm'
-	}
-	if lower.ends_with('.mp4') || lower.ends_with('.m4v') {
-		return 'video/mp4'
-	}
-	if lower.ends_with('.webm') {
-		return 'video/webm'
-	}
-	if lower.ends_with('.ogv') {
-		return 'video/ogg'
-	}
-	if lower.ends_with('.mov') {
-		return 'video/quicktime'
-	}
-	if lower.ends_with('.wasm') {
-		return 'application/wasm'
-	}
-	if lower.ends_with('.txt') {
-		return 'text/plain; charset=utf-8'
-	}
-	if lower.ends_with('.csv') {
-		return 'text/csv; charset=utf-8'
-	}
-	if lower.ends_with('.md') {
-		return 'text/markdown; charset=utf-8'
-	}
-	if lower.ends_with('.xml') {
-		return 'application/xml; charset=utf-8'
-	}
-	return 'application/octet-stream'
+	return mt
 }

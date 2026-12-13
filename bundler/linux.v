@@ -3,6 +3,7 @@
 // (.spec + rpmbuild), and deterministic portable `.tar.gz` archives.
 module bundler
 
+import compress.gzip
 import os
 
 // default_deterministic_epoch is used for reproducible archive timestamps
@@ -422,13 +423,127 @@ pub fn (c PackageConfig) effective_epoch() i64 {
 	return default_deterministic_epoch
 }
 
+// TarArchiveEntry represents one deterministic POSIX ustar entry.
+struct TarArchiveEntry {
+	archive_path string
+	src_path     string
+	is_dir       bool
+	mode         u32
+	size         u64
+}
+
+fn tar_write_octal(mut hdr []u8, offset int, width int, val u64) {
+	// Format `width - 1` zero-padded octal digits followed by NUL.
+	digits := width - 1
+	mut v := val
+	for i := digits - 1; i >= 0; i-- {
+		hdr[offset + i] = u8(`0` + (v & 7))
+		v >>= 3
+	}
+	hdr[offset + digits] = 0
+}
+
+fn tar_write_str(mut hdr []u8, offset int, max_len int, s string) {
+	n := if s.len < max_len { s.len } else { max_len }
+	for i in 0 .. n {
+		hdr[offset + i] = s[i]
+	}
+}
+
+fn tar_split_ustar_path(path string) !(string, string) {
+	if path.len <= 100 {
+		return '', path
+	}
+	if path.len > 256 {
+		return error('tar entry path exceeds POSIX ustar 256-byte limit: "${path}"')
+	}
+	mut split_at := -1
+	for i := 0; i < path.len; i++ {
+		if path[i] == `/` && i > 0 && i <= 155 && (path.len - i - 1) <= 100 {
+			split_at = i
+		}
+	}
+	if split_at < 0 {
+		return error('tar entry path cannot be split into ustar prefix+name: "${path}"')
+	}
+	return path[..split_at], path[split_at + 1..]
+}
+
+fn append_ustar_header(mut out []u8, entry TarArchiveEntry, epoch i64) ! {
+	prefix, name := tar_split_ustar_path(entry.archive_path)!
+	mut hdr := []u8{len: 512, init: 0}
+	tar_write_str(mut hdr, 0, 100, name)
+	tar_write_octal(mut hdr, 100, 8, u64(entry.mode))
+	tar_write_octal(mut hdr, 108, 8, 0)
+	tar_write_octal(mut hdr, 116, 8, 0)
+	tar_write_octal(mut hdr, 124, 12, if entry.is_dir { u64(0) } else { entry.size })
+	tar_write_octal(mut hdr, 136, 12, if epoch > 0 { u64(epoch) } else { u64(0) })
+	for i in 148 .. 156 {
+		hdr[i] = ` `
+	}
+	hdr[156] = if entry.is_dir { u8(`5`) } else { u8(`0`) }
+	tar_write_str(mut hdr, 257, 6, 'ustar')
+	hdr[262] = 0
+	hdr[263] = `0`
+	hdr[264] = `0`
+	tar_write_str(mut hdr, 265, 32, 'root')
+	tar_write_str(mut hdr, 297, 32, 'root')
+	tar_write_octal(mut hdr, 329, 8, 0)
+	tar_write_octal(mut hdr, 337, 8, 0)
+	if prefix != '' {
+		tar_write_str(mut hdr, 345, 155, prefix)
+	}
+	mut sum := u64(0)
+	for b in hdr {
+		sum += u64(b)
+	}
+	tar_write_octal(mut hdr, 148, 7, sum)
+	hdr[155] = ` `
+	out << hdr
+}
+
+fn collect_tar_entries(abs_dir string, arc_prefix string, mut entries []TarArchiveEntry) ! {
+	entries << TarArchiveEntry{
+		archive_path: '${arc_prefix}/'
+		src_path:     abs_dir
+		is_dir:       true
+		mode:         0o755
+		size:         0
+	}
+	mut children := os.ls(abs_dir)!
+	children.sort()
+	for child in children {
+		full := os.join_path(abs_dir, child)
+		arc := '${arc_prefix}/${child}'
+		if os.is_dir(full) {
+			collect_tar_entries(full, arc, mut entries)!
+		} else if os.is_file(full) {
+			mut mode := u32(0o644)
+			$if !windows {
+				if os.is_executable(full) {
+					mode = u32(0o755)
+				}
+			} $else {
+				if arc.contains('/bin/') {
+					mode = u32(0o755)
+				}
+			}
+			entries << TarArchiveEntry{
+				archive_path: arc
+				src_path:     full
+				is_dir:       false
+				mode:         mode
+				size:         os.file_size(full)
+			}
+		}
+	}
+}
+
 // build_tar_gz materializes a deterministic bundle and packages it as a
-// reproducible `.tar.gz` archive inside `out_dir`.
+// reproducible pure-V `.tar.gz` archive inside `out_dir` without spawning
+// an external `tar` binary or mutating process working directory.
 pub fn (c PackageConfig) build_tar_gz(source_dir string, out_dir string) !string {
 	c.validate()!
-	tar_bin := os.find_abs_path_of_executable('tar') or {
-		return error('tar executable not found on PATH; cannot build .tar.gz')
-	}
 	stage_root := os.join_path(out_dir, 'tar-stage')
 	bundle_dir := os.join_path(stage_root, c.name)
 	if os.exists(stage_root) {
@@ -446,26 +561,49 @@ pub fn (c PackageConfig) build_tar_gz(source_dir string, out_dir string) !string
 	if os.exists(archive_path) {
 		os.rm(archive_path)!
 	}
+
+	mut entries := []TarArchiveEntry{}
+	collect_tar_entries(bundle_dir, c.name, mut entries)!
+	entries.sort(a.archive_path < b.archive_path)
+
 	epoch := c.effective_epoch()
-	prev_dir := os.getwd()
-	os.chdir(abs_out_dir)!
-	defer {
-		os.chdir(prev_dir) or {}
-	}
-	mut res := os.exec([tar_bin, '--sort=name', '--mtime=@${epoch}', '--owner=0', '--group=0',
-		'--numeric-owner', '-czf', file_name, '-C', 'tar-stage', c.name])
-	if res.exit_code != 0 {
-		// BSD/macOS/Windows tar fallback without GNU-specific flags
-		res = os.exec([tar_bin, '-czf', file_name, '-C', 'tar-stage', c.name])
-	}
-	if res.exit_code != 0 {
-		if os.exists(archive_path) {
-			os.rm(archive_path) or {}
+	mut tar_buf := []u8{}
+	mut chunk_buf := []u8{len: 65536}
+	for entry in entries {
+		append_ustar_header(mut tar_buf, entry, epoch)!
+		if entry.is_dir || entry.size == 0 {
+			continue
 		}
-		return error('tar -czf failed (exit ${res.exit_code}): ${res.output.trim_space()}')
+		mut f := os.open(entry.src_path)!
+		mut copied := u64(0)
+		for {
+			n := f.read(mut chunk_buf) or { break }
+			if n <= 0 {
+				break
+			}
+			tar_buf << chunk_buf[..n]
+			copied += u64(n)
+		}
+		f.close()
+		if copied != entry.size {
+			return error('tar entry "${entry.src_path}" size changed while archiving')
+		}
+		rem := int(copied % 512)
+		if rem != 0 {
+			pad := 512 - rem
+			for _ in 0 .. pad {
+				tar_buf << 0
+			}
+		}
 	}
+	// Two 512-byte zero blocks terminate a POSIX tar archive.
+	for _ in 0 .. 1024 {
+		tar_buf << 0
+	}
+	gz_bytes := gzip.compress(tar_buf)!
+	os.write_file_array(archive_path, gz_bytes)!
 	if !os.is_file(archive_path) || os.file_size(archive_path) == 0 {
-		return error('tar -czf produced an empty archive at ${archive_path}')
+		return error('tar.gz builder produced an empty archive at ${archive_path}')
 	}
 	return archive_path
 }

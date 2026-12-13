@@ -4,8 +4,8 @@
 module ipc
 
 import encoding.base64
+import json2
 import sync
-import x.json2
 
 // command_ipc_bin is the IPC command used to transfer binary chunks.
 pub const command_ipc_bin = 'ipc.bin'

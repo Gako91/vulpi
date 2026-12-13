@@ -146,6 +146,25 @@ pub fn pending_dispatch_count() int {
 	return st.tasks.len
 }
 
+// flush_pending_dispatches executes queued `dispatch_main` tasks on the UI
+// main thread and returns the number of executed tasks (primarily for tests).
+pub fn flush_pending_dispatches() int {
+	if !is_main_thread() {
+		return 0
+	}
+	mut st := unsafe { g_dispatcher }
+	st.mu.lock()
+	mut ids := st.tasks.keys()
+	st.mu.unlock()
+	ids.sort()
+	mut ran := 0
+	for id in ids {
+		run_dispatched_task(id)
+		ran++
+	}
+	return ran
+}
+
 // dispatch_main schedules `cb` to run asynchronously on the GUI main thread
 // (`g_idle_add` on Linux, `dispatch_async_f(dispatch_get_main_queue())` on
 // Darwin, `PostMessageW` on Windows). Returns `InvalidConfigError` if `cb` is nil.

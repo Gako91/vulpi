@@ -5,9 +5,9 @@
 // dependencies into `vulpi.plugins.adapters`.
 module adapters
 
+import json2
 import vulpi.capabilities
 import vulpi.ipc
-import x.json2
 
 // command_menu_set is the capability and IPC command name for installing an application menu.
 pub const command_menu_set = 'menu.set'

@@ -3,8 +3,10 @@
 // Never assumes `~/.vmodules/vulpi` is writable.
 module main
 
+import compress.szip
 import crypto.sha256
 import encoding.hex
+import net.http as nethttp
 import os
 
 // webview2_sdk_version is the pinned Microsoft.Web.WebView2 NuGet version.
@@ -128,6 +130,14 @@ pub fn compile_windows_shim_command(shim_cpp string, include_dir string, shim_ou
 	return ['g++', '-std=c++17', '-c', shim_cpp, '-o', shim_out, '-I', include_dir]
 }
 
+@[heap]
+struct Webview2DownloadState {
+mut:
+	file   os.File
+	hasher &sha256.Digest = sha256.new()
+	err    string
+}
+
 // ensure_windows_webview2_sdk ensures the SHA-256-verified WebView2 SDK
 // headers and `WebView2Loader.dll` are cached under `cache_dir` on Windows.
 pub fn ensure_windows_webview2_sdk(cache_dir string, vulpi_root string) !WebView2CachePaths {
@@ -140,26 +150,68 @@ pub fn ensure_windows_webview2_sdk(cache_dir string, vulpi_root string) !WebView
 	}
 	os.mkdir_all(cache_dir)!
 	nupkg := os.join_path(cache_dir, 'microsoft.web.webview2.${webview2_sdk_version}.nupkg')
-	zip_path := os.join_path(cache_dir, 'microsoft.web.webview2.${webview2_sdk_version}.zip')
-	ps := os.find_abs_path_of_executable('powershell') or {
-		return error('powershell not found on PATH; cannot fetch WebView2 SDK')
+	if os.exists(nupkg) {
+		os.rm(nupkg) or {}
 	}
-	dl_res := os.exec([ps, '-NoProfile', '-NonInteractive', '-Command',
-		"Invoke-WebRequest '${webview2_nuget_url}' -OutFile '${nupkg}'"])
-	if dl_res.exit_code != 0 {
-		return error('failed downloading WebView2 SDK: ${dl_res.output.trim_space()}')
+	mut dl := &Webview2DownloadState{
+		file: os.create(nupkg)!
 	}
-	data := os.read_bytes(nupkg)!
-	actual := hex.encode(sha256.sum(data))
+	resp := nethttp.fetch(
+		url:                          webview2_nuget_url
+		method:                       .get
+		user_agent:                   'vulpi-cli/1.0'
+		validate:                     true
+		allow_redirect:               true
+		max_retries:                  2
+		stop_copying_limit:           1
+		max_total_decompressed_bytes: 0
+		on_redirect:                  fn (_req &nethttp.Request, nredirects int, new_url string) ! {
+			if nredirects > 5 {
+				return error('too many redirects fetching WebView2 SDK')
+			}
+			if !new_url.starts_with('https://') {
+				return error('insecure redirect fetching WebView2 SDK: ${new_url}')
+			}
+		}
+		on_progress_body:             fn [mut dl] (_req &nethttp.Request, chunk []u8, _so_far u64, _total u64, status int) ! {
+			if status >= 300 && status < 400 {
+				return
+			}
+			if status >= 400 {
+				dl.err = 'WebView2 SDK download returned HTTP ${status}'
+				return error(dl.err)
+			}
+			if chunk.len > 0 {
+				dl.file.write(chunk) or {
+					dl.err = 'failed writing WebView2 nupkg: ${err.msg()}'
+					return error(dl.err)
+				}
+				dl.hasher.write(chunk) or {
+					dl.err = 'failed hashing WebView2 nupkg: ${err.msg()}'
+					return error(dl.err)
+				}
+			}
+		}
+	) or {
+		dl.file.close()
+		os.rm(nupkg) or {}
+		if dl.err != '' {
+			return error(dl.err)
+		}
+		return error('failed downloading WebView2 SDK: ${err.msg()}')
+	}
+	dl.file.close()
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		os.rm(nupkg) or {}
+		return error('failed downloading WebView2 SDK: HTTP ${resp.status_code}')
+	}
+	actual := hex.encode(dl.hasher.sum([]u8{}))
 	if actual != webview2_nupkg_sha256 {
 		os.rm(nupkg) or {}
 		return error('WebView2 nupkg SHA-256 mismatch: got ${actual}, want ${webview2_nupkg_sha256}')
 	}
-	os.cp(nupkg, zip_path)!
-	ex_res := os.exec([ps, '-NoProfile', '-NonInteractive', '-Command',
-		"Expand-Archive '${zip_path}' -DestinationPath '${cache_dir}' -Force"])
-	if ex_res.exit_code != 0 {
-		return error('failed extracting WebView2 SDK: ${ex_res.output.trim_space()}')
+	szip.extract_zip_to_dir(nupkg, cache_dir) or {
+		return error('failed extracting WebView2 SDK: ${err.msg()}')
 	}
 	resolved := inspect_webview2_cache(cache_dir, vulpi_root)
 	if !os.is_file(os.join_path(resolved.include_dir, 'WebView2.h'))

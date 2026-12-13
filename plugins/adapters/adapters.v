@@ -13,6 +13,7 @@
 // valid JSON.
 module adapters
 
+import json2
 import os
 import sync
 import time
@@ -32,7 +33,6 @@ import vulpi.plugins.power
 import vulpi.plugins.printing
 import vulpi.plugins.process_info
 import vulpi.plugins.storage
-import x.json2
 
 // command_fs_read is the capability and IPC command name for reading a file.
 pub const command_fs_read = 'fs.read'

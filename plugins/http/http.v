@@ -20,6 +20,8 @@ import encoding.base64
 import net
 import net.http as net_http
 import net.urllib
+import strconv
+import strings
 import time
 
 // default_max_bytes is the default response body size cap: 1 MiB.
@@ -748,20 +750,8 @@ fn strconv_parse_hex16(s string) ?u16 {
 	if s.len == 0 || s.len > 4 {
 		return none
 	}
-	mut val := u16(0)
-	for ch in s {
-		val <<= 4
-		if ch >= `0` && ch <= `9` {
-			val |= u16(ch - `0`)
-		} else if ch >= `a` && ch <= `f` {
-			val |= u16(ch - `a` + 10)
-		} else if ch >= `A` && ch <= `F` {
-			val |= u16(ch - `A` + 10)
-		} else {
-			return none
-		}
-	}
-	return val
+	v := strconv.parse_uint(s, 16, 16) or { return none }
+	return u16(v)
 }
 
 fn is_forbidden_metadata_hostname(lower string) bool {
@@ -784,14 +774,15 @@ fn is_sensitive_header(k string) bool {
 
 fn redact_kv_pattern(src string, needle string) string {
 	lower := src.to_lower()
-	mut out := ''
+	mut out := strings.new_builder(src.len)
 	mut pos := 0
 	for pos < src.len {
 		idx := lower.index_after(needle, pos) or {
-			out += src[pos..]
+			out.write_string(src[pos..])
 			break
 		}
-		out += src[pos..idx + needle.len] + '[REDACTED]'
+		out.write_string(src[pos..idx + needle.len])
+		out.write_string('[REDACTED]')
 		mut end := idx + needle.len
 		for end < src.len {
 			ch := src[end]
@@ -803,18 +794,19 @@ fn redact_kv_pattern(src string, needle string) string {
 		}
 		pos = end
 	}
-	return out
+	return out.str()
 }
 
 fn redact_bearer_prefix(src string, prefix string) string {
-	mut out := ''
+	mut out := strings.new_builder(src.len)
 	mut pos := 0
 	for pos < src.len {
 		idx := src.index_after(prefix, pos) or {
-			out += src[pos..]
+			out.write_string(src[pos..])
 			break
 		}
-		out += src[pos..idx + prefix.len] + '[REDACTED]'
+		out.write_string(src[pos..idx + prefix.len])
+		out.write_string('[REDACTED]')
 		mut end := idx + prefix.len
 		for end < src.len {
 			ch := src[end]
@@ -826,7 +818,7 @@ fn redact_bearer_prefix(src string, prefix string) string {
 		}
 		pos = end
 	}
-	return out
+	return out.str()
 }
 
 // encode_request_body encodes `body_v2` (falling back to `legacy_body`),

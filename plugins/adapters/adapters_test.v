@@ -1,6 +1,7 @@
 module adapters
 
 import encoding.base64
+import json2
 import net
 import os
 import vulpi.capabilities
@@ -16,7 +17,6 @@ import vulpi.plugins.osinfo
 import vulpi.plugins.printing
 import vulpi.plugins.process_info
 import vulpi.plugins.sidecar
-import x.json2
 
 // make_test_root returns a unique temporary root and ensures it is empty.
 fn make_test_root(name string) string {

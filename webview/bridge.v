@@ -9,7 +9,7 @@
 // callback in webview_linux.v is a thin adapter over these functions.
 module webview
 
-import x.json2
+import json2
 import vulpi.capabilities
 import vulpi.ipc
 

@@ -1,6 +1,7 @@
 module main
 
 import os
+import strings
 
 // Check is one doctor check result.
 pub struct Check {
@@ -17,18 +18,18 @@ pub:
 
 // json_escape escapes a string for inclusion in a JSON string value.
 pub fn json_escape(s string) string {
-	mut out := ''
+	mut out := strings.new_builder(s.len)
 	for c in s.runes() {
 		match c {
-			`"` { out += '\\"' }
-			`\\` { out += '\\\\' }
-			`\n` { out += '\\n' }
-			`\r` { out += '\\r' }
-			`\t` { out += '\\t' }
-			else { out += c.str() }
+			`"` { out.write_string('\\"') }
+			`\\` { out.write_string('\\\\') }
+			`\n` { out.write_string('\\n') }
+			`\r` { out.write_string('\\r') }
+			`\t` { out.write_string('\\t') }
+			else { out.write_string(c.str()) }
 		}
 	}
-	return out
+	return out.str()
 }
 
 // run_command runs a command through os.exec and returns its first line.

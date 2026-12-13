@@ -1,8 +1,8 @@
 module main
 
+import json2
 import os
 import vulpi.bundler
-import x.json2
 
 fn schema_props_keys(schema_raw string) []string {
 	doc := json2.decode[json2.Any](schema_raw) or { return []string{} }

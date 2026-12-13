@@ -4,10 +4,10 @@
 // file drops, HTTP downloads, and scoped filesystem access.
 module capabilities
 
+import json2
 import os
 import sync
 import time
-import x.json2
 
 // GrantMode enumerates the access modes permitted by a `DynamicGrant`.
 pub enum GrantMode {

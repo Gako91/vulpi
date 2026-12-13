@@ -4,8 +4,8 @@
 // navigation policies into `PermissionSet` with fail-closed validation.
 module capabilities
 
+import json2
 import net.urllib
-import x.json2
 
 // max_manifest_bytes caps the raw JSON manifest size: 1 MiB.
 pub const max_manifest_bytes = 1024 * 1024

@@ -1,6 +1,7 @@
 module adapters
 
 import encoding.base64
+import json2
 import os
 import time
 import vulpi.capabilities
@@ -11,7 +12,6 @@ import vulpi.plugins.http
 import vulpi.plugins.idle
 import vulpi.plugins.opener
 import vulpi.plugins.paths
-import x.json2
 
 // command_grant_check is the IPC command for verifying dynamic path grants.
 pub const command_grant_check = 'grant.check'

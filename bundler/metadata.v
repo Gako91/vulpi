@@ -4,16 +4,27 @@ module bundler
 
 import crypto.sha256
 import encoding.hex
+import json2
 import os
-import x.json2
 
-// compute_sha256_file computes the lowercase hex SHA-256 digest of `path`.
+// compute_sha256_file computes the lowercase hex SHA-256 digest of `path`
+// using bounded 64 KiB streaming reads.
 pub fn compute_sha256_file(path string) !string {
 	if !os.is_file(path) {
 		return error('bundler.metadata: file not found: ${path}')
 	}
-	data := os.read_bytes(path)!
-	return hex.encode(sha256.sum(data))
+	mut f := os.open(path)!
+	defer { f.close() }
+	mut hasher := sha256.new()
+	mut buf := []u8{len: 65536}
+	for {
+		n := f.read(mut buf) or { break }
+		if n <= 0 {
+			break
+		}
+		hasher.write(buf[..n])!
+	}
+	return hex.encode(hasher.sum([]u8{}))
 }
 
 // generate_sha256sums computes deterministic `SHA256SUMS` lines sorted by

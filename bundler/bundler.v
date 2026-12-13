@@ -8,7 +8,9 @@
 // builder on Linux when it is present.
 module bundler
 
+import encoding.xml
 import os
+import semver
 
 // PackageConfig describes an application package to bundle.
 pub struct PackageConfig {
@@ -701,12 +703,7 @@ fn macos_display_name(name string) string {
 
 // xml_escape escapes a value for use in XML text content.
 fn xml_escape(value string) string {
-	mut escaped := value.replace('&', '&amp;')
-	escaped = escaped.replace('<', '&lt;')
-	escaped = escaped.replace('>', '&gt;')
-	escaped = escaped.replace('"', '&quot;')
-	escaped = escaped.replace("'", '&apos;')
-	return escaped
+	return xml.escape_text(value)
 }
 
 // windows_exe_name returns the Windows executable file name for
@@ -818,7 +815,9 @@ fn icon_name(icon string) string {
 
 // is_semver reports whether `version` is semver-ish.
 fn is_semver(version string) bool {
-	parse_core(version) or { return false }
+	if version == '' || version.contains(' ') {
+		return false
+	}
 	mut core := version
 	if plus := core.index('+') {
 		if !is_dot_parts(core[plus + 1..]) {
@@ -830,36 +829,29 @@ fn is_semver(version string) bool {
 		if !is_dot_parts(core[dash + 1..]) {
 			return false
 		}
-	}
-	return true
-}
-
-// parse_core returns the numeric components of a semver-ish version.
-fn parse_core(version string) ?[]int {
-	mut core := version
-	if plus := core.index('+') {
-		core = core[..plus]
-	}
-	if dash := core.index('-') {
 		core = core[..dash]
 	}
 	parts := core.split('.')
 	if parts.len != 3 {
-		return none
+		return false
 	}
-	mut numbers := []int{cap: 3}
 	for part in parts {
 		if part == '' {
-			return none
+			return false
 		}
 		for ch in part {
 			if ch < `0` || ch > `9` {
-				return none
+				return false
 			}
 		}
-		numbers << part.int()
 	}
-	return numbers
+	return semver.is_valid(version)
+}
+
+// parse_core returns the numeric components of a semver-ish version via `vlib/semver`.
+fn parse_core(version string) ?[]int {
+	sv := semver.from(version) or { return none }
+	return [sv.major, sv.minor, sv.patch]
 }
 
 // is_dot_parts reports whether `value` is a non-empty dot-separated

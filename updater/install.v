@@ -5,9 +5,9 @@ module updater
 
 import crypto.sha256
 import encoding.hex
+import json2
 import os
 import time
-import x.json2
 
 // rollback_marker_file is the crash-recovery marker file name inside `state_dir`.
 pub const rollback_marker_file = 'rollback.json'
@@ -100,20 +100,45 @@ pub fn stage_update(artifact_path string, staging_dir string, version string, ex
 			is_bundle:     true
 		}
 	}
-	data := os.read_bytes(artifact_path)!
-	if !verify_hash(data, expected_sha256) {
-		actual := hex.encode(sha256.sum(data))
+	want_hash := expected_sha256.trim_space().to_lower()
+	staged_file := os.join_path(staging_dir, os.base(artifact_path))
+	if os.exists(staged_file) {
+		os.rm(staged_file)!
+	}
+	mut src := os.open(artifact_path)!
+	defer { src.close() }
+	mut dst := os.create(staged_file)!
+	mut hasher := sha256.new()
+	mut buf := []u8{len: 65536}
+	for {
+		n := src.read(mut buf) or { break }
+		if n <= 0 {
+			break
+		}
+		dst.write(buf[..n]) or {
+			dst.close()
+			os.rm(staged_file) or {}
+			return err
+		}
+		hasher.write(buf[..n]) or {
+			dst.close()
+			os.rm(staged_file) or {}
+			return err
+		}
+	}
+	dst.close()
+	actual := hex.encode(hasher.sum([]u8{}))
+	if want_hash == '' || actual != want_hash {
+		os.rm(staged_file) or {}
 		return error('updater.install: staged artifact sha256 mismatch (got ${actual}, want ${expected_sha256})')
 	}
-	staged_file := os.join_path(staging_dir, os.base(artifact_path))
-	os.write_file_array(staged_file, data)!
 	$if !windows {
 		os.chmod(staged_file, 0o755) or {}
 	}
 	return StagedUpdate{
 		artifact_path: staged_file
 		version:       version
-		sha256:        expected_sha256.trim_space().to_lower()
+		sha256:        want_hash
 		is_bundle:     false
 	}
 }

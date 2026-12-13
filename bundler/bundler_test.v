@@ -1,5 +1,7 @@
 module bundler
 
+import archive.tar
+import compress.gzip
 import os
 
 // valid_config returns a well-formed package configuration.
@@ -883,7 +885,41 @@ fn test_appimage_materialize_and_rpm_staging_and_tar_gz() {
 	tgz := cfg.build_tar_gz(src, tar_out)!
 	assert os.is_file(tgz)
 	assert os.file_size(tgz) > 0
+
+	// Verify pure-V deterministic .tar.gz decompresses and untars cleanly.
+	raw_tar := gzip.decompress(os.read_bytes(tgz)!)!
+	mut reader := &TestTarCapture{}
+	mut untar := tar.new_untar(reader)
+	untar.read_all_blocks(raw_tar)!
+	assert 'my-app/bin/my-app' in reader.files
+	assert reader.files['my-app/bin/my-app'] == 'bin-data'
+	assert 'my-app/share/my-app/dist/index.html' in reader.files
+	assert reader.files['my-app/share/my-app/dist/index.html'] == '<h1>Hi</h1>'
 }
+
+struct TestTarCapture {
+mut:
+	dirs  []string
+	files map[string]string
+	cur   []u8
+}
+
+fn (mut r TestTarCapture) dir_block(mut read tar.Read, _size u64) {
+	r.dirs << read.get_path()
+}
+
+fn (mut r TestTarCapture) file_block(mut _read tar.Read, _size u64) {
+	r.cur = []u8{}
+}
+
+fn (mut r TestTarCapture) data_block(mut read tar.Read, data []u8, pending int) {
+	r.cur << data
+	if pending == 0 {
+		r.files[read.get_path()] = r.cur.bytestr()
+	}
+}
+
+fn (mut _r TestTarCapture) other_block(mut _read tar.Read, _details string) {}
 
 fn test_macos_entitlements_and_windows_dpi_nsis_wix_and_sbom() {
 	root := os.join_path(os.temp_dir(), 'vulpi-bundler-cross-meta')

@@ -9,9 +9,54 @@ import time
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.adapters
+import vulpi.plugins.confinement
 import vulpi.webview
 import vulpi.window
-import x.json2
+import json2
+
+@[heap]
+struct UiCallResult[T] {
+mut:
+	val T
+	err string
+	ok  bool
+}
+
+@[heap]
+struct ViewCloseBox {
+mut:
+	view webview.WebView
+}
+
+fn call_on_main_thread[T](op fn () !T) !T {
+	if webview.is_main_thread() {
+		return op()
+	}
+	ch := chan &UiCallResult[T]{cap: 1}
+	webview.dispatch_main(fn [op, ch] [T]() {
+		mut box := &UiCallResult[T]{}
+		if res := op() {
+			box.val = res
+			box.ok = true
+		} else {
+			box.err = err.msg()
+			box.ok = false
+		}
+		ch <- box
+	})!
+	got := <-ch
+	if !got.ok {
+		return error(got.err)
+	}
+	return got.val
+}
+
+fn run_on_main_thread(op fn () !) ! {
+	_ = call_on_main_thread[bool](fn [op] () !bool {
+		op()!
+		return true
+	})!
+}
 
 // WebviewBackendConfig configures a `WebviewBackend` runtime host.
 pub struct WebviewBackendConfig {
@@ -316,7 +361,16 @@ pub fn (mut b WebviewBackend) destroy_window(id int) ! {
 	if !win.is_closed() {
 		win.close() or {}
 	}
-	webview.close_view(mut view)!
+	if webview.is_main_thread() {
+		webview.close_view(mut view)!
+	} else {
+		mut box := &ViewCloseBox{
+			view: view
+		}
+		run_on_main_thread(fn [mut box] () ! {
+			webview.close_view(mut box.view)!
+		})!
+	}
 	if no_more {
 		if b.queue != unsafe { nil } {
 			b.queue.close()
@@ -475,7 +529,9 @@ fn (mut b WebviewBackend) get_view(window_id int) !(int, webview.WebView) {
 // show_window shows `window_id` (`0` = primary) and updates window state.
 pub fn (mut b WebviewBackend) show_window(window_id int) ! {
 	id, view := b.get_view(window_id)!
-	webview.show_view(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.show_view(view)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		if !win.is_visible() && !win.is_closed() {
@@ -489,7 +545,9 @@ pub fn (mut b WebviewBackend) show_window(window_id int) ! {
 // hide_window hides `window_id` (`0` = primary) and updates window state.
 pub fn (mut b WebviewBackend) hide_window(window_id int) ! {
 	id, view := b.get_view(window_id)!
-	webview.hide_view(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.hide_view(view)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		if win.is_visible() {
@@ -503,7 +561,9 @@ pub fn (mut b WebviewBackend) hide_window(window_id int) ! {
 // focus_window focuses `window_id` (`0` = primary) and updates window state.
 pub fn (mut b WebviewBackend) focus_window(window_id int) ! {
 	id, view := b.get_view(window_id)!
-	webview.focus_view(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.focus_view(view)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		win.focus() or {}
@@ -515,13 +575,17 @@ pub fn (mut b WebviewBackend) focus_window(window_id int) ! {
 // is_window_focused reports whether `window_id` currently has focus.
 pub fn (mut b WebviewBackend) is_window_focused(window_id int) !bool {
 	_, view := b.get_view(window_id)!
-	return webview.is_view_focused(view)
+	return call_on_main_thread[bool](fn [view] () !bool {
+		return webview.is_view_focused(view)
+	})
 }
 
 // set_window_size resizes `window_id` in logical or physical coordinates.
 pub fn (mut b WebviewBackend) set_window_size(window_id int, w int, h int, logical bool) ! {
 	id, view := b.get_view(window_id)!
-	webview.set_view_size(view, w, h, logical)!
+	run_on_main_thread(fn [view, w, h, logical] () ! {
+		webview.set_view_size(view, w, h, logical)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		win.resize(w, h) or {}
@@ -533,13 +597,17 @@ pub fn (mut b WebviewBackend) set_window_size(window_id int, w int, h int, logic
 // set_window_position moves `window_id` in logical or physical coordinates.
 pub fn (mut b WebviewBackend) set_window_position(window_id int, x int, y int, logical bool) ! {
 	_, view := b.get_view(window_id)!
-	webview.set_view_position(view, x, y, logical)!
+	run_on_main_thread(fn [view, x, y, logical] () ! {
+		webview.set_view_position(view, x, y, logical)!
+	})!
 }
 
 // maximize_window maximizes `window_id` and updates window state.
 pub fn (mut b WebviewBackend) maximize_window(window_id int) ! {
 	id, view := b.get_view(window_id)!
-	webview.maximize_view(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.maximize_view(view)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		win.maximize() or {}
@@ -551,7 +619,9 @@ pub fn (mut b WebviewBackend) maximize_window(window_id int) ! {
 // unmaximize_window restores `window_id` from maximized state.
 pub fn (mut b WebviewBackend) unmaximize_window(window_id int) ! {
 	id, view := b.get_view(window_id)!
-	webview.unmaximize_view(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.unmaximize_view(view)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		win.restore() or {}
@@ -563,7 +633,9 @@ pub fn (mut b WebviewBackend) unmaximize_window(window_id int) ! {
 // minimize_window minimizes `window_id` and updates window state.
 pub fn (mut b WebviewBackend) minimize_window(window_id int) ! {
 	id, view := b.get_view(window_id)!
-	webview.minimize_view(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.minimize_view(view)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		win.minimize() or {}
@@ -575,25 +647,33 @@ pub fn (mut b WebviewBackend) minimize_window(window_id int) ! {
 // is_window_maximized reports whether `window_id` is maximized.
 pub fn (mut b WebviewBackend) is_window_maximized(window_id int) !bool {
 	_, view := b.get_view(window_id)!
-	return webview.is_view_maximized(view)
+	return call_on_main_thread[bool](fn [view] () !bool {
+		return webview.is_view_maximized(view)
+	})
 }
 
 // is_window_minimized reports whether `window_id` is minimized.
 pub fn (mut b WebviewBackend) is_window_minimized(window_id int) !bool {
 	_, view := b.get_view(window_id)!
-	return webview.is_view_minimized(view)
+	return call_on_main_thread[bool](fn [view] () !bool {
+		return webview.is_view_minimized(view)
+	})
 }
 
 // is_window_fullscreen reports whether `window_id` is fullscreen.
 pub fn (mut b WebviewBackend) is_window_fullscreen(window_id int) !bool {
 	_, view := b.get_view(window_id)!
-	return webview.is_view_fullscreen(view)
+	return call_on_main_thread[bool](fn [view] () !bool {
+		return webview.is_view_fullscreen(view)
+	})
 }
 
 // set_window_fullscreen toggles fullscreen on `window_id`.
 pub fn (mut b WebviewBackend) set_window_fullscreen(window_id int, enabled bool) ! {
 	id, view := b.get_view(window_id)!
-	webview.set_view_fullscreen(view, enabled)!
+	run_on_main_thread(fn [view, enabled] () ! {
+		webview.set_view_fullscreen(view, enabled)!
+	})!
 	b.mu.lock()
 	if mut win := b.windows[id] {
 		win.set_fullscreen(enabled) or {}
@@ -605,43 +685,57 @@ pub fn (mut b WebviewBackend) set_window_fullscreen(window_id int, enabled bool)
 // window_inner_size returns `window_id`'s viewport size in physical pixels.
 pub fn (mut b WebviewBackend) window_inner_size(window_id int) !webview.WindowSize {
 	_, view := b.get_view(window_id)!
-	return webview.view_inner_size(view)
+	return call_on_main_thread[webview.WindowSize](fn [view] () !webview.WindowSize {
+		return webview.view_inner_size(view)
+	})
 }
 
 // window_outer_size returns `window_id`'s outer frame size in physical pixels.
 pub fn (mut b WebviewBackend) window_outer_size(window_id int) !webview.WindowSize {
 	_, view := b.get_view(window_id)!
-	return webview.view_outer_size(view)
+	return call_on_main_thread[webview.WindowSize](fn [view] () !webview.WindowSize {
+		return webview.view_outer_size(view)
+	})
 }
 
 // window_outer_position returns `window_id`'s outer position in physical pixels.
 pub fn (mut b WebviewBackend) window_outer_position(window_id int) !webview.WindowPosition {
 	_, view := b.get_view(window_id)!
-	return webview.view_outer_position(view)
+	return call_on_main_thread[webview.WindowPosition](fn [view] () !webview.WindowPosition {
+		return webview.view_outer_position(view)
+	})
 }
 
 // window_scale_factor returns `window_id`'s DPI scale factor.
 pub fn (mut b WebviewBackend) window_scale_factor(window_id int) !f64 {
 	_, view := b.get_view(window_id)!
-	return webview.view_scale_factor(view)
+	return call_on_main_thread[f64](fn [view] () !f64 {
+		return webview.view_scale_factor(view)
+	})
 }
 
 // available_monitors returns connected OS displays via `window_id`.
 pub fn (mut b WebviewBackend) available_monitors(window_id int) ![]webview.MonitorInfo {
 	_, view := b.get_view(window_id)!
-	return webview.available_monitors(view)
+	return call_on_main_thread[[]webview.MonitorInfo](fn [view] () ![]webview.MonitorInfo {
+		return webview.available_monitors(view)
+	})
 }
 
 // primary_monitor returns the primary OS display via `window_id`.
 pub fn (mut b WebviewBackend) primary_monitor(window_id int) !webview.MonitorInfo {
 	_, view := b.get_view(window_id)!
-	return webview.primary_monitor(view)
+	return call_on_main_thread[webview.MonitorInfo](fn [view] () !webview.MonitorInfo {
+		return webview.primary_monitor(view)
+	})
 }
 
 // open_devtools opens developer tools for `window_id`.
 pub fn (mut b WebviewBackend) open_devtools(window_id int) ! {
 	_, view := b.get_view(window_id)!
-	webview.open_devtools(view)!
+	run_on_main_thread(fn [view] () ! {
+		webview.open_devtools(view)!
+	})!
 }
 
 // gdk_backend reports the active display server backend (`'x11'`, `'wayland'`,
@@ -654,7 +748,9 @@ pub fn (mut b WebviewBackend) gdk_backend(window_id int) string {
 // install_content_rules compiles and installs WebKit Content Blocker rules on `window_id`.
 pub fn (mut b WebviewBackend) install_content_rules(window_id int, rules_json string) ! {
 	_, view := b.get_view(window_id)!
-	webview.install_content_rules(view, rules_json)!
+	run_on_main_thread(fn [view, rules_json] () ! {
+		webview.install_content_rules(view, rules_json)!
+	})!
 }
 
 // WebviewWindowHost adapts a `WebviewBackend` to `adapters.WindowHost` so
@@ -884,38 +980,51 @@ fn desktop_filters_to_webview(filters []adapters.DesktopDialogFilter) []webview.
 fn (mut h WebviewDesktopHost) menu_set(items []adapters.DesktopMenuItem) ! {
 	wv_items := desktop_menu_items_to_webview(items)!
 	_, view := h.backend.get_view(0)!
-	view.set_menu(wv_items)!
+	run_on_main_thread(fn [view, wv_items] () ! {
+		view.set_menu(wv_items)!
+	})!
 }
 
 fn (mut h WebviewDesktopHost) menu_popup(items []adapters.DesktopMenuItem) ! {
 	wv_items := desktop_menu_items_to_webview(items)!
 	_, view := h.backend.get_view(0)!
-	view.show_context_menu(wv_items)!
+	run_on_main_thread(fn [view, wv_items] () ! {
+		view.show_context_menu(wv_items)!
+	})!
 }
 
 fn (mut h WebviewDesktopHost) menu_set_accelerator(id string, accelerator string) ! {
 	_, view := h.backend.get_view(0)!
-	webview.set_menu_accelerator(view, id, accelerator)!
+	run_on_main_thread(fn [view, id, accelerator] () ! {
+		webview.set_menu_accelerator(view, id, accelerator)!
+	})!
 }
 
 fn (mut h WebviewDesktopHost) menu_set_checked(id string, checked bool) ! {
 	_, view := h.backend.get_view(0)!
-	webview.set_menu_checked(view, id, checked)!
+	run_on_main_thread(fn [view, id, checked] () ! {
+		webview.set_menu_checked(view, id, checked)!
+	})!
 }
 
 fn (mut h WebviewDesktopHost) menu_set_enabled(id string, enabled bool) ! {
 	_, view := h.backend.get_view(0)!
-	webview.set_menu_enabled(view, id, enabled)!
+	run_on_main_thread(fn [view, id, enabled] () ! {
+		webview.set_menu_enabled(view, id, enabled)!
+	})!
 }
 
 fn (mut h WebviewDesktopHost) dialog_open(inp adapters.DesktopDialogInput) !adapters.DesktopDialogPayload {
 	kind := if inp.directory { webview.DialogKind.folder } else { webview.DialogKind.open_file }
-	res := webview.pick_path(webview.DialogOptions{
+	opts := webview.DialogOptions{
 		kind:         kind
 		title:        inp.title
 		default_path: inp.default_path
 		filters:      desktop_filters_to_webview(inp.filters)
 		multiple:     inp.multiple
+	}
+	res := call_on_main_thread[webview.DialogResult](fn [opts] () !webview.DialogResult {
+		return webview.pick_path(opts)
 	})!
 	return adapters.DesktopDialogPayload{
 		cancelled: res.cancelled
@@ -925,13 +1034,16 @@ fn (mut h WebviewDesktopHost) dialog_open(inp adapters.DesktopDialogInput) !adap
 }
 
 fn (mut h WebviewDesktopHost) dialog_save(inp adapters.DesktopDialogInput) !adapters.DesktopDialogPayload {
-	res := webview.pick_path(webview.DialogOptions{
+	opts := webview.DialogOptions{
 		kind:              .save_file
 		title:             inp.title
 		default_path:      inp.default_path
 		default_name:      inp.default_name
 		filters:           desktop_filters_to_webview(inp.filters)
 		confirm_overwrite: inp.confirm_overwrite
+	}
+	res := call_on_main_thread[webview.DialogResult](fn [opts] () !webview.DialogResult {
+		return webview.pick_path(opts)
 	})!
 	return adapters.DesktopDialogPayload{
 		cancelled: res.cancelled
@@ -954,13 +1066,16 @@ fn (mut h WebviewDesktopHost) dialog_message(inp adapters.DesktopMessageInput) !
 		'yes_no' { webview.MessageDialogButtons.yes_no }
 		else { return error('vulpi.runtime: unknown message dialog buttons "${inp.buttons}"') }
 	}
-	res := webview.show_message_dialog(webview.MessageDialogOptions{
+	opts := webview.MessageDialogOptions{
 		kind:         kind
 		buttons:      buttons
 		title:        inp.title
 		message:      inp.message
 		ok_label:     inp.ok_label
 		cancel_label: inp.cancel_label
+	}
+	res := call_on_main_thread[webview.MessageDialogResult](fn [opts] () !webview.MessageDialogResult {
+		return webview.show_message_dialog(opts)
 	})!
 	return adapters.DesktopMessagePayload{
 		confirmed: res.confirmed
@@ -969,13 +1084,18 @@ fn (mut h WebviewDesktopHost) dialog_message(inp adapters.DesktopMessageInput) !
 }
 
 fn (mut h WebviewDesktopHost) notification_show(inp adapters.DesktopNotificationInput) !adapters.DesktopNotificationPayload {
-	ticket := webview.show_notification(webview.NotificationOptions{
+	opts := webview.NotificationOptions{
 		id:           inp.id
 		title:        inp.title
 		body:         inp.body
 		action_label: inp.action_label
+	}
+	ticket := call_on_main_thread[webview.NotificationTicket](fn [opts] () !webview.NotificationTicket {
+		return webview.show_notification(opts)
 	})!
-	state := ticket.state() or { webview.NotificationState.submitted }
+	state := call_on_main_thread[webview.NotificationState](fn [ticket] () !webview.NotificationState {
+		return ticket.state()
+	}) or { webview.NotificationState.submitted }
 	state_str := match state {
 		.pending { 'pending' }
 		.submitted { 'submitted' }
@@ -996,11 +1116,15 @@ fn (mut h WebviewDesktopHost) notification_show(inp adapters.DesktopNotification
 }
 
 fn (mut h WebviewDesktopHost) file_drop_dragged_paths() []string {
-	return webview.dragged_file_paths()
+	return call_on_main_thread[[]string](fn () ![]string {
+		return webview.dragged_file_paths()
+	}) or { []string{} }
 }
 
 fn (mut h WebviewDesktopHost) clipboard_read_text() !adapters.DesktopClipboardTextPayload {
-	res := webview.read_clipboard_text()!
+	res := call_on_main_thread[webview.ClipboardText](fn () !webview.ClipboardText {
+		return webview.read_clipboard_text()
+	})!
 	return adapters.DesktopClipboardTextPayload{
 		has_text: res.has_text
 		text:     res.text
@@ -1008,7 +1132,9 @@ fn (mut h WebviewDesktopHost) clipboard_read_text() !adapters.DesktopClipboardTe
 }
 
 fn (mut h WebviewDesktopHost) clipboard_write_text(text string) ! {
-	webview.write_clipboard_text(text)!
+	run_on_main_thread(fn [text] () ! {
+		webview.write_clipboard_text(text)!
+	})!
 }
 
 fn (mut h WebviewDesktopHost) secure_storage_get(app_id string, key string) !adapters.DesktopSecretValuePayload {
@@ -1041,7 +1167,9 @@ fn (mut h WebviewDesktopHost) secure_storage_delete(app_id string, key string) !
 
 fn (mut h WebviewDesktopHost) window_bounds_capture(window_id int) !adapters.DesktopWindowBoundsPayload {
 	_, view := h.backend.get_view(window_id)!
-	bounds := webview.capture_window_bounds(view)!
+	bounds := call_on_main_thread[webview.WindowBounds](fn [view] () !webview.WindowBounds {
+		return webview.capture_window_bounds(view)
+	})!
 	return adapters.DesktopWindowBoundsPayload{
 		x:            bounds.x
 		y:            bounds.y
@@ -1053,12 +1181,15 @@ fn (mut h WebviewDesktopHost) window_bounds_capture(window_id int) !adapters.Des
 
 fn (mut h WebviewDesktopHost) window_bounds_restore(window_id int, bounds adapters.DesktopWindowBoundsPayload) ! {
 	_, view := h.backend.get_view(window_id)!
-	webview.restore_window_bounds(view, webview.WindowBounds{
+	wv_bounds := webview.WindowBounds{
 		x:            bounds.x
 		y:            bounds.y
 		width:        bounds.width
 		height:       bounds.height
 		has_position: bounds.has_position
+	}
+	run_on_main_thread(fn [view, wv_bounds] () ! {
+		webview.restore_window_bounds(view, wv_bounds)!
 	})!
 }
 
@@ -1154,6 +1285,45 @@ pub fn (mut b WebviewBackend) bind_window_adapters(ads adapters.Adapters) {
 	b.mu.unlock()
 }
 
+// register_adapters binds `b`'s window/desktop hosts, grants, assets, binary store,
+// channels, and shutdown cleanup into `ads`, and registers all adapter commands and
+// canonical `CommandSpec`s onto `b`'s `ipc.Router` in one call.
+pub fn (mut b WebviewBackend) register_adapters(ads adapters.Adapters) ! {
+	b.bind_window_adapters(ads)
+	ads.register_with_specs(mut b.router)!
+}
+
+// router returns a mutable reference to `b`'s underlying `ipc.Router`.
+pub fn (mut b WebviewBackend) router() &ipc.Router {
+	return &b.router
+}
+
+// grants returns the `capabilities.GrantRegistry` owned by `b`.
+pub fn (mut b WebviewBackend) grants() &capabilities.GrantRegistry {
+	return b.grants
+}
+
+// grants_registry returns the `capabilities.GrantRegistry` owned by `b`
+// (alias for `grants()`).
+pub fn (mut b WebviewBackend) grants_registry() &capabilities.GrantRegistry {
+	return b.grants
+}
+
+// asset_registry returns the `webview.AssetRegistry` owned by `b`.
+pub fn (mut b WebviewBackend) asset_registry() &webview.AssetRegistry {
+	return b.asset_registry
+}
+
+// binary_store returns a mutable reference to `b`'s `ipc.BinaryStore`.
+pub fn (mut b WebviewBackend) binary_store() &ipc.BinaryStore {
+	return &b.binary_store
+}
+
+// confinement_capabilities probes the host OS/kernel confinement primitives.
+pub fn (b &WebviewBackend) confinement_capabilities() confinement.ConfinementCapabilities {
+	return confinement.capabilities()
+}
+
 // set_title updates both `window.Window` state and the native window title.
 pub fn (mut b WebviewBackend) set_title(window_id int, title string) ! {
 	b.mu.lock()
@@ -1171,7 +1341,9 @@ pub fn (mut b WebviewBackend) set_title(window_id int, title string) ! {
 	}
 	b.windows[window_id] = win
 	b.mu.unlock()
-	view.set_title(title)!
+	run_on_main_thread(fn [view, title] () ! {
+		view.set_title(title)!
+	})!
 }
 
 // navigate validates against manifest/remote policy and navigates `window_id`.
@@ -1186,7 +1358,9 @@ pub fn (mut b WebviewBackend) navigate(window_id int, url string) ! {
 		return error('vulpi.runtime: unknown window id ${window_id}')
 	}
 	b.mu.unlock()
-	view.navigate(url)!
+	run_on_main_thread(fn [view, url] () ! {
+		view.navigate(url)!
+	})!
 }
 
 // load_html loads raw HTML into `window_id`.
@@ -1197,7 +1371,9 @@ pub fn (mut b WebviewBackend) load_html(window_id int, html string) ! {
 		return error('vulpi.runtime: unknown window id ${window_id}')
 	}
 	b.mu.unlock()
-	webview.load_html(view, html)!
+	run_on_main_thread(fn [view, html] () ! {
+		webview.load_html(view, html)!
+	})!
 }
 
 // window_state returns a snapshot of the `window.Window` state for `window_id`.
