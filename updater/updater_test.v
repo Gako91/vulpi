@@ -429,3 +429,15 @@ fn test_parse_http_response_headers() {
 	assert hdrs['content-length'] == '42'
 	assert hdrs['transfer-encoding'] == 'chunked'
 }
+
+fn test_json_manifest_and_trusted_keys_preserve_dollar_schema() {
+	kp := generate_keypair()!
+	schema_uri := 'https://vulpi-apps.github.io/schemas/v1/updater.schema.json'
+	raw := '{"\$schema":"${schema_uri}","version":"2.1.0","pub_date":"2026-12-01T12:00:00Z","notes":"Schema release","url":"https://example.com/app.tar.gz","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","channel":"stable"}'
+	signed_json := sign_manifest_json(raw, kp.seed_hex)!
+	assert signed_json.contains(schema_uri)
+	assert signed_json.contains('Schema release')
+	trusted := trusted_keys_from_json('{"\$schema":"https://vulpi-apps.github.io/schemas/v1/updater.schema.json","${kp.key_id}":"${kp.public_key_hex}"}')!
+	assert trusted.len == 1
+	assert verify_manifest_json('2.0.0', signed_json, trusted, 'stable')!
+}

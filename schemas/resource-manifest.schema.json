@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulpi-apps.github.io/schemas/resource-manifest.schema.json",
+  "title": "Vulpi Resource & Sidecar Integrity Manifest (Latest v1 Alias)",
+  "description": "Top-level stable alias pointing to v1/resource-manifest.schema.json.",
+  "$ref": "./v1/resource-manifest.schema.json"
+}

@@ -311,7 +311,7 @@ pub fn run_lint_checks(project_dir string) ![]LintCheckResult {
 		}
 	}
 
-	// 4. Manifest lint if vulpi.config.json or vulpi.capabilities.json present
+	// 4. Manifest + JSON Schema validation if vulpi.config.json / capabilities exist
 	for mfile in ['vulpi.config.json', 'vulpi.capabilities.json'] {
 		mp := os.join_path(abs_dir, mfile)
 		if os.is_file(mp) {
@@ -326,6 +326,17 @@ pub fn run_lint_checks(project_dir string) ![]LintCheckResult {
 				name:   'manifest_${mfile}'
 				ok:     ok
 				detail: detail
+			}
+			schema_name := if mfile == 'vulpi.config.json' { 'config' } else { 'capabilities' }
+			issues := validate_json_against_schema(raw, schema_name, mfile)
+			results << LintCheckResult{
+				name:   'schema_${mfile}'
+				ok:     issues.len == 0
+				detail: if issues.len == 0 {
+					'${mfile} matches Draft 2020-12 schema'
+				} else {
+					'${issues[0].path}: ${issues[0].message}'
+				}
 			}
 		}
 	}
@@ -467,6 +478,8 @@ pub fn mutate_project_plugins(project_dir string, action string, plugin_name str
 			return error('invalid vulpi.config.json: ${err.msg()}')
 		}
 		root = decoded.as_map()
+	} else {
+		root[r'$schema'] = json2.Any(vulpi_config_schema_uri)
 	}
 	mut current := cfg_str_list(root, 'plugins')
 	match action {
@@ -618,6 +631,7 @@ pub fn handle_permissions(parsed ParsedArgs) int {
 pub fn default_capabilities_manifest_json(project_dir string) string {
 	app_name := sanitize_project_name(os.base(project_dir.trim_right('/')))
 	return '{\n' +
+		'  "\$schema": "${vulpi_capabilities_schema_uri}",\n' +
 		'  "app_id": "dev.vulpi.${app_name}",\n' +
 		'  "capabilities": {\n' +
 		'    "allow": [],\n' +
@@ -1090,6 +1104,7 @@ pub fn analyze_migration(project_dir string, from_framework string) !MigrationRe
 	}
 
 	mut cfg_obj := map[string]json2.Any{}
+	cfg_obj[r'$schema'] = json2.Any(vulpi_config_schema_uri)
 	cfg_obj['app_id'] = json2.Any(app_id)
 	cfg_obj['name'] = json2.Any(name)
 	cfg_obj['version'] = json2.Any(version)

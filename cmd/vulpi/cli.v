@@ -276,13 +276,15 @@ pub fn parse_args(args []string) !ParsedArgs {
 			}
 			'doctor', 'info', 'capabilities', 'version', 'help', 'build', 'dev', 'run', 'test',
 			'check', 'bundle', 'package', 'lint', 'inspect', 'plugin', 'permissions', 'update',
-			'migrate', 'benchmark', 'clean', 'codegen', 'init', 'completion' {
+			'migrate', 'benchmark', 'clean', 'codegen', 'init', 'schema', 'completion' {
 				if command == '' {
 					command = arg
 				} else if command == 'plugin' && subcommand == ''
 					&& arg in ['list', 'search', 'add', 'remove', 'update'] {
 					subcommand = arg
 				} else if command == 'update' && subcommand == '' && arg == 'check' {
+					subcommand = arg
+				} else if command == 'schema' && subcommand == '' {
 					subcommand = arg
 				} else {
 					return error('unexpected argument: ${arg}')
@@ -295,7 +297,7 @@ pub fn parse_args(args []string) !ParsedArgs {
 				if command == '' {
 					return error('unknown command: ${arg}')
 				}
-				if command in ['plugin', 'permissions', 'update'] && subcommand == '' {
+				if command in ['plugin', 'permissions', 'update', 'schema'] && subcommand == '' {
 					subcommand = arg
 					continue
 				}
@@ -375,7 +377,7 @@ pub fn help_text() string {
 		'  dev [path]                Watch, build, and run with optional --devtools and devUrl HMR\n' +
 		'  run [path]                Run the built application (building first if missing)\n' +
 		'  test [path]               Run project tests\n' +
-		'  check [path]              Verify formatting and run project tests\n' +
+		'  check [path]              Verify config schemas, formatting, and run project tests\n' +
 		'  lint [path]               Run v fmt, v vet, public docs audit, and manifest validation\n' +
 		'  bundle [path]             Bundle a built project into target/bundle (run build first)\n' +
 		'  bundle --format deb [path]  Build a .deb into target/package (Linux, run build first)\n' +
@@ -388,6 +390,7 @@ pub fn help_text() string {
 		'  benchmark [path]          Run or report project/binary benchmark metrics\n' +
 		'  clean [path]              Remove target/, .vulpi/, and generated asset files\n' +
 		'  codegen [path]            Generate TypeScript bindings, .d.ts, or JSON Schema from IPC specs\n' +
+		'  schema [name]             Print or export embedded JSON Schemas (config, capabilities, updater, resource-manifest)\n' +
 		'  completion <bash|zsh|fish|pwsh>  Print a shell completion script\n' +
 		'  help                      Print this help text\n' +
 		'\nFlags:\n' +
@@ -558,6 +561,18 @@ pub fn run_cli(argv []string) int {
 			if !parsed.json {
 				println('checking ${plan.project_name} in ${plan.project_dir}')
 			}
+			schema_issues := validate_project_json_files(plan.project_dir)
+			if schema_issues.len > 0 {
+				if parsed.json {
+					println(schema_issues_json('check', plan.project_dir, plan.project_name,
+						schema_issues))
+				} else {
+					for issue in schema_issues {
+						eprintln('schema error (${issue.file} ${issue.path}): ${issue.message}')
+					}
+				}
+				return 1
+			}
 			fmt_code := run_exec_in(plan.project_dir, plan.fmt_cmd)
 			if fmt_code != 0 {
 				if parsed.json {
@@ -609,6 +624,9 @@ pub fn run_cli(argv []string) int {
 		}
 		'init' {
 			return handle_init(parsed)
+		}
+		'schema' {
+			return handle_schema(parsed)
 		}
 		'doctor' {
 			checks := run_doctor()

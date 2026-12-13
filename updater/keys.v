@@ -39,12 +39,24 @@ pub fn generate_keypair() !KeyPair {
 
 // sign_manifest_json parses an `UpdateManifest` JSON document, signs its
 // ADR 0008 canonical payload with `private_key_hex`, and returns prettified JSON.
+// Top-level `$schema` and optional release metadata fields (`pub_date`,
+// `notes`, `platforms`) are preserved if present.
 pub fn sign_manifest_json(manifest_json string, private_key_hex string) !string {
 	m := json2.decode[UpdateManifest](manifest_json) or {
 		return error('updater.keys: invalid manifest JSON: ${err.msg()}')
 	}
 	signed := sign_manifest(m, private_key_hex)!
-	return json2.encode(signed, prettify: true, indent_string: '  ')
+	root_any := json2.decode[json2.Any](manifest_json.trim_space()) or {
+		return json2.encode(signed, prettify: true, indent_string: '  ')
+	}
+	mut obj := root_any.as_map().clone()
+	obj['version'] = json2.Any(signed.version)
+	obj['url'] = json2.Any(signed.url)
+	obj['sha256'] = json2.Any(signed.sha256)
+	obj['channel'] = json2.Any(signed.channel)
+	obj['key_id'] = json2.Any(signed.key_id)
+	obj['signature'] = json2.Any(signed.signature)
+	return json2.encode(obj, prettify: true, indent_string: '  ')
 }
 
 // verify_manifest_json parses a signed `UpdateManifest` JSON document and
@@ -56,19 +68,25 @@ pub fn verify_manifest_json(current string, manifest_json string, trusted map[st
 	return verify_signed(current, m, trusted, expected_channel)
 }
 
-// trusted_keys_from_json decodes a `{"<key_id>": "<public_key_hex>"}` JSON map.
+// trusted_keys_from_json decodes a `{"<key_id>": "<public_key_hex>"}` JSON map,
+// ignoring an optional `"$schema"` key.
 pub fn trusted_keys_from_json(raw string) !map[string]string {
 	decoded := json2.decode[map[string]string](raw) or {
 		return error('updater.keys: invalid trusted keys JSON: ${err.msg()}')
 	}
-	if decoded.len == 0 {
-		return error('updater.keys: trusted keys map must not be empty')
-	}
+	mut trusted := map[string]string{}
 	for kid, pub_hex in decoded {
+		if kid == r'$schema' {
+			continue
+		}
 		derived := key_id_for_public_key(pub_hex)!
 		if derived != kid {
 			return error('updater.keys: key_id "${kid}" does not match public key "${derived}"')
 		}
+		trusted[kid] = pub_hex
 	}
-	return decoded
+	if trusted.len == 0 {
+		return error('updater.keys: trusted keys map must not be empty')
+	}
+	return trusted
 }

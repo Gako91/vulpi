@@ -216,8 +216,13 @@ pub fn parse_vulpi_config_json(raw string, vmod_content string, vmod_caps []stri
 	mut b_map := map[string]json2.Any{}
 	if b_any := root['bundle'] {
 		b_map = b_any.as_map()
+	} else if b_any := root['bundler'] {
+		b_map = b_any.as_map()
 	}
 	mut bundle_id := cfg_str(b_map, 'bundle_id')
+	if bundle_id == '' {
+		bundle_id = cfg_str(b_map, 'id')
+	}
 	if bundle_id == '' {
 		bundle_id = cfg_str(b_map, 'identifier')
 	}

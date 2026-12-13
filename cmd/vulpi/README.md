@@ -24,7 +24,7 @@ vulpi build [path] [flags]          Build V binary (--profile dev|release, --tar
 vulpi dev [path] [--devtools]       Watch source files, coordinate .vulpi/dev-url HMR, rebuild, and restart
 vulpi run [path] [--json]           Run the built application (building first if missing)
 vulpi test [path] [--prod] [--json] Run project tests
-vulpi check [path] [--json]         Verify formatting and run project tests
+vulpi check [path] [--json]         Validate JSON schemas, verify formatting, and run project tests
 vulpi lint [path] [--json]          Run v fmt, v vet, tools/audit_public_docs.py, and capability manifest checks
 vulpi bundle [path] [flags]         Bundle into target/bundle or target/package (--format bundle|deb|appimage|rpm|tar.gz|app|dmg|pkg|windows|nsis|msi)
 vulpi package [path] [flags]        Build OS packages + SHA256SUMS + CycloneDX/SPDX SBOMs
@@ -36,6 +36,7 @@ vulpi migrate [path] [flags]        Analyze Tauri/Electron/Wails/Neutralino proj
 vulpi benchmark [path] [--json]     Report binary/source metrics or delegate to bench.py
 vulpi clean [path] [--json]         Remove target/, .vulpi/, and generated asset files
 vulpi codegen [path] [flags]        Generate TypeScript bindings, .d.ts, or JSON Schema from IPC specs
+vulpi schema [name] [flags]         Print or export embedded Draft 2020-12 JSON Schemas
 vulpi completion <bash|zsh|fish|pwsh>  Print shell completion script
 vulpi help                          Print usage text
 ```
