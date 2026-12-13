@@ -21,7 +21,7 @@ concurrency:
 
 env:
   VJOBS: "1"
-  V_PIN: "60dc7622e6bc12996707172281b0e2dc8ee8445a" # DevSkim: ignore DS173237
+  V_PIN: "4446856e74ef128041009d756a0edbf8967a7130" # DevSkim: ignore DS173237
 
 jobs:
   verify:
@@ -162,14 +162,14 @@ jobs:
         if: matrix.kind != 'windows' && matrix.arch != 'aarch64' && matrix.target != 'darwin-x86_64'
         uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
         with:
-          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          version: 4446856e74ef128041009d756a0edbf8967a7130
 
       - name: Checkout pinned V compiler source (Linux arm64 / Darwin x86_64 / Windows)
         if: matrix.kind == 'windows' || matrix.arch == 'aarch64' || matrix.target == 'darwin-x86_64'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vlang/v
-          ref: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          ref: 4446856e74ef128041009d756a0edbf8967a7130
           persist-credentials: false
           path: _v_bootstrap
 
@@ -178,7 +178,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vlang/vc
-          ref: caf995ea5694ba9f2a044972e3b74388576bde8c
+          ref: 57198790d98d7f5d5099a22d062945eb64a128d2
           persist-credentials: false
           path: _v_bootstrap/vc
 

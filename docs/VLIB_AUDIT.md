@@ -12,11 +12,11 @@
 ## 1. Post-`v up` Compiler & CI Compatibility Report
 
 ### Toolchain Snapshot
-| Item | Local Post-`v up` | `vulpi` CI Pin (`.github/workflows/ci.yml`) |
+| Item | Upgraded CI & Local Pin | Previous CI Pin |
 | --- | --- | --- |
-| **`v version`** | `V 0.5.3 4446856` | `60dc7622e6bc12996707172281b0e2dc8ee8445a` |
-| **Latest Commits** | `4446856e74` (`tests: let the vwatch terminal input check propagate its setup errors`)<br>`9f6a786008` (`cgen: format e/g floats exactly on Windows TinyCC instead of with msvcrt`)<br>`9f99fb156c` (`tests: write the eval sparse-capacity slot before the native program reads it`) | `60dc7622e6bc12996707172281b0e2dc8ee8445a` (`AGENTS.md:58`; `.github/workflows/ci.yml`; `setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62`) |
-| **Delta** | **+215 commits** on `master` | Baseline pin |
+| **`v version`** | `V 0.5.3 4446856` (`4446856e74ef128041009d756a0edbf8967a7130`) | `60dc7622e6bc12996707172281b0e2dc8ee8445a` |
+| **Key Fix Included** | `eb7457dae0` (`driver: prevent nested modules from shadowing stdlib imports`, `#33865`) — stops `vlib/net/http` (`import runtime`) from resolving to `vulpi/runtime` -> `vulpi/webview` on headless builds. | Shadowed `runtime` when `updater` / `cmd/vulpi` imported `net.http`. |
+| **Delta** | **+215 commits** on `master` | Retired baseline pin |
 
 ### Verification Runs under `V 0.5.3 4446856`
 1. `v -no-parallel -cc gcc vet ./vulpi` — **PASS** (exit `0`, zero warnings/errors).
