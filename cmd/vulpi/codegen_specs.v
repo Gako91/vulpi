@@ -762,9 +762,200 @@ pub fn core_command_specs() []ipc.CommandSpec {
 		},
 	]
 	mut out := base_specs.clone()
+	out << window_core_command_specs()
 	out << dez_core_command_specs()
 	out << track_c_core_command_specs()
+	out << sidecar_core_command_specs()
 	return out
+}
+
+// window_core_command_specs appends canonical `ipc.CommandSpec` entries for
+// all 23 `window.*` core commands.
+fn window_core_command_specs() []ipc.CommandSpec {
+	return [
+		ipc.CommandSpec{
+			command:         'window.set_title'
+			description:     'Set the title of the current or specified native window.'
+			capability:      'window.set_title'
+			payload_format:  'json'
+			input_type_name: 'WindowTitleInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'window_id', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'title', kind: .string_type },
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{ command: 'window.show', description: 'Show the current or specified native window.', capability: 'window.show', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.hide', description: 'Hide the current or specified native window.', capability: 'window.hide', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.focus', description: 'Focus and raise the current or specified native window.', capability: 'window.focus', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.is_focused', description: 'Report whether the native window currently holds focus.', capability: 'window.is_focused', payload_format: 'json', output_kind: .bool_type },
+		ipc.CommandSpec{
+			command:         'window.set_size'
+			description:     'Resize the native window in logical or physical pixels.'
+			capability:      'window.set_size'
+			payload_format:  'json'
+			input_type_name: 'WindowSizeInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'window_id', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'width', kind: .int_type },
+				ipc.FieldSpec{ name: 'height', kind: .int_type },
+				ipc.FieldSpec{ name: 'logical', kind: .bool_type, required: false },
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{
+			command:         'window.set_position'
+			description:     'Move the native window to logical or physical screen coordinates.'
+			capability:      'window.set_position'
+			payload_format:  'json'
+			input_type_name: 'WindowPositionInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'window_id', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'x', kind: .int_type },
+				ipc.FieldSpec{ name: 'y', kind: .int_type },
+				ipc.FieldSpec{ name: 'logical', kind: .bool_type, required: false },
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{ command: 'window.maximize', description: 'Maximize the native window.', capability: 'window.maximize', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.unmaximize', description: 'Unmaximize (restore) the native window.', capability: 'window.unmaximize', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.minimize', description: 'Minimize (iconify) the native window.', capability: 'window.minimize', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.is_maximized', description: 'Report whether the native window is maximized.', capability: 'window.is_maximized', payload_format: 'json', output_kind: .bool_type },
+		ipc.CommandSpec{ command: 'window.is_minimized', description: 'Report whether the native window is minimized.', capability: 'window.is_minimized', payload_format: 'json', output_kind: .bool_type },
+		ipc.CommandSpec{ command: 'window.is_fullscreen', description: 'Report whether the native window is in fullscreen mode.', capability: 'window.is_fullscreen', payload_format: 'json', output_kind: .bool_type },
+		ipc.CommandSpec{
+			command:         'window.set_fullscreen'
+			description:     'Enter or exit native window fullscreen mode.'
+			capability:      'window.set_fullscreen'
+			payload_format:  'json'
+			input_type_name: 'WindowFullscreenInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'window_id', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'fullscreen', kind: .bool_type },
+			]
+			output_kind:     .string_type
+		},
+		ipc.CommandSpec{
+			command:          'window.inner_size'
+			description:      'Query the inner viewport size in physical pixels.'
+			capability:       'window.inner_size'
+			payload_format:   'json'
+			output_type_name: 'WindowSize'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'width', kind: .int_type },
+				ipc.FieldSpec{ name: 'height', kind: .int_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          'window.outer_size'
+			description:      'Query the outer window frame size in physical pixels.'
+			capability:       'window.outer_size'
+			payload_format:   'json'
+			output_type_name: 'WindowSize'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'width', kind: .int_type },
+				ipc.FieldSpec{ name: 'height', kind: .int_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:          'window.outer_position'
+			description:      'Query the outer window position in physical pixels.'
+			capability:       'window.outer_position'
+			payload_format:   'json'
+			output_type_name: 'WindowPosition'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'x', kind: .int_type },
+				ipc.FieldSpec{ name: 'y', kind: .int_type },
+			]
+		},
+		ipc.CommandSpec{ command: 'window.scale_factor', description: 'Query the window DPI scale factor.', capability: 'window.scale_factor', payload_format: 'json', output_kind: .float_type },
+		ipc.CommandSpec{ command: 'window.available_monitors', description: 'Enumerate connected display monitors and their geometry/scale.', capability: 'window.available_monitors', payload_format: 'json', output_kind: .array_type },
+		ipc.CommandSpec{
+			command:          'window.primary_monitor'
+			description:      'Query geometry and DPI scale for the primary display monitor.'
+			capability:       'window.primary_monitor'
+			payload_format:   'json'
+			output_type_name: 'MonitorInfo'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'name', kind: .string_type },
+				ipc.FieldSpec{ name: 'x', kind: .int_type },
+				ipc.FieldSpec{ name: 'y', kind: .int_type },
+				ipc.FieldSpec{ name: 'width', kind: .int_type },
+				ipc.FieldSpec{ name: 'height', kind: .int_type },
+				ipc.FieldSpec{ name: 'scale_factor', kind: .float_type },
+				ipc.FieldSpec{ name: 'is_primary', kind: .bool_type },
+			]
+		},
+		ipc.CommandSpec{ command: 'window.open_devtools', description: 'Open the WebView developer tools inspector.', capability: 'window.open_devtools', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.gdk_backend', description: 'Report the active display server backend (`x11`, `wayland`, `macos`, `windows`).', capability: 'window.gdk_backend', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.close', description: 'Close and destroy the current or specified native window.', capability: 'window.close', payload_format: 'json', output_kind: .string_type },
+	]
+}
+
+// sidecar_core_command_specs appends canonical Track C-2 descriptors for
+// `sidecar.run`, `sidecar.write_stdin`, `sidecar.cancel`, and `sidecar.list`.
+fn sidecar_core_command_specs() []ipc.CommandSpec {
+	return [
+		ipc.CommandSpec{
+			command:          'sidecar.run'
+			description:      'Launch a registered, integrity-verified, OS-confined sidecar with validated arguments.'
+			capability:       'sidecar.run'
+			payload_format:   'json'
+			input_type_name:  'SidecarRunInput'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'name', kind: .string_type },
+				ipc.FieldSpec{ name: 'args', kind: .array_type, required: false },
+				ipc.FieldSpec{ name: 'run_id', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'channel_id', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'working_dir', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'timeout_ms', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'max_output_bytes', kind: .int_type, required: false },
+				ipc.FieldSpec{ name: 'stream', kind: .bool_type, required: false },
+				ipc.FieldSpec{ name: 'wait', kind: .bool_type, required: false },
+			]
+			output_type_name: 'SidecarRunResult'
+		},
+		ipc.CommandSpec{
+			command:          'sidecar.write_stdin'
+			description:      'Write UTF-8 or Base64 bytes to an active sidecar stdin pipe and optionally close EOF.'
+			capability:       'sidecar.write_stdin'
+			payload_format:   'json'
+			input_type_name:  'SidecarWriteStdinInput'
+			input_fields:     [
+				ipc.FieldSpec{ name: 'run_id', kind: .string_type },
+				ipc.FieldSpec{ name: 'data', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'data_b64', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'close', kind: .bool_type, required: false },
+			]
+			output_type_name: 'SidecarWriteStdinOutput'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'written', kind: .int_type },
+				ipc.FieldSpec{ name: 'closed', kind: .bool_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:         'sidecar.cancel'
+			description:     'Cancel an active sidecar process tree or record a pre-spawn tombstone.'
+			capability:      'sidecar.cancel'
+			payload_format:  'json'
+			input_type_name: 'SidecarCancelInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'run_id', kind: .string_type },
+			]
+			output_kind:     .bool_type
+		},
+		ipc.CommandSpec{
+			command:          'sidecar.list'
+			description:      'List registered sidecar profiles and currently active run IDs.'
+			capability:       'sidecar.list'
+			payload_format:   'empty'
+			output_type_name: 'SidecarListOutput'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'commands', kind: .array_type },
+				ipc.FieldSpec{ name: 'active_runs', kind: .array_type },
+			]
+		},
+	]
 }
 
 // track_c_core_command_specs appends canonical Track C-1 descriptors for

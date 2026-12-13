@@ -353,6 +353,7 @@ pub fn (a Adapters) close_resources() {
 	if !isnil(gr) {
 		gr.prune_expired(time.now().unix())
 	}
+	a.close_sidecar_resources()
 }
 
 // require_capability returns an error unless the permission set allows
@@ -1394,6 +1395,7 @@ pub fn command_specs() []ipc.CommandSpec {
 	specs << window_command_specs()
 	specs << dez_command_specs()
 	specs << track_c_command_specs()
+	specs << sidecar_command_specs()
 	return specs
 }
 
