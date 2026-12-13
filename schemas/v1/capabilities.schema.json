@@ -434,7 +434,7 @@
         "allow_insecure_http": {
           "type": "boolean",
           "default": false,
-          "description": "Permit plain `http://` only for explicitly allowlisted non-loopback origins."
+          "description": "Permit plaintext HTTP only for explicitly allowlisted non-loopback origins."
         },
         "allowed_origins": {
           "type": "array",
