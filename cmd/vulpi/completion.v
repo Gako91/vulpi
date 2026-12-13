@@ -7,7 +7,7 @@ module main
 pub fn cli_commands() []string {
 	return ['doctor', 'info', 'capabilities', 'version', 'build', 'dev', 'run', 'test', 'check',
 		'bundle', 'package', 'lint', 'inspect', 'plugin', 'permissions', 'update', 'migrate',
-		'benchmark', 'clean', 'codegen', 'init', 'completion', 'help']
+		'benchmark', 'clean', 'codegen', 'init', 'schema', 'completion', 'help']
 }
 
 // cli_flags returns the global flags accepted by the parser in cli.v.
@@ -75,6 +75,7 @@ pub fn bash_completion_script() string {
 		'    plugin) COMPREPLY=( $(compgen -W "list search add remove update --json" -- "\${cur}") ) ;;\n' +
 		'    permissions) COMPREPLY=( $(compgen -W "validate inspect scaffold --json" -- "\${cur}") ) ;;\n' +
 		'    update) COMPREPLY=( $(compgen -W "keygen sign verify check --manifest --key --pub --current --channel --out --json" -- "\${cur}") ) ;;\n' +
+		'    schema) COMPREPLY=( $(compgen -W "config capabilities updater resource-manifest --out --json" -- "\${cur}") ) ;;\n' +
 		'    *) COMPREPLY=( $(compgen -W "${flags}" -- "\${cur}") ) ;;\n' +
 		'  esac\n' +
 		'  if [ "\${COMP_CWORD}" -ge 2 ]; then\n' +
@@ -126,6 +127,9 @@ pub fn zsh_completion_script() string {
 	lines << '    completion)'
 	lines << "      _arguments '1:shell:(${shells})'"
 	lines << '      ;;'
+	lines << '    schema)'
+	lines << "      _arguments '1:schema:(config capabilities updater resource-manifest)'"
+	lines << '      ;;'
 	lines << '    *)'
 	lines << '      _arguments \\'
 	lines << "        '(--json)--json[Print machine-readable JSON]' \\"
@@ -163,6 +167,7 @@ pub fn fish_completion_script() string {
 	lines << "complete -c vulpi -f -n '__fish_seen_subcommand_from plugin' -a 'list search add remove update'"
 	lines << "complete -c vulpi -f -n '__fish_seen_subcommand_from permissions' -a 'validate inspect scaffold'"
 	lines << "complete -c vulpi -f -n '__fish_seen_subcommand_from update' -a 'keygen sign verify check'"
+	lines << "complete -c vulpi -f -n '__fish_seen_subcommand_from schema' -a 'config capabilities updater resource-manifest'"
 	return lines.join('\n') + '\n'
 }
 
@@ -184,6 +189,8 @@ pub fn pwsh_completion_script() string {
 		'    \$candidates = \$commands + \$flags\n' +
 		"  } elseif (\$tokens[1] -eq 'completion') {\n" +
 		'    \$candidates = \$shells\n' +
+		"  } elseif (\$tokens[1] -eq 'schema') {\n" +
+		"    \$candidates = @('config', 'capabilities', 'updater', 'resource-manifest') + \$flags\n" +
 		"  } elseif (\$tokens[1] -eq 'bundle' -or \$tokens[1] -eq 'package') {\n" +
 		'    \$candidates = \$formats + \$flags\n' +
 		'  } else {\n' +

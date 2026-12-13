@@ -202,3 +202,13 @@ fn test_load_manifest_json_rejects_invalid_inputs() {
 		assert failed, 'expected invalid manifest to fail: ${item}'
 	}
 }
+
+// test_load_manifest_json_accepts_dollar_schema verifies that `"$schema"` is
+// cleanly ignored/accepted by `load_manifest_json`.
+fn test_load_manifest_json_accepts_dollar_schema() {
+	raw := '{"\$schema":"https://vulpi-apps.github.io/schemas/v1/capabilities.schema.json","app_id":"dev.vulpi.typed","capabilities":{"allow":[{"window":"main","command":"fs.read","paths":["\$APP_DATA"],"origins":["vulpi://app"]}],"http":{"allowed_hosts":["api.example.com"]}}}'
+	cfg := load_manifest_json(raw)!
+	assert cfg.app_id == 'dev.vulpi.typed'
+	assert cfg.to_permission_set().check('fs.read', 'main', 'vulpi://app')
+	assert cfg.is_http_host_allowed('api.example.com')
+}

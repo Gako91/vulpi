@@ -11,6 +11,7 @@ export const VULPI_KNOWN_TOP_LEVEL_DIRS = [
 	'platform',
 	'plugins',
 	'runtime',
+	'schemas',
 	'tools',
 	'updater',
 	'webview',

@@ -1,0 +1,582 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulpi-apps.github.io/schemas/v1/capabilities.schema.json",
+  "title": "Vulpi Capabilities Manifest",
+  "description": "Deny-by-default capability, IPC permission, filesystem scope, HTTP host allowlist, and remote-content policy manifest for Vulpi (`vulpi.capabilities.json`).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "JSON Schema URI for editor autocomplete and validation.",
+      "default": "https://vulpi-apps.github.io/schemas/v1/capabilities.schema.json"
+    },
+    "app_id": {
+      "$ref": "#/$defs/appId"
+    },
+    "id": {
+      "$ref": "#/$defs/appId"
+    },
+    "identifier": {
+      "$ref": "#/$defs/appId"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable application name."
+    },
+    "version": {
+      "$ref": "#/$defs/semver"
+    },
+    "description": {
+      "type": "string",
+      "description": "Short description of the capability profile."
+    },
+    "entry": {
+      "type": "string",
+      "description": "Optional V entrypoint file path.",
+      "default": "main.v"
+    },
+    "app": {
+      "type": "object",
+      "description": "Optional nested application metadata block (compatible with capabilities/manifest.v).",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/appId"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "entry": {
+          "type": "string"
+        }
+      }
+    },
+    "capabilities": {
+      "$ref": "#/$defs/capabilitiesSection"
+    },
+    "allow": {
+      "type": "array",
+      "description": "Top-level allow rules granted across matching windows.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/permissionRuleOrCommand"
+      }
+    },
+    "deny": {
+      "type": "array",
+      "description": "Top-level deny rules. Deny always takes precedence over allow.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/permissionRuleOrCommand"
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "description": "Combined allow/deny permission rule list.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/permissionRuleOrCommand"
+      }
+    },
+    "windows": {
+      "type": "array",
+      "description": "Per-window manifest configurations and capability overrides.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/windowManifest"
+      }
+    },
+    "allowed_origins": {
+      "type": "array",
+      "description": "Global webview origins allowed to invoke granted commands.",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "http_allowed_hosts": {
+      "type": "array",
+      "description": "Exact host names permitted for outbound plugin HTTP requests.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/httpHost"
+      }
+    },
+    "http": {
+      "$ref": "#/$defs/httpPolicy"
+    },
+    "path_scopes": {
+      "type": "array",
+      "description": "Global filesystem path scopes checked against traversal.",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "fs": {
+      "$ref": "#/$defs/fsPolicy"
+    },
+    "navigation_allowlist": {
+      "type": "array",
+      "description": "URL prefixes or origins permitted for top-level navigation.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/navigationEntry"
+      }
+    },
+    "csp": {
+      "type": "string",
+      "description": "Content-Security-Policy header value enforced by the runtime."
+    },
+    "remote": {
+      "$ref": "#/$defs/remotePolicy"
+    },
+    "remote_content": {
+      "$ref": "#/$defs/remotePolicy"
+    },
+    "security": {
+      "type": "object",
+      "description": "Security configuration section containing CSP and remote policy.",
+      "additionalProperties": false,
+      "properties": {
+        "csp": {
+          "type": "string"
+        },
+        "remote": {
+          "$ref": "#/$defs/remotePolicy"
+        }
+      }
+    },
+    "grants": {
+      "type": "array",
+      "description": "Optional serialized dynamic filesystem/resource grants (from capabilities/grants.v).",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/dynamicGrant"
+      }
+    }
+  },
+  "examples": [
+    {
+      "$schema": "https://vulpi-apps.github.io/schemas/v1/capabilities.schema.json",
+      "app_id": "dev.vulpi.notes",
+      "capabilities": {
+        "allow": [
+          {
+            "window": "main",
+            "command": "fs.read",
+            "paths": ["$APP_DATA"],
+            "origins": ["vulpi://app"]
+          }
+        ],
+        "deny": [],
+        "http": {
+          "allowed_hosts": ["api.example.com"]
+        },
+        "fs": {
+          "scopes": ["$APP_DATA"]
+        },
+        "remote": {
+          "allow_remote": false,
+          "allow_insecure_http": false,
+          "navigation_allowlist": []
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "appId": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z0-9_-]+)+$",
+      "description": "Reverse-DNS application identifier (e.g. `dev.vulpi.notes`).",
+      "examples": ["dev.vulpi.notes", "com.example.myapp"]
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Semantic version (`MAJOR.MINOR.PATCH[-prerelease][+build]`).",
+      "default": "0.1.0"
+    },
+    "permissionRuleOrCommand": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short IPC command or capability string (e.g. `fs.read`)."
+        },
+        {
+          "$ref": "#/$defs/permissionRule"
+        }
+      ]
+    },
+    "permissionRule": {
+      "type": "object",
+      "description": "Declarative allow or deny capability rule parsed by `capabilities/manifest.v`.",
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "default": "*",
+          "description": "Target window ID or `*` for any window."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "IPC command name or wildcard (`*`, `fs.*`)."
+        },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Alternative list of IPC commands sharing the same rule scopes and effect.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "description": "Allowed origins or path scopes bound to this rule.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "description": "Explicit filesystem path scopes checked for path traversal.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "description": "Explicit webview origins permitted to invoke the rule.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Unix expiry timestamp in seconds (0 means never expires)."
+        },
+        "effect": {
+          "type": "string",
+          "enum": ["allow", "deny"],
+          "default": "allow",
+          "description": "Rule decision; `deny` always overrides `allow`."
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["command"]
+        },
+        {
+          "required": ["commands"]
+        }
+      ]
+    },
+    "windowManifest": {
+      "type": "object",
+      "description": "Window configuration and per-window capability overrides.",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique window identifier (e.g. `main`)."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Alias for `id`."
+        },
+        "title": {
+          "type": "string",
+          "description": "Initial window title."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Initial window width in pixels."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Initial window height in pixels."
+        },
+        "url": {
+          "type": "string",
+          "description": "Initial URL loaded by the window (`vulpi://app/index.html` or allowlisted remote URL)."
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "description": "Webview origins permitted for this window.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allow": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["id"]
+        },
+        {
+          "required": ["label"]
+        }
+      ]
+    },
+    "httpHost": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^:/\\s*@]+(:[0-9]{1,5})?$",
+      "description": "Exact hostname (without scheme, path, wildcard, or credentials)."
+    },
+    "httpPolicy": {
+      "type": "object",
+      "description": "HTTP client host allowlist configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/httpHost"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/httpHost"
+          }
+        }
+      }
+    },
+    "fsPolicy": {
+      "type": "object",
+      "description": "Filesystem path scope allowlist configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "navigationEntry": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!(javascript|data|vbscript):).+$",
+      "description": "Allowed top-level navigation URL or origin prefix."
+    },
+    "remotePolicy": {
+      "type": "object",
+      "description": "Remote origin, navigation, and Content-Security-Policy settings. Fails closed by default.",
+      "additionalProperties": false,
+      "properties": {
+        "allow_remote": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permit navigating to explicitly allowlisted HTTPS remote URLs."
+        },
+        "allow_insecure_http": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permit plaintext HTTP only for explicitly allowlisted non-loopback origins."
+        },
+        "allowed_origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "navigation_allowlist": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/navigationEntry"
+          }
+        },
+        "csp": {
+          "type": "string",
+          "description": "Content-Security-Policy header enforced when set."
+        }
+      }
+    },
+    "capabilitiesSection": {
+      "type": "object",
+      "description": "Nested `capabilities` configuration block.",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "allowed_origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "http_allowed_hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/httpHost"
+          }
+        },
+        "http": {
+          "$ref": "#/$defs/httpPolicy"
+        },
+        "path_scopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "fs": {
+          "$ref": "#/$defs/fsPolicy"
+        },
+        "navigation_allowlist": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/navigationEntry"
+          }
+        },
+        "navigation": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/navigationEntry"
+          }
+        },
+        "remote": {
+          "$ref": "#/$defs/remotePolicy"
+        },
+        "remote_content": {
+          "$ref": "#/$defs/remotePolicy"
+        }
+      }
+    },
+    "dynamicGrant": {
+      "type": "object",
+      "description": "Dynamic filesystem grant entry matching `capabilities.DynamicGrant`.",
+      "additionalProperties": false,
+      "required": ["id", "path", "mode"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["read", "write", "read_write", "dir"]
+        },
+        "persistent": {
+          "type": "boolean",
+          "default": false
+        },
+        "webview_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

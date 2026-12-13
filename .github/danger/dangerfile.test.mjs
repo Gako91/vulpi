@@ -143,6 +143,7 @@ test('enumerates all 17 canonical vulpi top-level directories including tools an
 		'platform',
 		'plugins',
 		'runtime',
+		'schemas',
 		'tools',
 		'updater',
 		'webview',

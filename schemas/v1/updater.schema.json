@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulpi-apps.github.io/schemas/v1/updater.schema.json",
+  "title": "Vulpi Signed Update Manifest",
+  "description": "Release update manifest format (`latest.json`) verified by `vulpi.updater` (`ADR-0008`), supporting single-artifact signed manifests and multi-platform release tables.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "anyOf": [
+    {
+      "required": ["url", "sha256"]
+    },
+    {
+      "required": ["platforms"]
+    }
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "JSON Schema URI for editor validation and autocomplete.",
+      "default": "https://vulpi-apps.github.io/schemas/v1/updater.schema.json"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+      "description": "SemVer release version offered by this manifest (`1.0.0-alpha.1 < 1.0.0`).",
+      "examples": ["0.14.0", "1.2.0-rc.1"]
+    },
+    "pub_date": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC publication timestamp of the release."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Markdown or plain-text release notes shown in update dialogs."
+    },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://.+",
+      "description": "HTTPS download URL of the release artifact. Plain HTTP is rejected."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "description": "Expected lowercase or uppercase 64-hex SHA-256 digest of the artifact."
+    },
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "default": "stable",
+      "description": "Release channel bound into the ADR 0008 canonical signed payload.",
+      "examples": ["stable", "beta", "nightly"]
+    },
+    "key_id": {
+      "type": "string",
+      "pattern": "^([0-9a-fA-F]{16})?$",
+      "description": "First 8 bytes (16 hex chars) of SHA-256(public_key) identifying the Ed25519 signing key."
+    },
+    "signature": {
+      "type": "string",
+      "description": "Base64-encoded Ed25519 signature over `canonical_payload(manifest)`."
+    },
+    "platforms": {
+      "type": "object",
+      "description": "Per-OS/architecture artifact map (e.g. `linux-x86_64`, `darwin-aarch64`, `windows-x86_64`).",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/platformArtifact"
+      }
+    }
+  },
+  "$defs": {
+    "platformArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "sha256"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://.+",
+          "description": "HTTPS download URL for this platform artifact."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "64-hex SHA-256 digest for this platform artifact."
+        },
+        "signature": {
+          "type": "string",
+          "description": "Base64 Ed25519 signature for this platform payload."
+        },
+        "key_id": {
+          "type": "string",
+          "pattern": "^([0-9a-fA-F]{16})?$",
+          "description": "Key identifier for this platform signature."
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional artifact size in bytes."
+        }
+      }
+    }
+  }
+}

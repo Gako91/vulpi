@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulpi-apps.github.io/schemas/updater.schema.json",
+  "title": "Vulpi Signed Update Manifest (Latest v1 Alias)",
+  "description": "Top-level stable alias pointing to v1/updater.schema.json.",
+  "$ref": "./v1/updater.schema.json"
+}

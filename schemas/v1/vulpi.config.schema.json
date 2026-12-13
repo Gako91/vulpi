@@ -1,0 +1,1150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulpi-apps.github.io/schemas/v1/vulpi.config.schema.json",
+  "title": "Vulpi Project Configuration",
+  "description": "Configuration manifest schema for `vulpi.config.json`, supporting build profiles, frontend asset embedding, window/webview options, deny-by-default capabilities, plugins, bundler/installer packaging, updater settings, security policies, mobile, CEF, and resources.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "JSON Schema URI for IDE autocomplete, hover docs, and validation.",
+      "default": "https://vulpi-apps.github.io/schemas/v1/vulpi.config.schema.json"
+    },
+    "app_id": {
+      "$ref": "#/$defs/appId"
+    },
+    "id": {
+      "$ref": "#/$defs/appId"
+    },
+    "identifier": {
+      "$ref": "#/$defs/appId"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Display name and default binary/package base name (falls back to `v.mod` `name`).",
+      "examples": ["my-vulpi-app", "DeskApp"]
+    },
+    "version": {
+      "$ref": "#/$defs/semver"
+    },
+    "description": {
+      "type": "string",
+      "description": "Short one-line application description used in OS packages and manifests."
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1,
+      "default": "main.v",
+      "description": "Relative path to the V application entry file or package directory (e.g. `main.v`, `cmd/app/main.v`)."
+    },
+    "dist_dir": {
+      "type": "string",
+      "description": "Relative directory containing built frontend assets embedded into `vulpi://app/`.",
+      "default": "dist",
+      "examples": ["dist", "frontend/dist"]
+    },
+    "distDir": {
+      "type": "string",
+      "description": "CamelCase alias for `dist_dir`.",
+      "default": "dist",
+      "examples": ["dist", "frontend/dist"]
+    },
+    "dev_url": {
+      "type": "string",
+      "format": "uri",
+      "description": "Frontend development server URL coordinated via `.vulpi/dev-url` during `vulpi dev`."
+    },
+    "devUrl": {
+      "type": "string",
+      "format": "uri",
+      "description": "CamelCase alias for `dev_url`."
+    },
+    "frontend_build": {
+      "type": "string",
+      "description": "Shell command executed before native V compilation (e.g. `npm run build`)."
+    },
+    "frontendBuild": {
+      "type": "string",
+      "description": "CamelCase alias for `frontend_build`."
+    },
+    "buildCmd": {
+      "type": "string",
+      "description": "Alternative alias for `frontend_build`."
+    },
+    "app": {
+      "type": "object",
+      "description": "Optional nested application identity metadata block.",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/appId"
+        },
+        "app_id": {
+          "$ref": "#/$defs/appId"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "description": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string",
+          "default": "main.v"
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "description": "Frontend and native build coordination settings.",
+      "additionalProperties": false,
+      "properties": {
+        "dist_dir": {
+          "type": "string"
+        },
+        "distDir": {
+          "type": "string"
+        },
+        "frontendDist": {
+          "type": "string"
+        },
+        "dev_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "devUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "frontend_build": {
+          "type": "string"
+        },
+        "frontendBuild": {
+          "type": "string"
+        },
+        "buildCmd": {
+          "type": "string"
+        },
+        "beforeBuildCommand": {
+          "type": "string"
+        },
+        "beforeDevCommand": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string",
+          "enum": ["dev", "debug", "release"],
+          "default": "release"
+        },
+        "target": {
+          "type": "string",
+          "enum": ["linux", "macos", "windows"]
+        }
+      }
+    },
+    "window": {
+      "$ref": "#/$defs/windowOptions"
+    },
+    "windows": {
+      "type": "array",
+      "description": "Multi-window startup and capability manifest list.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/windowManifest"
+      }
+    },
+    "webview": {
+      "type": "object",
+      "description": "Default webview engine configuration (WebKitGTK / WKWebView / WebView2).",
+      "additionalProperties": false,
+      "properties": {
+        "devtools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable webview developer tools inspector when permitted."
+        },
+        "user_agent": {
+          "type": "string",
+          "description": "Custom User-Agent string override."
+        },
+        "zoom_hotkeys": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow zoom keyboard shortcuts inside the webview."
+        },
+        "background_color": {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "description": "Initial hex background color (`#RRGGBB` or `#RRGGBBAA`)."
+        },
+        "autoplay": {
+          "type": "boolean",
+          "default": false
+        },
+        "incognito": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use ephemeral non-persistent browser profile storage."
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "csp": {
+          "type": "string"
+        }
+      }
+    },
+    "capabilities": {
+      "description": "Either a list of simple capability names (`[\"fs.read\"]`) or a structured deny-by-default capabilities manifest object.",
+      "oneOf": [
+        {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "$ref": "#/$defs/capabilitiesSection"
+        }
+      ]
+    },
+    "allow": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/permissionRuleOrCommand"
+      }
+    },
+    "deny": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/permissionRuleOrCommand"
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/permissionRuleOrCommand"
+      }
+    },
+    "allowed_origins": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "http_allowed_hosts": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/httpHost"
+      }
+    },
+    "http": {
+      "$ref": "#/$defs/httpPolicy"
+    },
+    "path_scopes": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "fs": {
+      "$ref": "#/$defs/fsPolicy"
+    },
+    "navigation_allowlist": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/navigationEntry"
+      }
+    },
+    "csp": {
+      "type": "string"
+    },
+    "remote": {
+      "$ref": "#/$defs/remotePolicy"
+    },
+    "remote_content": {
+      "$ref": "#/$defs/remotePolicy"
+    },
+    "plugins": {
+      "type": "array",
+      "description": "Enabled official or third-party non-reserved Vulpi plugins managed by `vulpi plugin`.",
+      "default": [],
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 1,
+            "examples": [
+              "fs",
+              "storage",
+              "http",
+              "log",
+              "osinfo",
+              "i18n",
+              "oauth",
+              "power",
+              "connectivity",
+              "printing",
+              "process_info",
+              "deep_link",
+              "single_instance",
+              "positioner",
+              "autostart",
+              "opener",
+              "idle",
+              "file_drop",
+              "clipboard",
+              "dialog",
+              "notification",
+              "menu",
+              "secure_storage",
+              "window_state"
+            ]
+          },
+          {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "config": {
+                "type": "object"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "bundle": {
+      "$ref": "#/$defs/bundleConfig"
+    },
+    "bundler": {
+      "$ref": "#/$defs/bundleConfig"
+    },
+    "updater": {
+      "type": "object",
+      "description": "Signed application updater configuration (`ADR-0008`).",
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable runtime auto-updater checks."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Alias for `active`."
+        },
+        "channel": {
+          "type": "string",
+          "default": "stable",
+          "description": "Expected release channel bound into signed update payloads.",
+          "examples": ["stable", "beta", "nightly"]
+        },
+        "endpoints": {
+          "type": "array",
+          "default": [],
+          "description": "HTTPS update manifest endpoints (`latest.json`).",
+          "items": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://.+"
+          }
+        },
+        "pubkey": {
+          "type": "string",
+          "description": "Ed25519 trusted public key hex string or JSON trust map."
+        },
+        "public_key": {
+          "type": "string",
+          "description": "Alias for `pubkey`."
+        },
+        "trusted_keys": {
+          "type": "object",
+          "description": "Map of 16-hex `key_id` to 64-hex raw Ed25519 public key.",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$"
+          }
+        },
+        "auto_check": {
+          "type": "boolean",
+          "default": true
+        },
+        "dialog": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "description": "Content Security Policy, capabilities file pointer, and remote origin restrictions.",
+      "additionalProperties": false,
+      "properties": {
+        "csp": {
+          "type": "string",
+          "description": "Content-Security-Policy header enforced across local/remote frames."
+        },
+        "capabilities_file": {
+          "type": "string",
+          "default": "vulpi.capabilities.json",
+          "description": "Path to external capabilities manifest file."
+        },
+        "dangerous_remote_domain_ipc_access": {
+          "type": "array",
+          "default": [],
+          "description": "Explicitly opted-in remote domains allowed IPC bridge access.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "remote": {
+          "$ref": "#/$defs/remotePolicy"
+        }
+      }
+    },
+    "mobile": {
+      "type": "object",
+      "description": "Experimental mobile packaging configuration for iOS and Android targets.",
+      "additionalProperties": false,
+      "properties": {
+        "bundle_id": {
+          "$ref": "#/$defs/appId"
+        },
+        "orientation": {
+          "type": "string",
+          "enum": ["portrait", "landscape", "unspecified"],
+          "default": "unspecified"
+        },
+        "ios": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "team_id": {
+              "type": "string"
+            },
+            "deployment_target": {
+              "type": "string",
+              "default": "15.0"
+            },
+            "bundle_id": {
+              "$ref": "#/$defs/appId"
+            }
+          }
+        },
+        "android": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min_sdk": {
+              "type": "integer",
+              "minimum": 21,
+              "default": 24
+            },
+            "target_sdk": {
+              "type": "integer",
+              "minimum": 21,
+              "default": 34
+            },
+            "application_id": {
+              "$ref": "#/$defs/appId"
+            }
+          }
+        }
+      }
+    },
+    "cef": {
+      "type": "object",
+      "description": "Optional Chromium Embedded Framework (CEF) backend settings.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "version": {
+          "type": "string",
+          "description": "Pinned CEF runtime version."
+        },
+        "cache_path": {
+          "type": "string",
+          "description": "Profile/cache directory path."
+        },
+        "remote_debugging_port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "extra_args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "resources": {
+      "description": "Extra resource files or path globs staged into the application bundle (`resources/`), or a resource integrity manifest path.",
+      "oneOf": [
+        {
+          "type": "array",
+          "default": [],
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["src"],
+                "properties": {
+                  "src": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "dest": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    }
+  },
+  "examples": [
+    {
+      "$schema": "https://vulpi-apps.github.io/schemas/v1/vulpi.config.schema.json",
+      "app_id": "dev.vulpi.hello",
+      "name": "hello-vulpi",
+      "version": "0.1.0",
+      "description": "Desktop application powered by Vulpi",
+      "entry": "main.v",
+      "distDir": "dist",
+      "frontendBuild": "npm run build",
+      "window": {
+        "id": "main",
+        "title": "Hello Vulpi",
+        "width": 1024,
+        "height": 768
+      },
+      "plugins": ["fs", "storage"],
+      "capabilities": ["fs.read", "storage.get"],
+      "bundler": {
+        "formats": ["deb", "appimage", "dmg", "nsis"],
+        "bundle_media_framework": false,
+        "external_bins": ["bin/worker"]
+      },
+      "updater": {
+        "active": true,
+        "channel": "stable",
+        "endpoints": ["https://releases.example.com/latest.json"]
+      }
+    }
+  ],
+  "$defs": {
+    "appId": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z0-9_-]+)+$",
+      "description": "Reverse-DNS bundle/application identifier (e.g. `dev.vulpi.myapp`)."
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Semantic version (`MAJOR.MINOR.PATCH[-prerelease][+build]`).",
+      "default": "0.1.0"
+    },
+    "windowOptions": {
+      "type": "object",
+      "description": "Primary application window configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "default": "main"
+        },
+        "title": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 800
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 600
+        },
+        "min_width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "resizable": {
+          "type": "boolean",
+          "default": true
+        },
+        "fullscreen": {
+          "type": "boolean",
+          "default": false
+        },
+        "maximized": {
+          "type": "boolean",
+          "default": false
+        },
+        "decorations": {
+          "type": "boolean",
+          "default": true
+        },
+        "transparent": {
+          "type": "boolean",
+          "default": false
+        },
+        "always_on_top": {
+          "type": "boolean",
+          "default": false
+        },
+        "devtools": {
+          "type": "boolean",
+          "default": false
+        },
+        "url": {
+          "type": "string",
+          "default": "vulpi://app/index.html"
+        }
+      }
+    },
+    "bundleConfig": {
+      "type": "object",
+      "description": "Cross-platform OS bundle & installer configuration matching `VulpiBundleConfig` and `bundler.PackageConfig`.",
+      "additionalProperties": false,
+      "properties": {
+        "bundle_id": {
+          "$ref": "#/$defs/appId"
+        },
+        "id": {
+          "$ref": "#/$defs/appId"
+        },
+        "identifier": {
+          "$ref": "#/$defs/appId"
+        },
+        "icon": {
+          "type": "string",
+          "description": "Relative path to primary PNG/SVG application icon."
+        },
+        "icns": {
+          "type": "string",
+          "description": "Relative path to macOS `.icns` icon file."
+        },
+        "ico": {
+          "type": "string",
+          "description": "Relative path to Windows `.ico` icon file."
+        },
+        "architecture": {
+          "type": "string",
+          "enum": ["x86_64", "amd64", "arm64", "aarch64", "universal"],
+          "description": "Target CPU architecture for OS packaging."
+        },
+        "maintainer": {
+          "type": "string",
+          "description": "Package maintainer name and email (`.deb` / `.rpm`)."
+        },
+        "category": {
+          "type": "string",
+          "description": "Freedesktop `.desktop` / macOS LSApplicationCategoryType category."
+        },
+        "mime_types": {
+          "type": "array",
+          "default": [],
+          "description": "Registered XDG / OS MIME types handled by the app.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "license": {
+          "type": "string",
+          "description": "SPDX license identifier (e.g. `MIT`, `Apache-2.0`)."
+        },
+        "homepage": {
+          "type": "string",
+          "format": "uri",
+          "description": "Project homepage URL emitted in package metadata."
+        },
+        "webview2_loader": {
+          "type": "string",
+          "description": "Relative path to `WebView2Loader.dll` staged beside the Windows binary."
+        },
+        "webview2_bootstrapper": {
+          "type": "string",
+          "description": "Relative path to Microsoft Edge WebView2 Evergreen Bootstrapper."
+        },
+        "entitlements": {
+          "type": "string",
+          "description": "Relative path to macOS hardened-runtime `.entitlements` plist."
+        },
+        "codesign_identity": {
+          "type": "string",
+          "description": "Apple Developer / Windows code-signing certificate identity."
+        },
+        "notarize_profile": {
+          "type": "string",
+          "description": "Apple `notarytool` keychain profile name."
+        },
+        "wix_upgrade_code": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "description": "Stable WiX MSI UpgradeCode GUID."
+        },
+        "formats": {
+          "type": "array",
+          "default": [],
+          "description": "Target package formats generated by `vulpi bundle` / `vulpi package`.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "bundle",
+              "deb",
+              "appimage",
+              "rpm",
+              "tar.gz",
+              "app",
+              "dmg",
+              "pkg",
+              "windows",
+              "nsis",
+              "msi"
+            ]
+          }
+        },
+        "bundle_media_framework": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bundle GStreamer/WebKitGTK media plugins and rewrite RPATHs inside Linux AppImage."
+        },
+        "assets_car": {
+          "type": "string",
+          "description": "Relative path to compiled macOS `Assets.car` placed inside `Contents/Resources/`."
+        },
+        "external_bins": {
+          "type": "array",
+          "default": [],
+          "description": "Auxiliary external/sidecar executables staged into bundle executable directories.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "dmg_background": {
+          "type": "string",
+          "description": "Relative path to custom macOS `.dmg` window background image."
+        },
+        "dmg_window_width": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 540
+        },
+        "dmg_window_height": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 380
+        },
+        "dmg_icon_size": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 128
+        },
+        "dmg_app_x": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 140
+        },
+        "dmg_app_y": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 190
+        },
+        "dmg_applications_x": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 400
+        },
+        "dmg_applications_y": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 190
+        },
+        "emit_dpi_manifest": {
+          "type": "boolean",
+          "default": true,
+          "description": "Emit Win32 `PerMonitorV2` DPI-aware sidecar `.manifest` beside Windows `.exe`."
+        },
+        "deterministic_timestamp": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Fixed Unix mtime override (`SOURCE_DATE_EPOCH`) for reproducible archives."
+        }
+      }
+    },
+    "permissionRuleOrCommand": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "$ref": "#/$defs/permissionRule"
+        }
+      ]
+    },
+    "permissionRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "string",
+          "minLength": 1,
+          "default": "*"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "effect": {
+          "type": "string",
+          "enum": ["allow", "deny"],
+          "default": "allow"
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["command"]
+        },
+        {
+          "required": ["commands"]
+        }
+      ]
+    },
+    "windowManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "url": {
+          "type": "string"
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allow": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["id"]
+        },
+        {
+          "required": ["label"]
+        }
+      ]
+    },
+    "httpHost": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^:/\\s*@]+(:[0-9]{1,5})?$"
+    },
+    "httpPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/httpHost"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/httpHost"
+          }
+        }
+      }
+    },
+    "fsPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "navigationEntry": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!(javascript|data|vbscript):).+$"
+    },
+    "remotePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_remote": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_insecure_http": {
+          "type": "boolean",
+          "default": false
+        },
+        "allowed_origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "navigation_allowlist": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/navigationEntry"
+          }
+        },
+        "csp": {
+          "type": "string"
+        }
+      }
+    },
+    "capabilitiesSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "allowed_origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "http_allowed_hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/httpHost"
+          }
+        },
+        "http": {
+          "$ref": "#/$defs/httpPolicy"
+        },
+        "path_scopes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "fs": {
+          "$ref": "#/$defs/fsPolicy"
+        },
+        "navigation_allowlist": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/navigationEntry"
+          }
+        },
+        "navigation": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/navigationEntry"
+          }
+        },
+        "remote": {
+          "$ref": "#/$defs/remotePolicy"
+        },
+        "remote_content": {
+          "$ref": "#/$defs/remotePolicy"
+        }
+      }
+    }
+  }
+}

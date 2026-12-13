@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulpi-apps.github.io/schemas/v1/resource-manifest.schema.json",
+  "title": "Vulpi Resource & Sidecar Integrity Manifest",
+  "description": "SHA-256 and exact byte-size integrity manifest (`manifest.json`) verified by `vulpi bundle` / `vulpi package` before staging assets or sidecar binaries.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["files"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "JSON Schema URI for editor autocomplete and validation.",
+      "default": "https://vulpi-apps.github.io/schemas/v1/resource-manifest.schema.json"
+    },
+    "version": {
+      "type": "string",
+      "description": "Optional resource manifest version tag."
+    },
+    "base_dir": {
+      "type": "string",
+      "description": "Optional relative root directory for listed entries."
+    },
+    "files": {
+      "description": "Bundled resource/sidecar integrity entries verified before packaging.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fileEntryObject"
+          }
+        },
+        {
+          "type": "object",
+          "description": "Map of safe relative file paths to SHA-256 and byte-size metadata.",
+          "additionalProperties": {
+            "$ref": "#/$defs/fileMetadata"
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "safeRelPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\.\\.).+$",
+      "description": "Safe relative POSIX path without leading `/` or `..` traversal."
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "description": "64-hex SHA-256 digest."
+    },
+    "fileEntryObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expected exact byte size of the file."
+        },
+        "mime_type": {
+          "type": "string",
+          "description": "Optional MIME content-type hint."
+        },
+        "executable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the staged file should retain executable permissions."
+        }
+      }
+    },
+    "fileMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256"],
+      "properties": {
+        "sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expected exact byte size of the file."
+        },
+        "mime_type": {
+          "type": "string",
+          "description": "Optional MIME content-type hint."
+        },
+        "executable": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    }
+  }
+}
