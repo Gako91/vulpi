@@ -56,6 +56,64 @@ fn test_darwin_bridge_uses_explicit_message_length() {
 	}
 }
 
+fn test_plain_bridge_message_owns_fields() ! {
+	mut bytes := '{"id":"req-1","command":"bench.ping","payload":"hello !~"}'.bytes()
+	raw := unsafe { (&char(bytes.data)).vstring_literal_with_len(bytes.len) }
+	msg := plain_bridge_message(raw) or { return error('expected compact message') }
+	assert parse_bridge_message_with_limit(raw, raw.len)! == msg
+	for i in 0 .. bytes.len {
+		bytes[i] = 0
+	}
+	assert msg.id == 'req-1'
+	assert msg.command == 'bench.ping'
+	assert msg.payload == 'hello !~'
+}
+
+fn test_plain_bridge_message_requires_exact_layout() {
+	raw := '{"id":"1","command":"echo","payload":""}'
+	msg := plain_bridge_message(raw) or { panic('expected compact message') }
+	assert msg.payload == ''
+	for i in 0 .. raw.len {
+		assert plain_bridge_message(raw[..i]) == none
+	}
+	for other in [raw + ' ', raw.replace('}', ',"extra":1}'), raw.replace('command', 'cmd'),
+		raw.replace('echo', 'e\ncho'), raw.replace('echo', r'e\"cho'),
+		raw.replace('1', 'x'.repeat(256))] {
+		assert plain_bridge_message(other) == none
+	}
+}
+
+fn test_plain_bridge_message_accepts_utf8_in_each_field() {
+	raw := '{"id":"№1","command":"écho","payload":"你好 🌍"}'
+	msg := plain_bridge_message(raw) or { panic('expected compact UTF-8 message') }
+	assert msg.id == '№1'
+	assert msg.command == 'écho'
+	assert msg.payload == '你好 🌍'
+}
+
+fn test_plain_bridge_message_defers_invalid_utf8_to_decoder() {
+	raw := '{"id":"1","command":"echo","payload":"hello"}'
+	for field in ['1', 'echo', 'hello'] {
+		assert plain_bridge_message(raw.replace(field, '\xf0\x9f')) == none
+	}
+}
+
+fn test_parse_bridge_message_decodes_escaped_fields() ! {
+	msg := parse_bridge_message(r'{"id":"a\\b","command":"e\u0063ho","payload":"\"hi\""}')!
+	assert msg.id == r'a\b'
+	assert msg.command == 'echo'
+	assert msg.payload == '"hi"'
+}
+
+fn test_compact_bridge_message_respects_limit() {
+	raw := '{"id":"1","command":"echo","payload":""}'
+	parse_bridge_message_with_limit(raw, raw.len - 1) or {
+		assert err.msg().contains('exceeds max_payload_bytes')
+		return
+	}
+	assert false, 'expected size limit error'
+}
+
 // test_parse_bridge_message_accepts_wire_format covers the happy path.
 fn test_parse_bridge_message_accepts_wire_format() {
 	msg := parse_bridge_message('{"id":"req-1","command":"echo","payload":"hi"}')!
