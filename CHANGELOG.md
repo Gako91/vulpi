@@ -2,6 +2,18 @@
 
 All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
+## [0.16.11] - 2026-12-15
+
+### Security
+
+- Added ClusterFuzzLite continuous fuzzing (`.clusterfuzzlite/`, `.github/workflows/cflite.yml`)
+  and a C/libFuzzer harness (`fuzz/fuzz_uri_origin.c`) for URI origin, traversal, `Range`, and
+  IPC envelopes.
+- Added keyless Sigstore Cosign signing (`*.sigstore.json`) and attached SLSA build provenance
+  (`vulpi-<tag>-provenance.intoto.jsonl`) alongside `SHA256SUMS` and SBOMs in
+  `.github/workflows/release.yml`.
+- Added `.github/CODEOWNERS` and updated the OpenSSF Scorecard badge in `README.md`.
+
 ## [0.16.10] - 2026-12-14
 
 ### Added
