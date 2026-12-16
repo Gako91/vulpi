@@ -735,9 +735,9 @@ fn test_verify_bundle_manifest_and_tauri_v2_migration() {
 	assert t_rep.findings.any(it.message.contains('externalBin'))
 	assert t_rep.findings.any(it.message.contains('Tauri shell capability'))
 
-	// Codegen specs cover Track B+D+F + Track C-1 + Track C-2 commands (103 total)
+	// Codegen specs cover Track B+D+F + Track C-1 + Track C-2 + M2 mobile commands (115 total)
 	specs := core_command_specs()
-	assert specs.len == 103
+	assert specs.len == 115
 	ts := generate_codegen_output('ts')
 	assert ts.contains('fsMove') && ts.contains('httpStream') && ts.contains('grantCheck')
 		&& ts.contains('openerOpenUrl') && ts.contains('idleUserIdleMs')
@@ -747,6 +747,9 @@ fn test_verify_bundle_manifest_and_tauri_v2_migration() {
 		&& ts.contains('secureStorageGet') && ts.contains('windowBoundsCapture')
 		&& ts.contains('sidecarRun') && ts.contains('sidecarWriteStdin')
 		&& ts.contains('sidecarCancel') && ts.contains('sidecarList')
+		&& ts.contains('windowSetStatusBar') && ts.contains('permissionsCheck')
+		&& ts.contains('permissionsRequest') && ts.contains('hapticsImpact')
+		&& ts.contains('shareShare') && ts.contains('biometricsAuthenticate')
 }
 
 fn test_linux_release_compiler_overrides() {
@@ -1146,4 +1149,20 @@ fn test_release_build_plan_sets_release_define() {
 	}
 	dev_plan := make_build_plan_with_options('/tmp/app', 'app', '.', 'dev', 'linux', false)!
 	assert 'vulpi_release' !in dev_plan.build_cmd
+}
+
+fn test_mobile_package_config_propagates_m2_metadata() {
+	repo_root := os.dir(os.dir(os.dir(@FILE)))
+	probe_dir := os.join_path(repo_root, 'examples', 'mobile-probe')
+	assert os.is_file(os.join_path(probe_dir, 'vulpi.config.json'))
+	cfg := load_project_config(probe_dir)!
+	pkg := mobile_package_config_for_project(probe_dir, cfg.name, cfg, false)
+	assert pkg.mobile_url_schemes == ['vulpiprobe']
+	assert pkg.mobile_status_bar_style == 'light'
+	assert pkg.mobile_status_bar_background == '#0f172a'
+	assert pkg.mobile_status_bar_overlay == true
+	assert pkg.mobile_status_bar_visible == true
+	assert 'camera' in pkg.mobile_permissions
+	assert 'notifications' in pkg.mobile_permissions
+	assert pkg.mobile_usage_descriptions['NSCameraUsageDescription'] == 'Mobile probe checks camera permission gating.'
 }

@@ -155,6 +155,61 @@ pub fn (c PackageConfig) ios_info_plist(is_simulator bool) !string {
 		lines << '\t<key>NSHumanReadableCopyright</key>'
 		lines << '\t<string>${xml_escape(c.copyright.trim_space())}</string>'
 	}
+	lines << '\t<key>UIViewControllerBasedStatusBarAppearance</key>'
+	lines << '\t<true/>'
+	lines << '\t<key>UIApplicationSceneManifest</key>'
+	lines << '\t<dict>'
+	lines << '\t\t<key>UIApplicationSupportsMultipleScenes</key>'
+	lines << '\t\t<false/>'
+	lines << '\t\t<key>UISceneConfigurations</key>'
+	lines << '\t\t<dict>'
+	lines << '\t\t\t<key>UIWindowSceneSessionRoleApplication</key>'
+	lines << '\t\t\t<array>'
+	lines << '\t\t\t\t<dict>'
+	lines << '\t\t\t\t\t<key>UISceneConfigurationName</key>'
+	lines << '\t\t\t\t\t<string>Default Configuration</string>'
+	lines << '\t\t\t\t\t<key>UISceneDelegateClassName</key>'
+	lines << '\t\t\t\t\t<string>VulpiIosSceneDelegate</string>'
+	lines << '\t\t\t\t</dict>'
+	lines << '\t\t\t</array>'
+	lines << '\t\t</dict>'
+	lines << '\t</dict>'
+	sb_style := match c.mobile_status_bar_style.trim_space().to_lower() {
+		'light' { 'UIStatusBarStyleLightContent' }
+		'dark' { 'UIStatusBarStyleDarkContent' }
+		else { 'UIStatusBarStyleDefault' }
+	}
+	lines << '\t<key>UIStatusBarStyle</key>'
+	lines << '\t<string>${sb_style}</string>'
+	if !c.mobile_status_bar_visible {
+		lines << '\t<key>UIStatusBarHidden</key>'
+		lines << '\t<true/>'
+	}
+	url_types := c.ios_url_types_plist(bundle_id)
+	if url_types != '' {
+		lines << '\t<key>CFBundleURLTypes</key>'
+		lines << '\t${url_types}'
+	}
+	mut usage_desc := map[string]string{}
+	for p in c.mobile_permissions {
+		for k, v in ios_usage_descriptions_for_permission(p) {
+			if k !in usage_desc {
+				usage_desc[k] = v
+			}
+		}
+	}
+	for k, v in c.mobile_usage_descriptions {
+		trimmed_k := k.trim_space()
+		if trimmed_k != '' && v.trim_space() != '' {
+			usage_desc[trimmed_k] = v.trim_space()
+		}
+	}
+	mut usage_keys := usage_desc.keys()
+	usage_keys.sort()
+	for uk in usage_keys {
+		lines << '\t<key>${xml_escape(uk)}</key>'
+		lines << '\t<string>${xml_escape(usage_desc[uk])}</string>'
+	}
 	lines << '</dict>'
 	lines << '</plist>'
 	base := lines.join('\n') + '\n'
@@ -162,6 +217,41 @@ pub fn (c PackageConfig) ios_info_plist(is_simulator bool) !string {
 		return merge_info_plist(base, '', c.info_plist_extra)!
 	}
 	return base
+}
+
+// ios_usage_descriptions_for_permission returns default iOS `NS*UsageDescription`
+// Info.plist keys for a logical mobile permission name.
+pub fn ios_usage_descriptions_for_permission(raw string) map[string]string {
+	return match raw.trim_space().to_lower() {
+		'camera' {
+			{
+				'NSCameraUsageDescription': 'Allow camera access when requested by the app.'
+			}
+		}
+		'microphone', 'audio' {
+			{
+				'NSMicrophoneUsageDescription': 'Allow microphone access when requested by the app.'
+			}
+		}
+		'geolocation', 'location' {
+			{
+				'NSLocationWhenInUseUsageDescription': 'Allow location access when requested by the app.'
+			}
+		}
+		'photos', 'photo_library', 'media_library' {
+			{
+				'NSPhotoLibraryUsageDescription': 'Allow photo library access when requested by the app.'
+			}
+		}
+		'biometrics', 'biometric' {
+			{
+				'NSFaceIDUsageDescription': 'Allow Face ID / biometric authentication for secure verification.'
+			}
+		}
+		else {
+			map[string]string{}
+		}
+	}
 }
 
 // ios_ota_manifest_plist renders an Apple `itms-services` OTA `manifest.plist`
@@ -497,8 +587,10 @@ pub fn (c PackageConfig) build_ios_app(source_dir string, entry_target string, o
 	bin_out := os.join_path(stage_dir, c.name)
 	mut link_cmd := [tc.clang, '-arch', arch, '-isysroot', tc.sdk_path, ver_flag, '-o', bin_out]
 	link_cmd << obj_files
-	link_cmd << ['-framework', 'UIKit', '-framework', 'WebKit', '-framework', 'Foundation', '-ldl',
-		'-lm', '-pthread']
+	link_cmd << ['-framework', 'UIKit', '-framework', 'WebKit', '-framework', 'Foundation', '-framework',
+		'CoreGraphics', '-framework', 'Network', '-framework', 'LocalAuthentication', '-framework',
+		'AVFoundation', '-framework', 'CoreLocation', '-framework', 'UserNotifications', '-framework',
+		'Photos', '-ldl', '-lm', '-pthread']
 	link_res := os.exec(link_cmd)
 	if link_res.exit_code != 0 {
 		return IosBuildError{
