@@ -52,6 +52,63 @@ import os
 import vulpi.capabilities
 import vulpi.ipc
 
+// PageLoadPhase identifies the lifecycle phase of a main-frame navigation.
+pub enum PageLoadPhase {
+	// started means main-frame navigation or load has started.
+	started
+	// committed means the main-frame navigation committed and the page generation advanced.
+	committed
+	// finished means main-frame document loading completed.
+	finished
+}
+
+// PageLoadEvent describes a main-frame navigation phase transition.
+pub struct PageLoadEvent {
+pub:
+	// url is the URL associated with the load transition.
+	url string
+	// phase is the navigation lifecycle phase (`started`, `committed`, or `finished`).
+	phase PageLoadPhase
+	// generation is the monotonic per-webview page generation counter.
+	generation u64
+}
+
+// GuardStatus reports which requested WebView security guards are active on
+// the underlying native web engine.
+pub struct GuardStatus {
+pub:
+	// disable_webrtc_active reports whether WebRTC peer connections were disabled.
+	disable_webrtc_active bool
+	// disable_preconnect_active reports whether speculative link preconnect was disabled.
+	disable_preconnect_active bool
+	// content_rules_active reports whether content blocker rules were installed.
+	content_rules_active bool
+}
+
+// CspMode selects how Content-Security-Policy injection is applied.
+pub enum CspMode {
+	// default_policy injects `default_csp_header` when `Config.csp` is empty.
+	default_policy
+	// custom injects `Config.csp`.
+	custom
+	// disabled injects no Content-Security-Policy header or meta tag.
+	disabled
+}
+
+// MonitorWorkArea describes a monitor's usable desktop work area in physical
+// pixels, excluding OS taskbars, docks, or panels.
+pub struct MonitorWorkArea {
+pub:
+	// x is the horizontal work area origin in physical pixels.
+	x int
+	// y is the vertical work area origin in physical pixels.
+	y int
+	// width is the usable work area width in physical pixels.
+	width int
+	// height is the usable work area height in physical pixels.
+	height int
+}
+
 // NavigationFilterFn decides whether navigating to `target_url` is allowed
 // (`is_main_frame` is true for top-level navigation and false for subframes/popups
 // when frame target context is known).
@@ -160,6 +217,36 @@ pub:
 	status_bar StatusBarConfig
 	// url_schemes lists custom deep-link schemes accepted on mobile targets.
 	url_schemes []string
+	// data_dir overrides the persistent WebView data directory.
+	data_dir string
+	// cache_dir overrides the WebView cache directory.
+	cache_dir string
+	// allow_devtools_release permits developer tools when built with `-d vulpi_allow_devtools`.
+	allow_devtools_release bool
+	// csp_disabled disables Vulpi's default Content-Security-Policy injection when true.
+	csp_disabled bool
+	// strict_guards fails WebView creation when requested security guards cannot be enforced.
+	strict_guards bool
+	// bridge_main_frame_only restricts native bridge handler registration and script injection to the main frame (default true).
+	bridge_main_frame_only bool = true
+	// allowed_schemes lists additional app-registered URI schemes allowed by navigation policy.
+	allowed_schemes []string
+	// icon_path specifies an optional local filesystem path to the window icon.
+	icon_path string
+	// icon_rgba specifies an optional raw RGBA8888 pixel buffer (`icon_width * icon_height * 4` bytes) for the window icon.
+	icon_rgba []u8
+	// icon_width is the pixel width of `icon_rgba`.
+	icon_width int
+	// icon_height is the pixel height of `icon_rgba`.
+	icon_height int
+	// on_page_load receives main-frame navigation phase transitions (`started`, `committed`, `finished`).
+	on_page_load ?fn (window_id int, ev PageLoadEvent)
+	// on_close_requested is invoked before closing a window; returning true vetoes the close.
+	on_close_requested ?fn (window_id int) bool
+	// graceful_signal_quit installs OS signal watchers to quit cleanly on SIGINT/SIGTERM/SIGHUP (default true).
+	graceful_signal_quit bool = true
+	// graceful_webdriver_quit quits the native main loop when a WebDriver `DELETE /session/:id` completes (default true).
+	graceful_webdriver_quit bool = true
 }
 
 // bridge_script_source is the JavaScript injected at document start by the
@@ -204,6 +291,8 @@ pub const bridge_script_source = '(function () {
   var nextId = 0;
   var listeners = Object.create(null);
   var pending = new Map();
+  var maxPayloadBytes = (typeof window.__vulpi_max_payload_bytes__ === "number" && window.__vulpi_max_payload_bytes__ > 0) ? window.__vulpi_max_payload_bytes__ : 1048576;
+  var limits = Object.freeze({ maxPayloadBytes: maxPayloadBytes });
   function takePending(id) {
     var entry = pending.get(id);
     if (!entry) return;
@@ -345,7 +434,13 @@ pub const bridge_script_source = '(function () {
     return chunks.join("");
   }
   function invokeBinary(command, bytes, mimeType, options) {
+    if (typeof command !== "string" || command.length === 0) {
+      throw new TypeError("vulpi: invokeBinary requires a non-empty command string");
+    }
     var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (arr.length > maxPayloadBytes) {
+      return Promise.reject(new Error("payload_too_large: binary payload of " + arr.length + " bytes exceeds maxPayloadBytes " + maxPayloadBytes));
+    }
     var resolvedMime = "application/octet-stream";
     var opts = options && typeof options === "object" ? options : {};
     var meta = null;
@@ -362,13 +457,14 @@ pub const bridge_script_source = '(function () {
         resolvedMime = mimeType.mimeType;
       }
     }
+    var hdrs = opts.headers && typeof opts.headers === "object" ? opts.headers : {};
     if (!meta && opts.args && typeof opts.args === "object") {
       meta = opts.args;
     } else if (!meta && opts.meta && typeof opts.meta === "object") {
       meta = opts.meta;
-    } else if (!meta && opts.headers && typeof opts.headers["X-Vulpi-Args"] === "string") {
+    } else if (!meta && typeof hdrs["X-Vulpi-Args"] === "string") {
       try {
-        meta = JSON.parse(opts.headers["X-Vulpi-Args"]);
+        meta = JSON.parse(hdrs["X-Vulpi-Args"]);
       } catch (_e) {
         meta = null;
       }
@@ -379,25 +475,77 @@ pub const bridge_script_source = '(function () {
         meta = null;
       }
     }
-    nextId += 1;
-    var binId = "bin-" + Date.now().toString(36) + "-" + nextId.toString(36);
-    var envelopeObj = {
-      id: binId,
-      mime_type: resolvedMime,
-      total_bytes: arr.length,
-      data_b64: toBase64(arr)
-    };
-    if (meta && typeof meta === "object" && !Array.isArray(meta)) {
-      for (var k in meta) {
-        if (Object.prototype.hasOwnProperty.call(meta, k) && !(k in envelopeObj)) {
-          envelopeObj[k] = meta[k];
+    function buildEnvelope() {
+      nextId += 1;
+      var binId = "bin-" + Date.now().toString(36) + "-" + nextId.toString(36);
+      var envelopeObj = {
+        id: binId,
+        mime_type: resolvedMime,
+        total_bytes: arr.length,
+        data_b64: toBase64(arr),
+        headers: hdrs
+      };
+      if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+        for (var k in meta) {
+          if (Object.prototype.hasOwnProperty.call(meta, k) && !(k in envelopeObj)) {
+            envelopeObj[k] = meta[k];
+          }
+        }
+        envelopeObj.args = meta;
+      } else if (meta !== null) {
+        envelopeObj.args = meta;
+      }
+      return envelopeObj;
+    }
+    function fallbackInvoke() {
+      return invoke(command, JSON.stringify(buildEnvelope()), opts);
+    }
+    if (typeof fetch === "function" && typeof window !== "undefined" && window.location && window.location.protocol === "vulpi:") {
+      var reqHeaders = {};
+      for (var hk in hdrs) {
+        if (Object.prototype.hasOwnProperty.call(hdrs, hk)) {
+          reqHeaders[hk] = String(hdrs[hk]);
         }
       }
-      envelopeObj.args = meta;
-    } else if (meta !== null) {
-      envelopeObj.args = meta;
+      reqHeaders["Content-Type"] = resolvedMime;
+      if (meta !== null && !("X-Vulpi-Args" in reqHeaders) && !("x-vulpi-args" in reqHeaders)) {
+        reqHeaders["X-Vulpi-Args"] = JSON.stringify(meta);
+      }
+      if (typeof window.__vulpi_frame_token__ === "string" && window.__vulpi_frame_token__.length > 0 && !("X-Vulpi-Frame-Token" in reqHeaders) && !("x-vulpi-frame-token" in reqHeaders)) {
+        reqHeaders["X-Vulpi-Frame-Token"] = window.__vulpi_frame_token__;
+      }
+      var fetchInit = {
+        method: "POST",
+        headers: reqHeaders,
+        body: arr
+      };
+      if (opts.signal) {
+        fetchInit.signal = opts.signal;
+      }
+      return fetch("vulpi://ipc-bin/__invoke/" + encodeURIComponent(command), fetchInit).then(function (resp) {
+        if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+          return fallbackInvoke();
+        }
+        if (!resp.ok) {
+          return resp.text().then(function (msg) {
+            throw new Error(msg || ("vulpi: binary invoke failed (" + resp.status + ")"));
+          });
+        }
+        var ct = (resp.headers && resp.headers.get("Content-Type")) || "";
+        if (ct.indexOf("application/json") !== -1 || ct.indexOf("text/") !== -1) {
+          return resp.text();
+        }
+        return resp.arrayBuffer().then(function (buf) {
+          return new Uint8Array(buf);
+        });
+      }, function (_err) {
+        if (opts.signal && opts.signal.aborted) {
+          throw _err;
+        }
+        return fallbackInvoke();
+      });
     }
-    return invoke(command, JSON.stringify(envelopeObj), opts);
+    return fallbackInvoke();
   }
   function _resolve(id, result) {
     var entry = takePending(id);
@@ -444,28 +592,84 @@ pub const bridge_script_source = '(function () {
   }
   function listenChannel(id, handlers) {
     var opts = handlers || {};
+    var stopOnError = opts.stopOnError !== false;
+    var closed = false;
     var unsubs = [];
-    if (typeof opts.onData === "function") {
-      unsubs.push(listen("channel:" + id + ":data", opts.onData));
-    }
-    if (typeof opts.onEnd === "function") {
-      unsubs.push(listen("channel:" + id + ":end", opts.onEnd));
-    }
-    if (typeof opts.onError === "function") {
-      unsubs.push(listen("channel:" + id + ":error", opts.onError));
-    }
-    return function closeChannel() {
+    function closeChannel() {
+      if (closed) {
+        return;
+      }
+      closed = true;
       for (var i = 0; i < unsubs.length; i += 1) {
         unsubs[i]();
       }
-    };
+    }
+    function wrapChannelHandler(fn) {
+      return function (payload) {
+        if (closed) {
+          return;
+        }
+        try {
+          return fn(payload);
+        } catch (err) {
+          if (stopOnError) {
+            closeChannel();
+            try {
+              postRaw({ id: "cancel-" + id, command: "ipc.cancel", payload: id });
+            } catch (_cancelErr) {
+              // Best-effort native channel cancel notification.
+            }
+          }
+          if (typeof opts.onUnhandledError === "function") {
+            try {
+              opts.onUnhandledError(err);
+            } catch (_cbErr) {
+              // Ignore secondary errors in user error callback.
+            }
+          }
+          var thrown = err;
+          if (typeof queueMicrotask === "function") {
+            queueMicrotask(function () {
+              throw thrown;
+            });
+          } else {
+            setTimeout(function () {
+              throw thrown;
+            }, 0);
+          }
+        }
+      };
+    }
+    if (typeof opts.onData === "function") {
+      unsubs.push(listen("channel:" + id + ":data", wrapChannelHandler(opts.onData)));
+    }
+    if (typeof opts.onEnd === "function") {
+      unsubs.push(listen("channel:" + id + ":end", wrapChannelHandler(opts.onEnd)));
+    }
+    if (typeof opts.onError === "function") {
+      unsubs.push(listen("channel:" + id + ":error", wrapChannelHandler(opts.onError)));
+    }
+    return closeChannel;
   }
   function emit(event, payload) {
     var current = listeners[event];
     if (!current) return 0;
     var list = current.slice();
     for (var i = 0; i < list.length; i += 1) {
-      list[i](payload);
+      try {
+        list[i](payload);
+      } catch (err) {
+        var thrown = err;
+        if (typeof queueMicrotask === "function") {
+          queueMicrotask(function () {
+            throw thrown;
+          });
+        } else {
+          setTimeout(function () {
+            throw thrown;
+          }, 0);
+        }
+      }
     }
     return list.length;
   }
@@ -476,6 +680,7 @@ pub const bridge_script_source = '(function () {
     listen: listen,
     listenChannel: listenChannel,
     emit: emit,
+    limits: limits,
     _resolve: _resolve,
     _reject: _reject
   });
@@ -492,6 +697,28 @@ pub const bridge_handler_name = 'vulpi'
 // so tests and backends never carry their own copy of the JS.
 pub fn bridge_script() string {
 	return bridge_script_source
+}
+
+// bridge_script_for_config returns `bridge_script_source` prefixed with the
+// configured `maxPayloadBytes` limit for `window.__vulpi__.limits`.
+pub fn bridge_script_for_config(cfg Config) string {
+	limit := if cfg.max_payload_bytes > 0 {
+		cfg.max_payload_bytes
+	} else {
+		ipc.default_max_message_bytes
+	}
+	return 'window.__vulpi_max_payload_bytes__=${limit};\n' + bridge_script_source
+}
+
+// csp_mode returns the effective `CspMode` for `cfg`.
+pub fn csp_mode(cfg Config) CspMode {
+	if cfg.csp_disabled {
+		return .disabled
+	}
+	if cfg.csp.trim_space() != '' {
+		return .custom
+	}
+	return .default_policy
 }
 
 // WebView is a system webview instance.
@@ -583,6 +810,8 @@ pub:
 	scale_factor f64 = 1.0
 	// is_primary reports whether this monitor is the primary desktop display.
 	is_primary bool
+	// work_area is the usable monitor work area in physical pixels.
+	work_area MonitorWorkArea
 }
 
 // EventEmitterHost is an optional sub-interface implemented by backends
@@ -688,6 +917,36 @@ pub:
 pub interface SnapshotHost {
 	// capture_snapshot renders the live WebView viewport into encoded image bytes.
 	capture_snapshot(opts SnapshotOptions) ![]u8
+}
+
+// NativeHandleProvider is an optional sub-interface implemented by backends
+// that expose underlying OS window and webview handles.
+pub interface NativeHandleProvider {
+	// native_window_handle returns the borrowed native OS window handle (`GtkWindow*`, `NSWindow*`, `HWND`).
+	native_window_handle() voidptr
+	// native_webview_handle returns the borrowed native OS webview handle (`WebKitWebView*`, `WKWebView*`, `ICoreWebView2Controller*`).
+	native_webview_handle() voidptr
+}
+
+// GuardStatusProvider is an optional sub-interface implemented by backends
+// that report live webview security guard enforcement status.
+pub interface GuardStatusProvider {
+	// guard_status returns which security guards are active on this webview.
+	guard_status() GuardStatus
+}
+
+// VisibilityProvider is an optional sub-interface implemented by backends
+// that report live window visibility state.
+pub interface VisibilityProvider {
+	// is_visible reports whether the window is currently visible.
+	is_visible() bool
+}
+
+// PageGenerationProvider is an optional sub-interface implemented by backends
+// that track a monotonic main-frame page generation counter.
+pub interface PageGenerationProvider {
+	// page_generation returns the current main-frame navigation generation.
+	page_generation() u64
 }
 
 // UnsupportedError is returned on platforms without a webview backend,
@@ -826,6 +1085,50 @@ pub fn (cfg Config) validate() ! {
 			}
 		}
 	}
+	for s in cfg.allowed_schemes {
+		if !is_valid_allowed_scheme(s) {
+			return InvalidConfigError{
+				message: 'webview: invalid allowed_scheme "${s}"'
+			}
+		}
+	}
+	if cfg.data_dir.contains('\0') || cfg.cache_dir.contains('\0') || cfg.icon_path.contains('\0') {
+		return InvalidConfigError{
+			message: 'webview: paths must not contain null bytes'
+		}
+	}
+	if cfg.icon_rgba.len > 0 {
+		if cfg.icon_width <= 0 || cfg.icon_height <= 0 || cfg.icon_width > 4096
+			|| cfg.icon_height > 4096
+			|| i64(cfg.icon_width) * i64(cfg.icon_height) * 4 != i64(cfg.icon_rgba.len) {
+			return InvalidConfigError{
+				message: 'webview: invalid icon_rgba dimensions'
+			}
+		}
+	} else if cfg.icon_width < 0 || cfg.icon_height < 0 {
+		return InvalidConfigError{
+			message: 'webview: invalid icon dimensions'
+		}
+	}
+}
+
+fn is_valid_allowed_scheme(scheme string) bool {
+	s := scheme.trim_space().to_lower()
+	if s == '' || s in ['javascript', 'data', 'vbscript', 'blob'] {
+		return false
+	}
+	first := s[0]
+	if !(first >= `a` && first <= `z`) {
+		return false
+	}
+	for ch in s {
+		ok := (ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) || ch == `+` || ch == `-`
+			|| ch == `.`
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // validate_url checks that `url` uses an allowed scheme (`http://`,
@@ -1095,6 +1398,17 @@ pub fn emit_event(view WebView, event string, payload_json string) ! {
 	view.eval(bridge_emit_script(event, payload_json))!
 }
 
+// emit_event_raw pushes a pre-serialized JSON payload to `window.__vulpi__.emit`
+// without a redundant `json2.decode` + `json2.encode` roundtrip.
+pub fn emit_event_raw(view WebView, event string, raw_json string) ! {
+	if event.trim_space() == '' {
+		return InvalidConfigError{
+			message: 'webview: emit_event_raw requires a non-empty event name'
+		}
+	}
+	view.eval(bridge_emit_raw_script(event, raw_json))!
+}
+
 // set_view_title updates the native window title for `view`.
 pub fn set_view_title(view WebView, title string) ! {
 	view.set_title(title)!
@@ -1361,6 +1675,50 @@ pub fn capture_snapshot(view WebView, opts SnapshotOptions) ![]u8 {
 	return UnsupportedError{
 		message: 'webview: backend does not implement SnapshotHost'
 	}
+}
+
+// native_window_handle returns the borrowed native OS window pointer for `view`,
+// or `nil` when the backend does not implement `NativeHandleProvider`.
+pub fn native_window_handle(view WebView) voidptr {
+	if view is NativeHandleProvider {
+		return view.native_window_handle()
+	}
+	return unsafe { nil }
+}
+
+// native_webview_handle returns the borrowed native OS webview pointer for `view`,
+// or `nil` when the backend does not implement `NativeHandleProvider`.
+pub fn native_webview_handle(view WebView) voidptr {
+	if view is NativeHandleProvider {
+		return view.native_webview_handle()
+	}
+	return unsafe { nil }
+}
+
+// view_guard_status returns the live `GuardStatus` reported by `view`,
+// or a zero-value `GuardStatus` when unsupported.
+pub fn view_guard_status(view WebView) GuardStatus {
+	if view is GuardStatusProvider {
+		return view.guard_status()
+	}
+	return GuardStatus{}
+}
+
+// is_view_visible reports whether `view`'s native window is currently visible.
+pub fn is_view_visible(view WebView) bool {
+	if view is VisibilityProvider {
+		return view.is_visible()
+	}
+	return false
+}
+
+// view_page_generation returns the monotonic main-frame page generation counter
+// for `view`, or `0` when unsupported.
+pub fn view_page_generation(view WebView) u64 {
+	if view is PageGenerationProvider {
+		return view.page_generation()
+	}
+	return 0
 }
 
 // platform_gdk_backend detects the active display server backend without a

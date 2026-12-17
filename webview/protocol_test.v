@@ -271,7 +271,7 @@ fn test_binary_response_headers_follow_current_origin_without_asset_csp() ! {
 	assert 'Access-Control-Allow-Origin' !in second.headers
 	assert 'Access-Control-Expose-Headers' !in second.headers
 	assert first.headers['Access-Control-Allow-Origin'] == 'https://app.example'
-	assert first.headers['Access-Control-Expose-Headers'] == 'Content-Range, Content-Length, Accept-Ranges'
+	assert first.headers['Access-Control-Expose-Headers'] == 'Content-Range, Accept-Ranges, Content-Length, Content-Type'
 	assert first.headers['Content-Type'] == 'image/png'
 	assert 'Content-Security-Policy' !in first.headers
 }
@@ -818,4 +818,287 @@ fn test_custom_scheme_allow_raw_uri_delegates_safe_path_and_intact_uri() ! {
 	mut vulpi_err := false
 	reg.resolve_uri('vulpi://app/works/..%2f..%2fapp_state.json') or { vulpi_err = true }
 	assert vulpi_err
+}
+
+fn test_ipc_bin_oneshot_refcount_and_delete() ! {
+	mut reg := new_protocol_registry()
+	mut store := new_ipc_binary_store(64 * 1024)
+	reg.attach_binary_store(&store)
+
+	// Per-entry one-shot via mark_ipc_bin_oneshot.
+	uri1 := store.put(ipc.BinaryPayload{
+		id:        'one'
+		mime_type: 'application/octet-stream'
+		data:      [
+			u8(1),
+			2,
+			3,
+		]
+	})!
+	reg.mark_ipc_bin_oneshot('one')
+	r1 := reg.resolve_uri(uri1)!
+	assert r1.status == 200
+	assert r1.body == [u8(1), 2, 3]
+	assert reg.resolve_uri(uri1)!.status == 404
+	assert store.total_bytes_used() == 0
+
+	// Refcounted payload evicts after N fetches.
+	uri2 := store.put(ipc.BinaryPayload{ id: 'ref2', data: [u8(9), 8] })!
+	reg.set_ipc_bin_refcount('ref2', 2)
+	assert reg.resolve_uri(uri2)!.status == 200
+	assert reg.resolve_uri(uri2)!.status == 200
+	assert reg.resolve_uri(uri2)!.status == 404
+
+	// Global consume-on-fetch + DELETE + query parameter ?oneshot=1.
+	uri3 := store.put(ipc.BinaryPayload{ id: 'delme', data: [u8(7)] })!
+	del_resp := reg.resolve_request(ProtocolRequest{ uri: uri3, method: 'DELETE' })!
+	assert del_resp.status == 204
+	assert reg.resolve_uri(uri3)!.status == 404
+
+	reg.set_ipc_bin_consume_on_fetch(true)
+	uri4 := store.put(ipc.BinaryPayload{ id: 'auto', data: [u8(5), 6] })!
+	assert reg.resolve_uri(uri4)!.status == 200
+	assert reg.resolve_uri(uri4)!.status == 404
+}
+
+fn test_per_webview_scheme_gate_isolation_and_compile_hold() ! {
+	mut reg := new_protocol_registry()
+	reg.register_scheme_handler('dezapp', fn (req ProtocolRequest) !ProtocolResponse {
+		return ProtocolResponse{ status: 200, mime_type: 'text/plain', body: 'ok:${req.webview_id}'.bytes() }
+	})!
+
+	// View 1 compiles rules; view 2 has an independent manual gate (not ready).
+	mut gate1 := reg.set_webview_scheme_gate(1, 'dezapp', true)
+	gate1.set_compiling(2000)
+	_ = reg.set_webview_scheme_gate(2, 'dezapp', true)
+	global_gate := reg.set_scheme_gate('dezapp', true)
+
+	// Marking view 1 ready must NOT open view 2 or global gate!
+	spawn fn [mut reg] () {
+		time.sleep(25 * time.millisecond)
+		reg.mark_webview_scheme_ready(1, 'dezapp')
+	}()
+
+	v1 := reg.resolve_request(ProtocolRequest{ uri: 'dezapp://localhost/index.html', webview_id: 1 })!
+	assert v1.status == 200
+	assert v1.body.bytestr() == 'ok:1'
+
+	v2 := reg.resolve_request(ProtocolRequest{ uri: 'dezapp://localhost/index.html', webview_id: 2 })!
+	assert v2.status == 503
+	assert !global_gate.is_ready()
+
+	reg.clear_webview_scheme_gates(1)
+	reg.mark_scheme_ready('dezapp')
+	assert global_gate.is_ready()
+}
+
+fn test_http_range_rfc9110_and_mime_sniffing_and_cors_expose() ! {
+	mut reg := new_protocol_registry()
+	reg.register_asset('data.bin', '0123456789'.bytes(), 'application/octet-stream')!
+
+	// Malformed, inverted, multi-range, and unsupported units return 200 full body.
+	for ignored in ['bytes=abc', 'bytes=5-2', 'bytes=0-1,3-4', 'items=0-5'] {
+		r := reg.resolve_request(ProtocolRequest{ uri: 'vulpi://app/data.bin', range: ignored })!
+		assert r.status == 200, 'expected 200 for "${ignored}", got ${r.status}'
+		assert r.body.bytestr() == '0123456789'
+		assert r.headers['Access-Control-Expose-Headers'] == 'Content-Range, Accept-Ranges, Content-Length, Content-Type'
+	}
+
+	// Valid single range beyond EOF returns 416.
+	oob := reg.resolve_request(ProtocolRequest{ uri: 'vulpi://app/data.bin', range: 'bytes=50-60' })!
+	assert oob.status == 416
+	assert oob.headers['Content-Range'] == 'bytes */10'
+
+	// Magic-byte MIME sniffing fallback when path lacks known extension.
+	assert sniff_mime_type([u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], 'blob') == 'image/png'
+	assert sniff_mime_type([u8(0xFF), 0xD8, 0xFF, 0xE0], 'blob.bin') == 'image/jpeg'
+	assert sniff_mime_type('%PDF-1.7'.bytes(), '') == 'application/pdf'
+	assert sniff_mime_type('<svg xmlns="http://www.w3.org/2000/svg"/>'.bytes(), 'icon') == 'image/svg+xml'
+	assert sniff_mime_type([u8(0x89), 0x50, 0x4E, 0x47], 'style.css') == 'text/css; charset=utf-8'
+}
+
+fn test_async_scheme_handler_and_request_headers_body_options() ! {
+	mut reg := new_protocol_registry()
+	reg.register_scheme_handler_async_with_options('api', fn (req ProtocolRequest, mut responder SchemeResponder) {
+		spawn fn [req, mut responder] () {
+			time.sleep(10 * time.millisecond)
+			if req.method == 'OPTIONS' {
+				responder.reply(ProtocolResponse{
+					status:    200
+					mime_type: 'text/plain; charset=utf-8'
+					body:      'custom-options:${req.header('Access-Control-Request-Method')}'.bytes()
+				})
+				return
+			}
+			responder.reply(ProtocolResponse{
+				status:    200
+				mime_type: 'text/plain; charset=utf-8'
+				body:      '${req.method}:${req.header('X-Custom')}:${req.body.bytestr()}'.bytes()
+			})
+		}()
+	}, CustomSchemeOptions{
+		pass_options_to_handler: true
+	})!
+
+	post_resp := reg.resolve_request(ProtocolRequest{
+		uri:         'api://localhost/submit'
+		method:      'POST'
+		headers:     {
+			'X-Custom': 'v42'
+		}
+		raw_headers: [['X-Custom', 'v42']]
+		body:        'payload-body'.bytes()
+	})!
+	assert post_resp.status == 200
+	assert post_resp.body.bytestr() == 'POST:v42:payload-body'
+	assert post_resp.headers['Access-Control-Expose-Headers'] == 'Content-Range, Accept-Ranges, Content-Length, Content-Type'
+
+	opt_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'api://localhost/submit'
+		method:  'OPTIONS'
+		headers: {
+			'Access-Control-Request-Method': 'POST'
+		}
+	})!
+	assert opt_resp.status == 200
+	assert opt_resp.body.bytestr() == 'custom-options:POST'
+
+	reg.set_csp_disabled(true)
+	reg.register_text_asset('index.html', '<h1>No CSP</h1>', 'text/html')!
+	no_csp := reg.resolve_uri('vulpi://app/index.html')!
+	assert 'Content-Security-Policy' !in no_csp.headers
+}
+
+fn test_ipc_bin_one_shot_consumes_when_global_consume_disabled_and_invoke_dispatch() ! {
+	mut reg := new_protocol_registry()
+	reg.set_ipc_bin_consume_on_fetch(false)
+	mut store := ipc.new_binary_store(0)
+	reg.attach_binary_store(&store)
+
+	one_shot_uri := store.put_one_shot(ipc.BinaryPayload{
+		id:        'shot1'
+		mime_type: 'application/octet-stream'
+		data:      [u8(1), 2, 3, 4]
+	})!
+	head_resp := reg.resolve_request(ProtocolRequest{
+		uri:    one_shot_uri
+		method: 'HEAD'
+	})!
+	assert head_resp.status == 200
+	first_get := reg.resolve_uri(one_shot_uri)!
+	assert first_get.status == 200
+	assert first_get.body == [u8(1), 2, 3, 4]
+	second_get := reg.resolve_uri(one_shot_uri)!
+	assert second_get.status == 404
+
+	// Persistent entry stays readable when ipc_bin_consume_on_fetch is false.
+	persist_uri := store.put(ipc.BinaryPayload{
+		id:        'keep1'
+		mime_type: 'application/octet-stream'
+		data:      [u8(9), 8, 7]
+	})!
+	assert (reg.resolve_uri(persist_uri)!).status == 200
+	assert (reg.resolve_uri(persist_uri)!).status == 200
+
+	// Fail closed with 403 when no secure invoke handler is configured.
+	unconfigured_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/echo_bin'
+		method:  'POST'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+		body:    [u8(0x41), 0x42]
+	})!
+	assert unconfigured_resp.status == 403
+
+	reg.register_ipc_bin_invoke_handler(fn (req ProtocolRequest) ProtocolResponse {
+		if req.path == 'echo_json' {
+			return ProtocolResponse{
+				status:    501
+				reason:    'Not Implemented'
+				mime_type: 'text/plain; charset=utf-8'
+				body:      'fallback to envelope IPC'.bytes()
+			}
+		}
+		if req.path == 'echo_bin' {
+			mut out := req.body.clone()
+			out << req.header('X-Vulpi-Args').bytes()
+			return ProtocolResponse{
+				status:    200
+				reason:    'OK'
+				mime_type: 'application/octet-stream'
+				body:      out
+			}
+		}
+		return ProtocolResponse{
+			status:    404
+			reason:    'Not Found'
+			mime_type: 'text/plain; charset=utf-8'
+			body:      'unknown command'.bytes()
+		}
+	})
+
+	// Fail closed with 403 when Origin is missing or null even with handler attached.
+	no_origin_resp := reg.resolve_request(ProtocolRequest{
+		uri:    'vulpi://ipc-bin/__invoke/echo_bin'
+		method: 'POST'
+		body:   [u8(0x41), 0x42]
+	})!
+	assert no_origin_resp.status == 403
+
+	null_origin_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/echo_bin'
+		method:  'POST'
+		headers: {
+			'Origin': 'null'
+		}
+		body:    [u8(0x41), 0x42]
+	})!
+	assert null_origin_resp.status == 403
+
+	// Preserve BOTH raw binary body AND X-Vulpi-Args + headers for binary handler.
+	bin_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/echo_bin'
+		method:  'POST'
+		headers: {
+			'Origin':       'vulpi://app'
+			'X-Vulpi-Args': '{"tag":7}'
+		}
+		body:    [u8(0x00), 0x41, 0xFF]
+	})!
+	assert bin_resp.status == 200
+	assert bin_resp.mime_type == 'application/octet-stream'
+	assert bin_resp.body == [u8(0x00), 0x41, 0xFF, `{`, `"`, `t`, `a`, `g`, `"`, `:`, `7`, `}`]
+	assert bin_resp.headers['Access-Control-Allow-Origin'] == '*'
+
+	// Non-binary command returns 501 so JS invokeBinary triggers fallbackInvoke().
+	fallback_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/echo_json'
+		method:  'PUT'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+	})!
+	assert fallback_resp.status == 501
+
+	// Explicit cors_origin rejects untrusted foreign Origin fail-closed with 403.
+	reg.set_cors_origin('vulpi://app')
+	evil_origin_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/echo_bin'
+		method:  'POST'
+		headers: {
+			'Origin': 'https://evil.example'
+		}
+		body:    [u8(1)]
+	})!
+	assert evil_origin_resp.status == 403
+
+	unknown_resp := reg.resolve_request(ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/missing_cmd'
+		method:  'POST'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+	})!
+	assert unknown_resp.status == 404
 }

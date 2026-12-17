@@ -166,11 +166,13 @@ $if ios {
 			if range_hdr != '' {
 				req_headers['Range'] = range_hdr
 			}
+			webview_id := if _ctx != nil { (&BridgeContext(_ctx)).view_id } else { u64(0) }
 			resp := resolve_native_protocol_request(ProtocolRequest{
-				uri:     raw_uri
-				method:  method
-				headers: req_headers
-				range:   range_hdr
+				uri:        raw_uri
+				method:     method
+				headers:    req_headers
+				range:      range_hdr
+				webview_id: webview_id
 			}) or {
 				C.vulpi_ios_scheme_fail(task_ptr, err.msg().str)
 				return
@@ -273,7 +275,11 @@ $if ios {
 				router:                 &ipc.Router{}
 				view_id:                view_id
 				max_payload_bytes:      limit
-				allow_subframe_origins: cfg.allow_subframe_origins.clone()
+				allow_subframe_origins: if cfg.bridge_main_frame_only {
+					[]string{}
+				} else {
+					cfg.allow_subframe_origins.clone()
+				}
 				eval_script_fn:         ios_eval_script_raw
 			}
 			retain_bridge_context(view_id, bridge_ctx)
@@ -285,13 +291,14 @@ $if ios {
 			reg.mu.unlock()
 			schemes := merge_custom_schemes(cfg)
 			schemes_csv := schemes.join(',')
-			debug_flag := if cfg.debug { 1 } else { 0 }
-			subframes_flag := if cfg.allow_subframe_origins.len > 0 { 1 } else { 0 }
+			debug_flag := if effective_debug_for_config(cfg) { 1 } else { 0 }
+			allow_sub := !cfg.bridge_main_frame_only && cfg.allow_subframe_origins.len > 0
+			subframes_flag := if allow_sub { 1 } else { 0 }
 			auto_flag := if automation_enabled(cfg) { 1 } else { 0 }
 			preconnect_flag := if cfg.disable_link_preconnect { 1 } else { 0 }
 			webrtc_flag := if cfg.disable_webrtc { 1 } else { 0 }
-			mut source := bridge_script()
-			if cfg.allow_subframe_origins.len > 0 {
+			mut source := bridge_script_for_config(cfg)
+			if allow_sub {
 				source = 'window.__vulpi_allow_subframe__=true;\n' + source
 			}
 			handle := C.vulpi_ios_create(cfg.title.str, source.str, bridge_handler_name.str,
@@ -342,6 +349,11 @@ $if ios {
 		wv.bridge_ctx.window = window
 		wv.bridge_ctx.origin = origin
 		wv.bridge_ctx.enabled = true
+		ctx := wv.bridge_ctx
+		mut preg := default_protocol_registry()
+		preg.register_webview_ipc_bin_invoke_handler(wv.view_id, fn [ctx] (req ProtocolRequest) ProtocolResponse {
+			return handle_bridge_ipc_bin_invoke(ctx, req)
+		})
 	}
 
 	// attach_async_queue configures a bounded worker pool for non-blocking IPC.
@@ -354,7 +366,14 @@ $if ios {
 
 	// navigate loads `url` in the WKWebView.
 	pub fn (wv IosWebView) navigate(url string) ! {
-		validate_url_with_schemes(url, wv.cfg.custom_schemes)!
+		mut nav_schemes := merge_custom_schemes(wv.cfg)
+		for s in wv.cfg.allowed_schemes {
+			n := s.trim_space().to_lower()
+			if n != '' && n !in nav_schemes {
+				nav_schemes << n
+			}
+		}
+		validate_url_with_schemes(url, nav_schemes)!
 		assert_main_thread()!
 		if wv.closed || wv.handle == unsafe { nil } {
 			return BackendError{
@@ -519,6 +538,40 @@ $if ios {
 		return out
 	}
 
+	// native_window_handle returns nil on iOS (UIKit scene window managed natively).
+	pub fn (wv IosWebView) native_window_handle() voidptr {
+		_ = wv
+		return unsafe { nil }
+	}
+
+	// native_webview_handle returns the underlying opaque iOS WKWebView shim handle.
+	pub fn (wv IosWebView) native_webview_handle() voidptr {
+		if wv.closed {
+			return unsafe { nil }
+		}
+		return wv.handle
+	}
+
+	// guard_status returns the hardening guard status for the iOS WKWebView.
+	pub fn (wv IosWebView) guard_status() GuardStatus {
+		return GuardStatus{
+			disable_webrtc_active:     wv.cfg.disable_webrtc
+			disable_preconnect_active: wv.cfg.disable_link_preconnect
+			content_rules_active:      effective_content_rules_json(wv.cfg).trim_space() != ''
+		}
+	}
+
+	// is_visible reports whether the iOS WebView has not been closed.
+	pub fn (wv IosWebView) is_visible() bool {
+		return !wv.closed && wv.handle != unsafe { nil }
+	}
+
+	// page_generation returns the current page generation counter (1 initially on iOS).
+	pub fn (wv IosWebView) page_generation() u64 {
+		_ = wv
+		return 1
+	}
+
 	// close removes the script message handler, clears delegates, and releases the handle.
 	pub fn (mut wv IosWebView) close() {
 		if wv.closed {
@@ -534,6 +587,7 @@ $if ios {
 		reg.guards.delete(wv.view_id)
 		reg.mu.unlock()
 		unregister_mobile_view_target(wv.view_id)
+		default_protocol_registry().unregister_webview_schemes(wv.view_id)
 		release_bridge_context(wv.view_id)
 		unsafe {
 			if wv.handle != nil {

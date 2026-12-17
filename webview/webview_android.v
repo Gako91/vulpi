@@ -128,11 +128,13 @@ $if android {
 			if range_hdr != '' {
 				req_headers['Range'] = range_hdr
 			}
+			webview_id := if _ctx != nil { (&BridgeContext(_ctx)).view_id } else { u64(0) }
 			resp := resolve_native_protocol_request(ProtocolRequest{
-				uri:     raw_uri
-				method:  method
-				headers: req_headers
-				range:   range_hdr
+				uri:        raw_uri
+				method:     method
+				headers:    req_headers
+				range:      range_hdr
+				webview_id: webview_id
 			}) or {
 				err_bytes := err.msg().bytes()
 				hdrs := 'X-Content-Type-Options: nosniff\r\nCache-Control: no-store'
@@ -219,7 +221,11 @@ $if android {
 				router:                 &ipc.Router{}
 				view_id:                view_id
 				max_payload_bytes:      limit
-				allow_subframe_origins: cfg.allow_subframe_origins.clone()
+				allow_subframe_origins: if cfg.bridge_main_frame_only {
+					[]string{}
+				} else {
+					cfg.allow_subframe_origins.clone()
+				}
 				eval_script_fn:         android_eval_script_raw
 				frame_token:            token
 			}
@@ -231,10 +237,11 @@ $if android {
 			}
 			reg.mu.unlock()
 
-			source := wrap_android_bridge_script(bridge_script(), token,
-				cfg.allow_subframe_origins.len > 0)
-			debug_flag := if cfg.debug { 1 } else { 0 }
-			subframes_flag := if cfg.allow_subframe_origins.len > 0 { 1 } else { 0 }
+			allow_sub := !cfg.bridge_main_frame_only && cfg.allow_subframe_origins.len > 0
+			source := wrap_android_bridge_script(bridge_script_for_config(cfg), token,
+				allow_sub)
+			debug_flag := if effective_debug_for_config(cfg) { 1 } else { 0 }
+			subframes_flag := if allow_sub { 1 } else { 0 }
 			handle := C.vulpi_android_create(cfg.title.str, cfg.url.str, source.str,
 				debug_flag, subframes_flag, limit, voidptr(on_android_bridge_message),
 				voidptr(on_android_scheme_request), voidptr(on_android_nav_policy),
@@ -275,6 +282,11 @@ $if android {
 		wv.bridge_ctx.window = window
 		wv.bridge_ctx.origin = origin
 		wv.bridge_ctx.enabled = true
+		ctx := wv.bridge_ctx
+		mut preg := default_protocol_registry()
+		preg.register_webview_ipc_bin_invoke_handler(wv.view_id, fn [ctx] (req ProtocolRequest) ProtocolResponse {
+			return handle_bridge_ipc_bin_invoke(ctx, req)
+		})
 	}
 
 	// attach_async_queue configures a bounded worker pool for non-blocking IPC.
@@ -287,7 +299,14 @@ $if android {
 
 	// navigate loads `url` in the Android WebView.
 	pub fn (wv AndroidWebView) navigate(url string) ! {
-		validate_url_with_schemes(url, wv.cfg.custom_schemes)!
+		mut nav_schemes := merge_custom_schemes(wv.cfg)
+		for s in wv.cfg.allowed_schemes {
+			n := s.trim_space().to_lower()
+			if n != '' && n !in nav_schemes {
+				nav_schemes << n
+			}
+		}
+		validate_url_with_schemes(url, nav_schemes)!
 		assert_main_thread()!
 		if wv.closed || wv.handle == unsafe { nil } {
 			return BackendError{
@@ -440,6 +459,40 @@ $if android {
 		return out
 	}
 
+	// native_window_handle returns nil on Android (no desktop window handle).
+	pub fn (wv AndroidWebView) native_window_handle() voidptr {
+		_ = wv
+		return unsafe { nil }
+	}
+
+	// native_webview_handle returns the underlying opaque Android WebView handle.
+	pub fn (wv AndroidWebView) native_webview_handle() voidptr {
+		if wv.closed {
+			return unsafe { nil }
+		}
+		return wv.handle
+	}
+
+	// guard_status returns the hardening guard status for the Android WebView.
+	pub fn (wv AndroidWebView) guard_status() GuardStatus {
+		return GuardStatus{
+			disable_webrtc_active:     wv.cfg.disable_webrtc
+			disable_preconnect_active: wv.cfg.disable_link_preconnect
+			content_rules_active:      effective_content_rules_json(wv.cfg).trim_space() != ''
+		}
+	}
+
+	// is_visible reports whether the Android WebView has not been closed.
+	pub fn (wv AndroidWebView) is_visible() bool {
+		return !wv.closed && wv.handle != unsafe { nil }
+	}
+
+	// page_generation returns the current page generation counter (1 initially on Android).
+	pub fn (wv AndroidWebView) page_generation() u64 {
+		_ = wv
+		return 1
+	}
+
 	// close destroys the Java WebView handle and releases the BridgeContext. Idempotent.
 	pub fn (mut wv AndroidWebView) close() {
 		if wv.closed {
@@ -455,6 +508,7 @@ $if android {
 		reg.guards.delete(wv.view_id)
 		reg.mu.unlock()
 		unregister_mobile_view_target(wv.view_id)
+		default_protocol_registry().unregister_webview_schemes(wv.view_id)
 		release_bridge_context(wv.view_id)
 		unsafe {
 			if wv.handle != nil {

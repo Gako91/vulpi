@@ -7,6 +7,10 @@ import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.confinement
 
+$if linux {
+	fn C.pthread_sigmask(how i32, set &C.sigset_t, oldset &C.sigset_t) i32
+}
+
 const helper_c_src = '
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,8 +20,11 @@ const helper_c_src = '
 #include <io.h>
 #include <fcntl.h>
 #else
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -158,6 +165,104 @@ int main(int argc, char **argv) {
 		}
 		return 0;
 #endif
+	}
+	if (strcmp(mode, "spawn-bg-exit") == 0 && argc >= 3) {
+#ifdef _WIN32
+		return 0;
+#else
+		pid_t gc = fork();
+		if (gc == 0) {
+			close(STDIN_FILENO);
+			close(STDOUT_FILENO);
+			close(STDERR_FILENO);
+			for (int i = 0; i < 300; i++) usleep(100000);
+			_exit(0);
+		}
+		FILE *pf = fopen(argv[2], "wb");
+		if (pf) {
+			fprintf(pf, "%d", (int)gc);
+			fclose(pf);
+		}
+		return 0;
+#endif
+	}
+	if (strcmp(mode, "hold-pipes-exit") == 0 && argc >= 3) {
+#ifdef _WIN32
+		return 0;
+#else
+		pid_t gc = fork();
+		if (gc == 0) {
+			for (int i = 0; i < 40; i++) usleep(100000);
+			_exit(0);
+		}
+		FILE *pf = fopen(argv[2], "wb");
+		if (pf) {
+			fprintf(pf, "%d", (int)gc);
+			fclose(pf);
+		}
+		return 0;
+#endif
+	}
+	if (strcmp(mode, "close-stdin") == 0) {
+		fclose(stdin);
+#ifdef _WIN32
+		Sleep(150);
+#else
+		usleep(150000);
+#endif
+		return 0;
+	}
+	if (strcmp(mode, "sig-check") == 0) {
+#ifdef _WIN32
+		return 0;
+#else
+		sigset_t cur;
+		sigemptyset(&cur);
+		sigprocmask(SIG_SETMASK, NULL, &cur);
+		int usr1_blocked = sigismember(&cur, SIGUSR1);
+		struct sigaction sa;
+		sigaction(SIGPIPE, NULL, &sa);
+		int pipe_dfl = (sa.sa_handler == SIG_DFL) ? 1 : 0;
+		printf("usr1_blocked=%d pipe_dfl=%d\\n", usr1_blocked, pipe_dfl);
+		fflush(stdout);
+		return 0;
+#endif
+	}
+	if (strcmp(mode, "sys-runtime-check") == 0) {
+#ifdef __linux__
+		DIR *d = opendir("/usr/lib");
+		if (d != NULL) {
+			closedir(d);
+			return 61;
+		}
+		int dn = open("/dev/null", O_RDWR);
+		if (dn < 0) return 62;
+		close(dn);
+		int du = open("/dev/urandom", O_RDONLY);
+		if (du < 0) return 63;
+		close(du);
+		int dz = open("/dev/zero", O_RDONLY);
+		if (dz >= 0) {
+			close(dz);
+			return 64;
+		}
+		int smc = socket(43 /* AF_SMC */, SOCK_STREAM, 0);
+		if (smc >= 0) {
+			close(smc);
+			return 65;
+		}
+#endif
+		return 0;
+	}
+	if (strcmp(mode, "unix-socket-check") == 0) {
+#ifdef __linux__
+		int ufd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (ufd >= 0) {
+			close(ufd);
+			return 66;
+		}
+#endif
+		return 0;
 	}
 	if (strcmp(mode, "dez-confinement") == 0 && argc >= 6) {
 #ifdef _WIN32
@@ -1170,5 +1275,275 @@ fn test_resolve_bundled_binary_from() {
 		mut denied := false
 		resolve_bundled_binary_from(app_exe, bad, '') or { denied = true }
 		assert denied, 'expected denial for "${bad}"'
+	}
+}
+
+fn test_conf_4_through_14_sidecar_lifecycle_and_hardening() {
+	$if linux || macos {
+		base := os.join_path(os.temp_dir(), 'vulpi_sidecar_conf_gaps_${os.getpid()}')
+		os.rmdir_all(base) or {}
+		defer { os.rmdir_all(base) or {} }
+		os.mkdir_all(base)!
+		allowed_dir := os.join_path(base, 'allowed')
+		forbidden_dir := os.join_path(base, 'forbidden')
+		os.mkdir_all(allowed_dir)!
+		os.mkdir_all(forbidden_dir)!
+		os.write_file(os.join_path(forbidden_dir, 'secret.txt'), 'secret')!
+
+		helper := build_sidecar_test_helper(base, 'gap-probe')!
+		caps := confinement.capabilities()
+		can_enforce := $if linux {
+			caps.landlock_fs && caps.seccomp_bpf
+		} $else {
+			caps.seatbelt_exec
+		}
+
+		// CONF-13: Seatbelt profile omits broad /Library /usr/bin /bin /private/etc and unconditional env exec.
+		sb := build_sidecar_seatbelt_profile(confinement.ConfinementPolicy{
+			write_paths: [allowed_dir]
+		})
+		assert !sb.contains('(allow process-exec (literal "/usr/bin/env"))')
+		assert !sb.contains('(subpath "/Library")')
+		assert !sb.contains('(subpath "/usr/bin")')
+		assert sb.contains('(allow file-read* file-write* (literal "/dev/null"))')
+
+		mut reg := Registry{}
+		reg.register_profile(SidecarProfile{
+			name:               'gap-tool'
+			executable:         helper
+			allow_dynamic_args: true
+			arg_rules:          [
+				ArgRule{
+					kind:           .enum_value
+					allowed_values: ['spawn-bg-exit', 'hold-pipes-exit', 'close-stdin', 'sleep',
+						'sig-check', 'sys-runtime-check', 'read-file']
+					required:       true
+				},
+				ArgRule{
+					kind:       .regex
+					pattern:    r'^.+$'
+					required:   false
+					repeatable: true
+					max_repeat: 4
+				},
+			]
+		})!
+
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+
+		// CONF-4: Child resets blocked signal mask and SIGPIPE disposition.
+		$if linux {
+			mut block_set := C.sigset_t{}
+			mut old_set := C.sigset_t{}
+			C.sigemptyset(&block_set)
+			assert C.sigaddset(&block_set, C.SIGUSR1) == 0
+			assert C.pthread_sigmask(C.SIG_BLOCK, &block_set, &old_set) == 0
+			defer {
+				C.pthread_sigmask(C.SIG_SETMASK, &old_set, unsafe { nil })
+			}
+			sig_col := &StreamCollector{}
+			sig_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+				args: ['sig-check']
+			}, fn [sig_col] (ev SidecarStreamEvent) {
+				if ev.kind == .stdout {
+					mut c := unsafe { sig_col }
+					c.mu.lock()
+					defer { c.mu.unlock() }
+					c.stdout_buf << ev.chunk
+				}
+			})!
+			sig_res := mgr.wait_run(sig_id)!
+			assert sig_res.exit_code == 0
+			assert sig_col.stdout_buf.bytestr().contains('usr1_blocked=0 pipe_dfl=1')
+		}
+
+		// CONF-5: kill_pgid_on_exit (default true) kills detached grandchild after normal exit.
+		bg_pid_file := os.join_path(allowed_dir, 'bg.pid')
+		bg_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+			args: ['spawn-bg-exit', bg_pid_file]
+		}, unsafe { nil })!
+		bg_res := mgr.wait_run(bg_id)!
+		assert bg_res.exit_code == 0
+		bg_pid := os.read_file(bg_pid_file)!.trim_space().int()
+		assert bg_pid > 0
+		mut bg_dead := false
+		for _ in 0 .. 30 {
+			if C.kill(i32(bg_pid), 0) != 0 {
+				bg_dead = true
+				break
+			}
+			time.sleep(15 * time.millisecond)
+		}
+		assert bg_dead, 'background grandchild ${bg_pid} survived normal exit'
+
+		// CONF-6: timeout_ms covers pipe wait when grandchild holds stdout/stderr after child exits.
+		hp_pid_file := os.join_path(allowed_dir, 'hp.pid')
+		t0 := time.now()
+		hp_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+			args:       ['hold-pipes-exit', hp_pid_file]
+			timeout_ms: 200
+		}, unsafe { nil })!
+		hp_res := mgr.wait_run(hp_id)!
+		elapsed_ms := (time.now() - t0).milliseconds()
+		assert hp_res.timed_out
+		assert elapsed_ms < 2000, 'hold-pipes exceeded timeout: ${elapsed_ms}ms'
+		hp_pid := os.read_file(hp_pid_file)!.trim_space().int()
+		if hp_pid > 0 {
+			assert C.kill(i32(hp_pid), 0) != 0
+		}
+
+		// CONF-7: Writing to closed stdin returns clean error instead of killing host with SIGPIPE.
+		cs_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+			args: ['close-stdin']
+		}, unsafe { nil })!
+		time.sleep(40 * time.millisecond)
+		mut write_failed := false
+		for _ in 0 .. 10 {
+			mgr.write_stdin(cs_id, 'hello\n'.bytes()) or {
+				write_failed = true
+				break
+			}
+			time.sleep(20 * time.millisecond)
+		}
+		assert write_failed
+		_ = mgr.wait_run(cs_id)!
+
+		// CONF-8: cancel_run does not deadlock behind a blocked stdin write.
+		sl_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+			args: ['sleep']
+		}, unsafe { nil })!
+		write_done := chan bool{cap: 1}
+		spawn fn (mut m SidecarManager, id string, done chan bool) {
+			defer { done <- true }
+			big := []u8{len: 262144, init: u8(`A`)}
+			for _ in 0 .. 4 {
+				m.write_stdin(id, big) or { break }
+			}
+		}(mut mgr, sl_id, write_done)
+		time.sleep(30 * time.millisecond)
+		ct0 := time.now()
+		assert mgr.cancel_run(sl_id)
+		cancel_ms := (time.now() - ct0).milliseconds()
+		assert cancel_ms < 500, 'cancel_run blocked behind write_stdin for ${cancel_ms}ms'
+		_ = <-write_done
+		sl_res := mgr.wait_run(sl_id)!
+		assert sl_res.cancelled
+
+		// CONF-9 & CONF-10: Linux Landlock mandatory path error, non-mandatory partial rule enforcement, and device/lib rights.
+		$if linux {
+			if can_enforce {
+				missing_path := os.join_path(base, 'does-not-exist-landlock-rule')
+				mut m_err := ''
+				mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+					args:                 ['sys-runtime-check']
+					confinement_override: confinement.ConfinementPolicy{
+						mandatory:  true
+						read_paths: [missing_path]
+					}
+				}, unsafe { nil }) or { m_err = err.msg() }
+				assert m_err.contains(missing_path), 'mandatory error omitted path: ${m_err}'
+
+				// Non-mandatory missing rule skips only that rule and still confines valid paths.
+				nm_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+					args:                 ['read-file', os.join_path(forbidden_dir, 'secret.txt')]
+					confinement_override: confinement.ConfinementPolicy{
+						mandatory:  false
+						read_paths: [missing_path, allowed_dir]
+					}
+				}, unsafe { nil })!
+				nm_res := mgr.wait_run(nm_id)!
+				assert nm_res.exit_code == 42
+
+				// CONF-10: /usr/lib opendir denied, /dev/null RW allowed, /dev/urandom RO allowed, /dev/zero denied, AF_SMC denied.
+				sr_id := mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+					args:                 ['sys-runtime-check']
+					confinement_override: confinement.ConfinementPolicy{
+						mandatory:      true
+						read_paths:     [allowed_dir]
+						strict_seccomp: true
+					}
+				}, unsafe { nil })!
+				sr_res := mgr.wait_run(sr_id)!
+				assert sr_res.exit_code == 0, 'sys-runtime-check failed with exit_code=${sr_res.exit_code}'
+			}
+		}
+
+		// CONF-11: shutdown_with_timeout completes cleanly within deadline.
+		_ = mgr.spawn_streaming('gap-tool', SidecarRunOptions{
+			args: ['sleep']
+		}, unsafe { nil })!
+		mgr.shutdown_with_timeout(1500)!
+		assert mgr.active_runs().len == 0
+
+		// Shard 2 #2: confinement_override rejects weakening deny_unix_sockets, isolate_ipc, or allow_read_dir_on_lib,
+		// and deny_unix_sockets alone triggers seccomp enforcement on Linux.
+		mut hard_reg := Registry{}
+		hard_reg.register_profile(SidecarProfile{
+			name:        'hard-unix'
+			executable:  helper
+			fixed_args:  ['sig-check']
+			confinement: confinement.ConfinementPolicy{
+				deny_unix_sockets:     true
+				isolate_ipc:           true
+				allow_read_dir_on_lib: false
+				allow_network:         true
+			}
+		})!
+		mut hard_mgr := new_sidecar_manager(hard_reg)
+		defer { hard_mgr.shutdown() }
+
+		mut weaken_unix := false
+		hard_mgr.spawn_streaming('hard-unix', SidecarRunOptions{
+			confinement_override: confinement.ConfinementPolicy{
+				deny_unix_sockets: false
+				isolate_ipc:       true
+				allow_network:     true
+			}
+		}, unsafe { nil }) or { weaken_unix = true }
+		assert weaken_unix, 'confinement_override must reject clearing deny_unix_sockets'
+
+		mut weaken_ipc := false
+		hard_mgr.spawn_streaming('hard-unix', SidecarRunOptions{
+			confinement_override: confinement.ConfinementPolicy{
+				deny_unix_sockets: true
+				isolate_ipc:       false
+				allow_network:     true
+			}
+		}, unsafe { nil }) or { weaken_ipc = true }
+		assert weaken_ipc, 'confinement_override must reject clearing isolate_ipc'
+
+		mut weaken_libdir := false
+		hard_mgr.spawn_streaming('hard-unix', SidecarRunOptions{
+			confinement_override: confinement.ConfinementPolicy{
+				deny_unix_sockets:     true
+				isolate_ipc:           true
+				allow_read_dir_on_lib: true
+				allow_network:         true
+			}
+		}, unsafe { nil }) or { weaken_libdir = true }
+		assert weaken_libdir, 'confinement_override must reject enabling allow_read_dir_on_lib'
+
+		$if linux {
+			if can_enforce {
+				// With deny_unix_sockets: true (and mandatory=false, strict_seccomp=false, allow_network=true),
+				// seccomp must still be enabled and block socket(AF_UNIX, SOCK_STREAM, 0) inside child.
+				mut unix_reg := Registry{}
+				unix_reg.register_profile(SidecarProfile{
+					name:        'unix-deny-check'
+					executable:  helper
+					fixed_args:  ['unix-socket-check']
+					confinement: confinement.ConfinementPolicy{
+						deny_unix_sockets: true
+						allow_network:     true
+					}
+				})!
+				mut unix_mgr := new_sidecar_manager(unix_reg)
+				defer { unix_mgr.shutdown() }
+				u_id := unix_mgr.spawn_streaming('unix-deny-check', SidecarRunOptions{}, unsafe { nil })!
+				u_res := unix_mgr.wait_run(u_id)!
+				assert u_res.exit_code == 0, 'deny_unix_sockets did not block AF_UNIX (exit_code=${u_res.exit_code})'
+			}
+		}
 	}
 }
