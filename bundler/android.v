@@ -155,7 +155,10 @@ pub fn (c PackageConfig) android_manifest_xml() !string {
 	lines << '            android:name="dev.vulpi.runtime.VulpiActivity"'
 	lines << '            android:exported="true"'
 	lines << '            android:launchMode="singleTask"'
-	lines << '            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"${orientation_attr}>'
+	// The V runtime cannot be started twice in one process, so the activity
+	// must not be recreated in place: declare every common configuration
+	// change (the WebView adapts on its own, e.g. `prefers-color-scheme`).
+	lines << '            android:configChanges="${android_activity_config_changes}"${orientation_attr}>'
 	lines << '            <intent-filter>'
 	lines << '                <action android:name="android.intent.action.MAIN" />'
 	lines << '                <category android:name="android.intent.category.LAUNCHER" />'
@@ -217,6 +220,10 @@ pub fn (c PackageConfig) android_strings_xml() !string {
 		'</resources>',
 	].join('\n') + '\n'
 }
+
+// android_activity_config_changes lists the configuration changes that
+// `VulpiActivity` handles itself instead of being destroyed and recreated.
+pub const android_activity_config_changes = 'orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode|locale|layoutDirection|fontScale|density|keyboard|navigation'
 
 // vulpi_activity_java returns `dev/vulpi/runtime/VulpiActivity.java` using the
 // fixed `dev.vulpi.runtime` package so JNI symbol names remain independent of
@@ -339,6 +346,12 @@ public class VulpiActivity extends Activity {
             VulpiBridge.destroy(this.bridge.getNativeHandle());
         }
         super.onDestroy();
+        // The V runtime cannot run main a second time in this process: on
+        // the next launch nativeInit would re-run it and the reset closure
+        // state crashes the app (SIGSEGV). End the process now so every
+        // launch starts fresh. killProcess skips native global destructors,
+        // which would otherwise race the WebView RenderThread teardown.
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     @Override

@@ -30,6 +30,12 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
   `"null"`. `unwrap_android_bridge_message` treated it as an origin mismatch and dropped every
   `invoke`, so promises never settled. A host-less origin matching the native origin's custom
   scheme is now handled like `"null"`; http(s) origins and subframes still fail closed.
+- **Android: Crash When Relaunching a Closed App:** Closing the app destroys `VulpiActivity` but
+  Android keeps the process alive. On the next launch `nativeInit` found no open window and ran
+  the V `main` again in that process; V's second `_vinit` resets the closure state without
+  rebuilding it, so the first closure call crashed with `SIGSEGV`. `onDestroy` now ends the
+  process after the native teardown, and the activity declares the common configuration changes
+  (`uiMode`, `locale`, `fontScale`, `density`, ...) so it is not recreated in place.
 
 ## [0.20.1] - 2026-12-17
 
