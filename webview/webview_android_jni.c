@@ -52,6 +52,8 @@ extern int GC_thread_is_registered(void) __attribute__((weak));
 extern int GC_get_stack_base(struct vulpi_gc_stack_base *) __attribute__((weak));
 extern int GC_register_my_thread(const struct vulpi_gc_stack_base *) __attribute__((weak));
 extern int GC_unregister_my_thread(void) __attribute__((weak));
+extern void GC_init(void) __attribute__((weak));
+extern void GC_allow_register_threads(void) __attribute__((weak));
 #endif
 
 // V's entry point when compiled with `-Dmain=vulpi_v_main`.
@@ -149,6 +151,24 @@ static VulpiGcGuard vulpi_gc_enter(void) {
 	}
 #endif
 	return guard;
+}
+
+// vulpi_gc_enable_thread_registration initializes Boehm GC on the calling
+// thread (the Activity UI thread, which runs `vulpi_v_main`) and enables
+// explicit thread registration. Without it, the first GC_register_my_thread
+// call from vulpi_gc_enter aborts the process with "Threads explicit
+// registering is not previously enabled". GC init is idempotent, so V's own
+// GC_INIT in `vulpi_v_main` is unaffected.
+static void vulpi_gc_enable_thread_registration(void) {
+#ifdef VULPI_HAS_GC_H
+	GC_INIT();
+	GC_allow_register_threads();
+#else
+	if (GC_init && GC_allow_register_threads) {
+		GC_init();
+		GC_allow_register_threads();
+	}
+#endif
 }
 
 static void vulpi_gc_leave(VulpiGcGuard guard) {
@@ -843,6 +863,7 @@ JNIEXPORT void JNICALL Java_dev_vulpi_runtime_VulpiBridge_nativeInit(
 	if (should_start) {
 		if (vulpi_v_main != NULL) {
 			char *argv[] = {"vulpi", NULL};
+			vulpi_gc_enable_thread_registration();
 			vulpi_v_main(1, argv);
 		} else {
 			VULPI_LOGE("vulpi_v_main symbol missing; link with -Dmain=vulpi_v_main");

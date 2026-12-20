@@ -304,3 +304,38 @@ fn test_mobile_bundler_m2_deep_links_permissions_and_status_bar() ! {
 	assert plist.contains('<key>NSPhotoLibraryUsageDescription</key>')
 	assert plist.contains('<key>NSFaceIDUsageDescription</key>')
 }
+
+fn test_android_v_codegen_targets_each_abi_arch() ! {
+	assert v_arch_for_android_abi('arm64-v8a')! == 'arm64'
+	assert v_arch_for_android_abi('armeabi-v7a')! == 'arm32'
+	assert v_arch_for_android_abi('x86_64')! == 'amd64'
+	assert v_arch_for_android_abi('x86')! == 'i386'
+	if _ := v_arch_for_android_abi('mips') {
+		assert false, 'expected unsupported ABI to be rejected'
+	}
+
+	// `v -os android` without `-arch` bakes the host CPU's closure
+	// trampolines into the library, which crashes (SIGILL) on the device.
+	cmd := android_v_codegen_cmd('v', 'arm64-v8a', true, '/tmp/out.c', '')!
+	assert cmd == ['v', '-no-parallel', '-os', 'android', '-arch', 'arm64', '-prod', '-o', '/tmp/out.c',
+		'.']
+	dbg := android_v_codegen_cmd('v', 'x86_64', false, '/tmp/x.c', ' main.v ')!
+	assert dbg == ['v', '-no-parallel', '-os', 'android', '-arch', 'amd64', '-o', '/tmp/x.c', 'main.v']
+
+	// Each ABI gets its own translation unit.
+	assert android_c_file_name('arm64-v8a') != android_c_file_name('x86_64')
+}
+
+fn test_android_jni_enables_gc_thread_registration_before_v_main() ! {
+	jni := os.read_file(os.join_path(@VMODROOT, 'webview', 'webview_android_jni.c'))!
+	enable_idx := jni.index('vulpi_gc_enable_thread_registration();') or {
+		assert false, 'JNI glue must enable GC thread registration'
+		return
+	}
+	main_idx := jni.index('vulpi_v_main(1, argv);') or {
+		assert false, 'JNI glue must start vulpi_v_main'
+		return
+	}
+	assert enable_idx < main_idx
+	assert jni.contains('GC_allow_register_threads();')
+}
