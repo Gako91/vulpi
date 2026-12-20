@@ -68,6 +68,41 @@ fn test_android_bridge_envelope_unwrapping_and_opaque_origin() {
 	assert failed
 }
 
+// test_android_bridge_accepts_host_less_custom_scheme_origin verifies that a
+// top-level vulpi:// page is accepted when Android WebView reports
+// window.origin as the bare "vulpi://", as newer WebView versions do.
+fn test_android_bridge_accepts_host_less_custom_scheme_origin() {
+	tok := 'tok-android-1234'
+	raw := '{"__vulpi_t":"tok-android-1234","__vulpi_top":true,"__vulpi_u":"vulpi://app/index.html","__vulpi_o":"vulpi://","__vulpi_m":"ping"}'
+	msg, orig := unwrap_android_bridge_message(raw, tok, 'vulpi://app', true, []string{})!
+	assert msg == 'ping'
+	assert orig == 'vulpi://app'
+
+	// The bare scheme must still match the native origin's scheme.
+	raw_other := '{"__vulpi_t":"tok-android-1234","__vulpi_top":true,"__vulpi_u":"vulpi://app/index.html","__vulpi_o":"evil://","__vulpi_m":"ping"}'
+	mut failed := false
+	unwrap_android_bridge_message(raw_other, tok, 'vulpi://app', true, []string{}) or {
+		failed = true
+	}
+	assert failed
+
+	// A host-less http(s) origin is never accepted.
+	raw_https := '{"__vulpi_t":"tok-android-1234","__vulpi_top":true,"__vulpi_u":"https://evil.com/","__vulpi_o":"https://","__vulpi_m":"ping"}'
+	failed = false
+	unwrap_android_bridge_message(raw_https, tok, 'https://evil.com', true, []string{}) or {
+		failed = true
+	}
+	assert failed
+
+	// Subframes keep failing closed with a host-less origin.
+	raw_sub := '{"__vulpi_t":"tok-android-1234","__vulpi_top":false,"__vulpi_u":"vulpi://app/sub.html","__vulpi_o":"vulpi://","__vulpi_m":"ping"}'
+	failed = false
+	unwrap_android_bridge_message(raw_sub, tok, 'vulpi://app', false, ['vulpi://app']) or {
+		failed = true
+	}
+	assert failed
+}
+
 // test_mobile_lifecycle_dispatch_forwards_valid_codes verifies native code mapping.
 fn test_mobile_lifecycle_dispatch_forwards_valid_codes() {
 	mut events := []platform.MobileLifecycleEvent{}

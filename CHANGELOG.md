@@ -13,6 +13,24 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
   reload the page without a rebuild. Both are refused in release builds. See
   [`docs/dev_reload.md`](docs/dev_reload.md).
 
+### Fixed
+
+- **Android: Crash at Launch From Host-Architecture Closure Trampolines:** `vulpi build --target
+  android` ran `v -os android` without `-arch`, so V emitted the *host* CPU's closure
+  trampolines (x86-64 on most workstations) into `libvulpi_app.so`. Any V closure, including
+  the runtime's own lifecycle handler, then crashed the app on the device with `SIGILL`. The
+  bundler now generates one C unit per ABI (`vulpi_android_<abi>.c`) with the matching
+  `-arch` (`arm64`, `arm32`, `amd64`, `i386`).
+- **Android: Boehm GC Abort on First JNI Callback:** `webview_android_jni.c` registers JNI
+  threads with `GC_register_my_thread`, which aborts with "Threads explicit registering is not
+  previously enabled" unless `GC_allow_register_threads` was called first. The JNI glue now
+  initializes the collector and enables explicit thread registration before `vulpi_v_main`.
+- **Android: IPC Silently Dropped on Newer WebView Versions:** For a `vulpi://app` page, newer
+  Android WebView versions report `window.origin` as the bare `"vulpi://"` instead of
+  `"null"`. `unwrap_android_bridge_message` treated it as an origin mismatch and dropped every
+  `invoke`, so promises never settled. A host-less origin matching the native origin's custom
+  scheme is now handled like `"null"`; http(s) origins and subframes still fail closed.
+
 ## [0.20.1] - 2026-12-17
 
 ### Fixed

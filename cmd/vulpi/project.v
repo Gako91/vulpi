@@ -222,7 +222,8 @@ pub fn make_mobile_build_plan_with_version(project_dir string, project_name stri
 	}
 	v_os := if target == 'android' { 'android' } else { 'ios' }
 	stage_c := match target {
-		'android' { 'target/mobile/android/stage/vulpi_android.c' }
+		// The bundler emits one C unit per ABI; the plan shows the default ABI.
+		'android' { 'target/mobile/android/stage/vulpi_android_arm64-v8a.c' }
 		'ios-sim' { 'target/mobile/ios-sim/stage/vulpi_ios.c' }
 		else { 'target/mobile/ios/stage/vulpi_ios.c' }
 	}
@@ -234,6 +235,10 @@ pub fn make_mobile_build_plan_with_version(project_dir string, project_name stri
 	}
 	cmd << '-os'
 	cmd << v_os
+	if target == 'android' {
+		cmd << '-arch'
+		cmd << 'arm64'
+	}
 	cmd << '-o'
 	cmd << stage_c
 	cmd << v_target

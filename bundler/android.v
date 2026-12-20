@@ -1980,6 +1980,40 @@ fn find_sdk_tool(dir string, name string) !string {
 	}
 }
 
+// v_arch_for_android_abi maps an Android ABI to the `v -arch` value whose
+// architecture-dependent code must be compiled into that ABI's library.
+pub fn v_arch_for_android_abi(abi string) !string {
+	return match abi {
+		'arm64-v8a' { 'arm64' }
+		'armeabi-v7a' { 'arm32' }
+		'x86_64' { 'amd64' }
+		'x86' { 'i386' }
+		else {
+			AndroidBuildError{
+				message: 'unsupported Android ABI "${abi}"'
+			}
+		}
+	}
+}
+
+// android_c_file_name is the staged C translation unit V emits for `abi`.
+pub fn android_c_file_name(abi string) string {
+	return 'vulpi_android_${abi}.c'
+}
+
+// android_v_codegen_cmd builds the `v -os android -arch <arch>` command that
+// emits the C translation unit for `abi` into `c_out`.
+pub fn android_v_codegen_cmd(v_exe string, abi string, release_mode bool, c_out string, entry_target string) ![]string {
+	mut cmd := [v_exe, '-no-parallel', '-os', 'android', '-arch', v_arch_for_android_abi(abi)!]
+	if release_mode {
+		cmd << '-prod'
+	}
+	cmd << '-o'
+	cmd << c_out
+	cmd << if entry_target.trim_space() == '' { '.' } else { entry_target.trim_space() }
+	return cmd
+}
+
 // ndk_clang_for_abi resolves the NDK LLVM clang binary for `abi` and `api_level`.
 pub fn ndk_clang_for_abi(ndk_root string, abi string, api_level int) !string {
 	triple := match abi {
@@ -2160,32 +2194,14 @@ pub fn (c PackageConfig) build_android_apk(source_dir string, entry_target strin
 	os.mkdir_all(stage_dir)!
 	c.materialize_android_project(source_dir, stage_dir)!
 
-	// 1. Emit Android C translation unit from V.
-	c_out := os.join_path(stage_dir, 'vulpi_android.c')
+	// 1. V is run once per ABI, inside the loop below: `v -os android` alone
+	// resolves architecture-dependent code (e.g. the closure trampolines in
+	// vlib/builtin/closure) for the *host* CPU, so it must be told the target
+	// `-arch` of each ABI.
 	v_exe := os.find_abs_path_of_executable('v') or { 'v' }
-	mut v_cmd := [v_exe, '-no-parallel', '-os', 'android']
-	if release_mode {
-		v_cmd << '-prod'
-	}
-	v_cmd << '-o'
-	v_cmd << c_out
-	v_cmd << if entry_target.trim_space() == '' { '.' } else { entry_target.trim_space() }
-	v_res := run_in_dir(source_dir, v_cmd)
-	if v_res.exit_code != 0 {
-		return AndroidBuildError{
-			message: 'v -os android codegen failed (exit ${v_res.exit_code}): ${v_res.output.trim_space()}'
-		}
-	}
-	c_text := os.read_file(c_out) or { '' }
-	if c_text != '' && !c_text.contains('int android_print(') {
-		os.write_file(c_out, 'int android_print(void *stream, const char *format, ...);\n' +
-			c_text)!
-	}
-	needs_mbedtls := c_text.contains('mbedtls_')
 	webview_dir := os.join_path(vulpi_root, 'webview')
 
 	// 2. Compile libvulpi_app.so for each requested ABI.
-	runtime_c_files := collect_v_runtime_c_files(vexeroot, true, needs_mbedtls)
 	gc_inc := os.join_path(vexeroot, 'thirdparty', 'libgc', 'include')
 	atomic_inc := os.join_path(vexeroot, 'thirdparty', 'stdatomic', 'nix')
 	mbedtls_inc := os.join_path(vexeroot, 'thirdparty', 'mbedtls', 'include')
@@ -2200,6 +2216,23 @@ pub fn (c PackageConfig) build_android_apk(source_dir string, entry_target strin
 		lib_dir := os.join_path(stage_dir, 'lib', abi)
 		os.mkdir_all(obj_dir)!
 		os.mkdir_all(lib_dir)!
+
+		// Emit this ABI's C translation unit from V.
+		c_out := os.join_path(stage_dir, android_c_file_name(abi))
+		v_cmd := android_v_codegen_cmd(v_exe, abi, release_mode, c_out, entry_target)!
+		v_res := run_in_dir(source_dir, v_cmd)
+		if v_res.exit_code != 0 {
+			return AndroidBuildError{
+				message: 'v -os android codegen failed for ${abi} (exit ${v_res.exit_code}): ${v_res.output.trim_space()}'
+			}
+		}
+		c_text := os.read_file(c_out) or { '' }
+		if c_text != '' && !c_text.contains('int android_print(') {
+			os.write_file(c_out, 'int android_print(void *stream, const char *format, ...);\n' +
+				c_text)!
+		}
+		needs_mbedtls := c_text.contains('mbedtls_')
+		runtime_c_files := collect_v_runtime_c_files(vexeroot, true, needs_mbedtls)
 
 		mut common_cflags := [
 			'-fPIC',
