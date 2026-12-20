@@ -320,8 +320,11 @@ pub fn unwrap_android_bridge_message(raw string, expected_token string, native_o
 		if resolved_top == '' {
 			return error('webview.android: top frame has empty/unsafe origin')
 		}
-		if js_orig == '' || js_orig == 'null' {
-			// Android WebView reports window.origin === "null" for custom schemes like vulpi://.
+		if js_orig == '' || js_orig == 'null' || is_host_less_custom_origin(js_orig, resolved_top) {
+			// For custom schemes like vulpi://, Android WebView reports
+			// window.origin as "null" (older versions) or as the bare
+			// "vulpi://" without a host (newer versions). Neither carries the
+			// host, so the native origin is authoritative.
 			if resolved_top.starts_with('http://') || resolved_top.starts_with('https://') {
 				return error('webview.android: opaque top-frame origin denied for ${resolved_top}')
 			}
@@ -344,6 +347,19 @@ pub fn unwrap_android_bridge_message(raw string, expected_token string, native_o
 		return error('webview.android: subframe JS origin "${js_orig}" does not match "${sub_origin}"')
 	}
 	return env.msg, sub_origin
+}
+
+// is_host_less_custom_origin reports whether `js_origin` is the bare
+// `<scheme>://` serialization of `native_origin`'s custom (non-HTTP) scheme.
+fn is_host_less_custom_origin(js_origin string, native_origin string) bool {
+	if !js_origin.ends_with('://') {
+		return false
+	}
+	scheme := js_origin.all_before('://')
+	if scheme == '' || scheme in ['http', 'https', 'file', 'data', 'blob', 'javascript', 'vbscript'] {
+		return false
+	}
+	return native_origin.starts_with(js_origin)
 }
 
 // MobileLifecycleCallback receives native Android/iOS lifecycle transitions.

@@ -25,6 +25,11 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
   threads with `GC_register_my_thread`, which aborts with "Threads explicit registering is not
   previously enabled" unless `GC_allow_register_threads` was called first. The JNI glue now
   initializes the collector and enables explicit thread registration before `vulpi_v_main`.
+- **Android: IPC Silently Dropped on Newer WebView Versions:** For a `vulpi://app` page, newer
+  Android WebView versions report `window.origin` as the bare `"vulpi://"` instead of
+  `"null"`. `unwrap_android_bridge_message` treated it as an origin mismatch and dropped every
+  `invoke`, so promises never settled. A host-less origin matching the native origin's custom
+  scheme is now handled like `"null"`; http(s) origins and subframes still fail closed.
 
 ## [0.20.1] - 2026-12-17
 
