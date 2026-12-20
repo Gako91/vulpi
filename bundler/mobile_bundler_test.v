@@ -125,6 +125,39 @@ fn test_android_manifest_and_java_security_invariants() {
 	assert bridge_java.contains("frame-ancestors 'none'")
 }
 
+// test_android_activity_never_restarts_v_main_in_process verifies that the
+// activity is not recreated on common configuration changes and that
+// onDestroy ends the process after the native teardown, since the V runtime
+// cannot run main twice in one process.
+fn test_android_activity_never_restarts_v_main_in_process() {
+	cfg := PackageConfig{
+		name:      'vulpi-probe'
+		version:   '0.17.0'
+		binary:    'vulpi-probe'
+		bundle_id: 'dev.vulpi.probe'
+	}
+	manifest := cfg.android_manifest_xml()!
+	declared := android_activity_config_changes.split('|')
+	for change in ['orientation', 'screenSize', 'keyboardHidden', 'uiMode', 'locale', 'fontScale',
+		'density'] {
+		assert change in declared, change
+	}
+	assert manifest.contains('android:configChanges="${android_activity_config_changes}"')
+
+	activity_java := vulpi_activity_java()
+	on_destroy := activity_java.all_after('protected void onDestroy() {').all_before('public void onLowMemory()')
+	lifecycle_idx := on_destroy.index('VulpiBridge.nativeOnLifecycle(5);') or { -1 }
+	destroy_idx := on_destroy.index('VulpiBridge.destroy(') or { -1 }
+	super_idx := on_destroy.index('super.onDestroy();') or { -1 }
+	kill_idx := on_destroy.index('android.os.Process.killProcess(android.os.Process.myPid());') or {
+		-1
+	}
+	assert lifecycle_idx >= 0
+	assert destroy_idx > lifecycle_idx
+	assert super_idx > destroy_idx
+	assert kill_idx > super_idx
+}
+
 fn test_materialize_android_project_and_fail_closed_aab() {
 	root := os.join_path(os.temp_dir(), 'vulpi-android-mat-${os.getpid()}')
 	os.rmdir_all(root) or {}
