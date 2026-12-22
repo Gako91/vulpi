@@ -11,6 +11,15 @@ the libsecret runtime and an unlocked or unlockable secret service.
 Native vault failures return errors; there is no plaintext fallback.
 OS vaults handle encryption at rest according to their policies.
 
+On Android, each secret is encrypted with AES-256-GCM under a key that
+is generated inside the Android Keystore (alias `vulpi.credential.<app_id>`)
+and never leaves it. Only the IV and ciphertext are stored, in the app's
+private `vulpi_credentials` SharedPreferences; the `app_id/key` entry name
+is bound as associated data. An entry that no longer decrypts (key
+invalidated, data altered) is deleted and reported missing, so the app
+falls back to signing in again. The calls go through JNI from any thread
+and need the activity to be running. iOS is not supported yet.
+
 The namespace avoids accidental collisions, not isolation from other
 same-user software. Keep secrets out of logs and frontend IPC.
 Only the temporary native result buffer is wiped; V strings and OS

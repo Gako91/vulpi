@@ -1208,6 +1208,106 @@ public class VulpiBridge {
         });
     }
 
+    // ---------- Secure credential storage (webview.CredentialStore) ----------
+    // Each secret is encrypted with AES-256-GCM under a key generated inside
+    // the Android Keystore (it never leaves it); only the IV and ciphertext
+    // are written, Base64-encoded, to private SharedPreferences. The entry
+    // name is bound as associated data so ciphertexts cannot be swapped.
+    private static final String CREDENTIAL_PREFS = "vulpi_credentials";
+    private static final String CREDENTIAL_ALIAS_PREFIX = "vulpi.credential.";
+
+    private static Context credentialContext() {
+        VulpiBridge target = primaryInstance;
+        return target != null ? target.activity.getApplicationContext() : null;
+    }
+
+    private static javax.crypto.SecretKey credentialKey(String app, boolean create) throws Exception {
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        String alias = CREDENTIAL_ALIAS_PREFIX + app;
+        java.security.Key existing = ks.getKey(alias, null);
+        if (existing instanceof javax.crypto.SecretKey) return (javax.crypto.SecretKey) existing;
+        if (!create) return null;
+        javax.crypto.KeyGenerator gen = javax.crypto.KeyGenerator.getInstance(
+                android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        gen.init(new android.security.keystore.KeyGenParameterSpec.Builder(alias,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                        | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build());
+        return gen.generateKey();
+    }
+
+    private static String credentialEntry(String app, String key) {
+        return app + "/" + key;
+    }
+
+    public static boolean credentialSet(String app, String key, byte[] value) {
+        Context ctx = credentialContext();
+        if (ctx == null || app == null || key == null || value == null) return false;
+        try {
+            String entry = credentialEntry(app, key);
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, credentialKey(app, true));
+            cipher.updateAAD(entry.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] iv = cipher.getIV();
+            byte[] ct = cipher.doFinal(value);
+            byte[] blob = new byte[1 + iv.length + ct.length];
+            blob[0] = (byte) iv.length;
+            System.arraycopy(iv, 0, blob, 1, iv.length);
+            System.arraycopy(ct, 0, blob, 1 + iv.length, ct.length);
+            return ctx.getSharedPreferences(CREDENTIAL_PREFS, Context.MODE_PRIVATE).edit()
+                    .putString(entry, android.util.Base64.encodeToString(blob, android.util.Base64.NO_WRAP))
+                    .commit();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // Returns null on vault error, {0} when the entry is missing, or {1, secret...}.
+    // An entry that no longer decrypts (key invalidated, data tampered) is
+    // removed and reported missing: the caller must sign in again.
+    public static byte[] credentialGet(String app, String key) {
+        Context ctx = credentialContext();
+        if (ctx == null || app == null || key == null) return null;
+        String entry = credentialEntry(app, key);
+        android.content.SharedPreferences prefs = ctx.getSharedPreferences(CREDENTIAL_PREFS, Context.MODE_PRIVATE);
+        String stored = prefs.getString(entry, null);
+        if (stored == null) return new byte[] { 0 };
+        try {
+            javax.crypto.SecretKey sk = credentialKey(app, false);
+            if (sk == null) throw new java.security.GeneralSecurityException("missing key");
+            byte[] blob = android.util.Base64.decode(stored, android.util.Base64.NO_WRAP);
+            if (blob.length < 2) throw new java.security.GeneralSecurityException("bad blob");
+            int ivLen = blob[0] & 0xff;
+            if (ivLen <= 0 || 1 + ivLen >= blob.length) throw new java.security.GeneralSecurityException("bad blob");
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, sk,
+                    new javax.crypto.spec.GCMParameterSpec(128, blob, 1, ivLen));
+            cipher.updateAAD(entry.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] plain = cipher.doFinal(blob, 1 + ivLen, blob.length - 1 - ivLen);
+            byte[] out = new byte[1 + plain.length];
+            out[0] = 1;
+            System.arraycopy(plain, 0, out, 1, plain.length);
+            java.util.Arrays.fill(plain, (byte) 0);
+            return out;
+        } catch (java.security.GeneralSecurityException | IllegalArgumentException e) {
+            prefs.edit().remove(entry).commit();
+            return new byte[] { 0 };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean credentialDelete(String app, String key) {
+        Context ctx = credentialContext();
+        if (ctx == null || app == null || key == null) return false;
+        return ctx.getSharedPreferences(CREDENTIAL_PREFS, Context.MODE_PRIVATE).edit()
+                .remove(credentialEntry(app, key)).commit();
+    }
+
     public static boolean canShare() {
         return primaryInstance != null;
     }
