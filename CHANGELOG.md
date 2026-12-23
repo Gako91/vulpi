@@ -4,6 +4,16 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android camera/gallery permission never requested:** `VulpiBridge.capturePhoto`, `pickImages`
+  and `scanBarcode` only called `checkPermission`, so on a fresh install `camera.capture_photo`,
+  `camera.pick_image` and `camera.scan_barcode` returned `PermissionDeniedError` without ever
+  showing the system dialog, even with `camera` / `photos` declared. They now call
+  `requestPermission` (they already run off the UI thread), which prompts when the permission is
+  undecided and returns the current state otherwise. Covered by
+  `test_android_media_requests_runtime_permission`.
+
 ## [0.22.2] - 2026-12-23
 
 ### Added
