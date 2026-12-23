@@ -158,7 +158,8 @@ pub fn (c PackageConfig) android_manifest_xml() !string {
 	// The V runtime cannot be started twice in one process, so the activity
 	// must not be recreated in place: declare every common configuration
 	// change (the WebView adapts on its own, e.g. `prefers-color-scheme`).
-	lines << '            android:configChanges="${android_activity_config_changes}"${orientation_attr}>'
+	lines << '            android:configChanges="${android_activity_config_changes}"'
+	lines << '            android:theme="${android_activity_theme}"${orientation_attr}>'
 	lines << '            <intent-filter>'
 	lines << '                <action android:name="android.intent.action.MAIN" />'
 	lines << '                <category android:name="android.intent.category.LAUNCHER" />'
@@ -220,6 +221,12 @@ pub fn (c PackageConfig) android_strings_xml() !string {
 		'</resources>',
 	].join('\n') + '\n'
 }
+
+// android_activity_theme is the framework theme of `VulpiActivity`. The
+// WebView fills the whole window, so the activity must not draw the default
+// title/action bar above the page. `DeviceDefault` keeps the OEM look for
+// system UI; `Light` gives a white window background before the first paint.
+pub const android_activity_theme = '@android:style/Theme.DeviceDefault.Light.NoActionBar'
 
 // android_activity_config_changes lists the configuration changes that
 // `VulpiActivity` handles itself instead of being destroyed and recreated.

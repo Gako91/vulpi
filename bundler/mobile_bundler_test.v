@@ -125,6 +125,22 @@ fn test_android_manifest_and_java_security_invariants() {
 	assert bridge_java.contains("frame-ancestors 'none'")
 }
 
+// test_android_activity_has_no_action_bar verifies that the activity uses a
+// NoActionBar theme, so no native title bar is drawn above the WebView.
+fn test_android_activity_has_no_action_bar() {
+	cfg := PackageConfig{
+		name:      'vulpi-probe'
+		version:   '0.17.0'
+		binary:    'vulpi-probe'
+		bundle_id: 'dev.vulpi.probe'
+	}
+	manifest := cfg.android_manifest_xml()!
+	assert android_activity_theme.ends_with('.NoActionBar')
+	activity := manifest.all_after('<activity').all_before('>')
+	assert activity.contains('android:theme="${android_activity_theme}"')
+	assert manifest.count('android:theme=') == 1
+}
+
 // test_android_activity_never_restarts_v_main_in_process verifies that the
 // activity is not recreated on common configuration changes and that
 // onDestroy ends the process after the native teardown, since the V runtime

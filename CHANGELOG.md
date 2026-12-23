@@ -4,6 +4,14 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android action bar above the WebView (`bundler/android.v`):** `VulpiActivity` had no theme
+  in the generated `AndroidManifest.xml`, so Android drew its default title/action bar (with the
+  app label) above the full-window WebView. The activity now declares
+  `@android:style/Theme.DeviceDefault.Light.NoActionBar` (`android_activity_theme`), covered by
+  `test_android_activity_has_no_action_bar`.
+
 ## [0.22.1] - 2026-12-22
 
 ### Added
