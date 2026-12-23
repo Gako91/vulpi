@@ -40,7 +40,7 @@ pub fn (store CredentialStore) set(key string, value string) ! {
 	if value.contains('\0') || value.len > 2048 {
 		return error('secure storage: secret exceeds limit or contains NUL')
 	}
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android {
 		native_credential_set(store.app_id, key, value)!
 	} $else {
 		return unsupported_error('secure storage')
@@ -50,7 +50,7 @@ pub fn (store CredentialStore) set(key string, value string) ! {
 // get explicitly retrieves one app-owned credential from the OS vault.
 pub fn (store CredentialStore) get(key string) !CredentialValue {
 	store.validate(key)!
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android {
 		return native_credential_get(store.app_id, key)
 	} $else {
 		return unsupported_error('secure storage')
@@ -60,7 +60,7 @@ pub fn (store CredentialStore) get(key string) !CredentialValue {
 // delete removes one app-owned credential; a missing entry is harmless.
 pub fn (store CredentialStore) delete(key string) ! {
 	store.validate(key)!
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android {
 		native_credential_delete(store.app_id, key)!
 	} $else {
 		return unsupported_error('secure storage')

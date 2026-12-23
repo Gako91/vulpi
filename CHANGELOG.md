@@ -4,6 +4,13 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Android secure storage:** `webview.CredentialStore` now works on Android. Secrets are
+  encrypted with AES-256-GCM under a non-exportable Android Keystore key and only the
+  ciphertext is written to private SharedPreferences (`VulpiBridge.credentialSet/Get/Delete`,
+  `webview/secure_storage_android.h`).
+
 ### Fixed
 
 - **Android action bar above the WebView (`bundler/android.v`):** `VulpiActivity` had no theme

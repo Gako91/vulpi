@@ -141,6 +141,26 @@ fn test_android_activity_has_no_action_bar() {
 	assert manifest.count('android:theme=') == 1
 }
 
+// CredentialStore on Android: the JNI signatures in
+// webview/secure_storage_android.h must match the generated bridge, and only
+// Keystore-encrypted data may reach SharedPreferences.
+fn test_android_bridge_exposes_keystore_credentials() {
+	bridge := vulpi_bridge_java()
+	assert bridge.contains('public static boolean credentialSet(String app, String key, byte[] value)')
+	assert bridge.contains('public static byte[] credentialGet(String app, String key)')
+	assert bridge.contains('public static boolean credentialDelete(String app, String key)')
+	assert bridge.contains('KeyStore.getInstance("AndroidKeyStore")')
+	assert bridge.contains('"AES/GCM/NoPadding"')
+	assert bridge.contains('cipher.updateAAD(')
+	assert bridge.contains('Context.MODE_PRIVATE')
+	header := os.read_file(os.join_path(@VMODROOT, 'webview', 'secure_storage_android.h')) or {
+		panic(err)
+	}
+	assert header.contains('"credentialSet", "(Ljava/lang/String;Ljava/lang/String;[B)Z"')
+	assert header.contains('"credentialGet", "(Ljava/lang/String;Ljava/lang/String;)[B"')
+	assert header.contains('"credentialDelete", "(Ljava/lang/String;Ljava/lang/String;)Z"')
+}
+
 // test_android_activity_never_restarts_v_main_in_process verifies that the
 // activity is not recreated on common configuration changes and that
 // onDestroy ends the process after the native teardown, since the V runtime
