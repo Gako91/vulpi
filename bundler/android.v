@@ -1709,7 +1709,7 @@ public class VulpiBridge {
     public static String[] capturePhoto(final int quality, final boolean front, final int maxW, final int maxH) {
         final VulpiBridge target = primaryInstance;
         if (target == null) return new String[] { "cancelled" };
-        if (checkPermission(1) != 1) return new String[] { "denied" };
+        if (requestPermission(1) != 1) return new String[] { "denied" };
         try {
             File outFile = new File(target.activity.getCacheDir(), "vulpi_cam_" + System.currentTimeMillis() + ".jpg");
             Uri outUri = VulpiFileProvider.getUriForFile(target.activity, outFile);
@@ -1734,7 +1734,7 @@ public class VulpiBridge {
     public static String[] pickImages(final int quality, final boolean multiple, final int limit) {
         final VulpiBridge target = primaryInstance;
         if (target == null) return new String[] { "cancelled" };
-        if (checkPermission(5) != 1) return new String[] { "denied" };
+        if (requestPermission(5) != 1) return new String[] { "denied" };
         try {
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
@@ -1775,7 +1775,7 @@ public class VulpiBridge {
     public static String[] scanBarcode(final String formatsCsv, final int timeoutMs, final boolean front) {
         final VulpiBridge target = primaryInstance;
         if (target == null) return new String[] { "cancelled" };
-        if (checkPermission(1) != 1) return new String[] { "denied" };
+        if (requestPermission(1) != 1) return new String[] { "denied" };
         try {
             Intent intent = new Intent("com.google.zxing.client.android.SCAN");
             if (formatsCsv != null && !formatsCsv.isEmpty()) {

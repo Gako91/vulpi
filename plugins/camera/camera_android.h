@@ -25,8 +25,8 @@ static inline void vulpi_camera_copy_jstr(JNIEnv *env, jstring js, char *dst, in
 	}
 }
 
-static inline int vulpi_camera_android_check_perm(JNIEnv *env, jclass cls, int kind) {
-	jmethodID perm_mid = (*env)->GetStaticMethodID(env, cls, "checkPermission", "(I)I");
+static inline int vulpi_camera_android_request_perm(JNIEnv *env, jclass cls, int kind) {
+	jmethodID perm_mid = (*env)->GetStaticMethodID(env, cls, "requestPermission", "(I)I");
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionClear(env);
 		return 1;
@@ -55,7 +55,7 @@ static inline int vulpi_camera_android_capture(int quality, int front, int max_w
 	} else if (get_rc != JNI_OK || env == NULL) {
 		return 0;
 	}
-	if (!vulpi_camera_android_check_perm(env, cls, 1)) {
+	if (!vulpi_camera_android_request_perm(env, cls, 1)) {
 		if (attached) (*vm)->DetachCurrentThread(vm);
 		return 2;
 	}
@@ -113,7 +113,7 @@ static inline int vulpi_camera_android_pick(int quality, int multiple, int limit
 	} else if (get_rc != JNI_OK || env == NULL) {
 		return 0;
 	}
-	if (!vulpi_camera_android_check_perm(env, cls, 5)) {
+	if (!vulpi_camera_android_request_perm(env, cls, 5)) {
 		if (attached) (*vm)->DetachCurrentThread(vm);
 		return 2;
 	}
@@ -168,7 +168,7 @@ static inline int vulpi_camera_android_scan_barcode(const char *formats_csv, int
 	} else if (get_rc != JNI_OK || env == NULL) {
 		return 0;
 	}
-	if (!vulpi_camera_android_check_perm(env, cls, 1)) {
+	if (!vulpi_camera_android_request_perm(env, cls, 1)) {
 		if (attached) (*vm)->DetachCurrentThread(vm);
 		return 2;
 	}

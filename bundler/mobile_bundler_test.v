@@ -141,6 +141,18 @@ fn test_android_activity_has_no_action_bar() {
 	assert manifest.count('android:theme=') == 1
 }
 
+// Camera capture, gallery pick and barcode scan run on a worker thread and must
+// ask for the runtime permission (system dialog) instead of only checking it:
+// a never-requested permission used to come back as `denied` with no prompt.
+fn test_android_media_requests_runtime_permission() {
+	bridge := vulpi_bridge_java()
+	for method in ['capturePhoto(', 'pickImages(', 'scanBarcode('] {
+		body := bridge.all_after('public static String[] ${method}').all_before('\n    }\n')
+		assert body.contains('requestPermission('), method
+		assert !body.contains('checkPermission('), method
+	}
+}
+
 // CredentialStore on Android: the JNI signatures in
 // webview/secure_storage_android.h must match the generated bridge, and only
 // Keystore-encrypted data may reach SharedPreferences.
