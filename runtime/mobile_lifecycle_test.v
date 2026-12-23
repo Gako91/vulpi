@@ -72,3 +72,21 @@ fn test_mobile_lifecycle_without_bound_app_is_safe() {
 	assert !backend.is_mobile_paused()
 	backend.on_mobile_lifecycle_event(.on_destroy)
 }
+
+// test_mobile_lifecycle_handler_updates_this_backend guards the callback that
+// `create_window_with` registers on Android / iOS: it must update the backend
+// the app holds, not a copy captured by the closure (the paused state never
+// changed for the app before).
+fn test_mobile_lifecycle_handler_updates_this_backend() {
+	mut backend := new_webview_backend(WebviewBackendConfig{
+		url: 'vulpi://app/'
+	})!
+	handler := backend.mobile_lifecycle_handler()
+	assert !backend.is_mobile_paused()
+	handler(.on_pause)
+	assert backend.is_mobile_paused()
+	handler(.on_resume)
+	assert !backend.is_mobile_paused()
+	handler(.on_stop)
+	assert backend.is_mobile_paused()
+}

@@ -175,7 +175,9 @@ fn test_worker_emit_event_order_error_observability_and_no_retention() ! {
 @[heap]
 struct CountingBindingsState {
 mut:
-	closes int
+	closes          int
+	channel_emitter ?hosts.ChannelEmitFn
+	forwarder       ?hosts.WindowEventForwardFn
 }
 
 struct CountingBindings {
@@ -196,7 +198,15 @@ fn (c CountingBindings) set_binary_store(mut _s ipc.BinaryStore) {}
 
 fn (c CountingBindings) set_grants(mut _g capabilities.GrantRegistry) {}
 
-fn (c CountingBindings) set_channel_emitter(_cb hosts.ChannelEmitFn) {}
+fn (c CountingBindings) set_channel_emitter(cb hosts.ChannelEmitFn) {
+	mut st := unsafe { c.state }
+	st.channel_emitter = cb
+}
+
+fn (c CountingBindings) set_window_event_forwarder(cb hosts.WindowEventForwardFn) {
+	mut st := unsafe { c.state }
+	st.forwarder = cb
+}
 
 fn (c CountingBindings) close_resources() {
 	mut st := unsafe { c.state }
@@ -259,4 +269,49 @@ fn test_router_respects_backend_max_payload_bytes() ! {
 	}
 	assert rejected
 	assert called == 0
+}
+
+// test_bind_window_adapters_closures_capture_backend_ref verifies that closures
+// registered by `bind_window_adapters` capture `&b` rather than a struct copy,
+// so windows created after binding receive forwarded events and channel frames.
+fn test_bind_window_adapters_closures_capture_backend_ref() ! {
+	webview.reset_dispatcher()
+	defer { webview.reset_dispatcher() }
+	webview.record_main_thread(true)
+
+	mut wb := new_webview_backend(WebviewBackendConfig{})!
+	b_state := &CountingBindingsState{}
+	bindings := CountingBindings{
+		state: b_state
+	}
+	wb.bind_window_adapters(bindings)
+
+	// Add a window after bind_window_adapters; a copied `self_ptr` would still
+	// see empty `views` and `label_to_id` maps.
+	rec_state := &RecordingEvalState{}
+	rec := RecordingEvalView{
+		state: rec_state
+	}
+	wb.mu.lock()
+	wb.views[1] = webview.WebView(rec)
+	wb.labels[1] = 'secondary'
+	wb.label_to_id['secondary'] = 1
+	wb.mu.unlock()
+
+	forwarder := b_state.forwarder or {
+		assert false, 'expected bind_window_adapters to register a window event forwarder'
+		return
+	}
+	delivered := forwarder('main', 'secondary', 'ping', '{"ok":true}')
+	assert delivered == 1
+	assert rec_state.scripts.len == 1
+	assert rec_state.scripts[0].contains('ping')
+
+	emitter := b_state.channel_emitter or {
+		assert false, 'expected bind_window_adapters to register a channel emitter'
+		return
+	}
+	emitter('ch-live', .data, '{"seq":1}')
+	assert rec_state.scripts.len == 2
+	assert rec_state.scripts[1].contains('ch-live')
 }

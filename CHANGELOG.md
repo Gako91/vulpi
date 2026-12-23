@@ -11,6 +11,16 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
   (`a function that is not @[unsafe] cannot return a null &webview.BridgeContext`); every app
   importing `vulpi` failed to compile since 0.22.3. It now returns `?&BridgeContext`; the two
   Linux callers keep their nil checks.
+- **Closures in `WebviewBackend` `mut`-receiver methods captured a copy of the backend:**
+  `create_window_with` (called by `create_window`), `ensure_darwin_terminate_hook`, and
+  `bind_window_adapters` have `mut` receivers, so `mut b_ref := b` / `mut b_ref := unsafe { b }` /
+  `mut self_ptr := b` copied the struct, causing the `on_webview_ready`, `on_page_load`,
+  file-drop, notification, mobile lifecycle, macOS terminate cleanup, channel emitter, and window
+  event forwarder closures to update a stale copy. On Android and iOS, `is_mobile_paused()` never
+  changed for the app, whatever the activity state. All three now capture `&b`, and the mobile
+  lifecycle callback comes from the new `WebviewBackend.mobile_lifecycle_handler()`, covered by
+  `test_mobile_lifecycle_handler_updates_this_backend` and
+  `test_bind_window_adapters_closures_capture_backend_ref`.
 
 ## [0.23.1] - 2026-12-24
 
