@@ -53,27 +53,27 @@ $if linux || darwin || windows {
 
 // Android: Keystore-backed AES-GCM through the VulpiBridge JNI methods.
 $if android {
-	fn C.vulpi_credential_android_set(app &char, key &char, value &u8, value_len int) int
-	fn C.vulpi_credential_android_get(app &char, key &char, status &int, out_len &int) &u8
-	fn C.vulpi_credential_android_delete(app &char, key &char) int
-	fn C.vulpi_credential_android_free(value &u8, len int)
+	fn C.vulpi_credential_android_set(app &char, key &char, value &u8, value_len i32) i32
+	fn C.vulpi_credential_android_get(app &char, key &char, status &i32, out_len &i32) &u8
+	fn C.vulpi_credential_android_delete(app &char, key &char) i32
+	fn C.vulpi_credential_android_free(value &u8, len i32)
 
 	fn native_credential_set(app string, key string, value string) ! {
-		if C.vulpi_credential_android_set(app.str, key.str, value.str, value.len) != 1 {
+		if C.vulpi_credential_android_set(app.str, key.str, value.str, i32(value.len)) != 1 {
 			return error('secure storage: Android Keystore write failed or unavailable')
 		}
 	}
 
 	fn native_credential_get(app string, key string) !CredentialValue {
-		mut status := -1
-		mut n := 0
+		mut status := i32(-1)
+		mut n := i32(0)
 		unsafe {
 			value := C.vulpi_credential_android_get(app.str, key.str, &status, &n)
 			if value != nil {
 				defer { C.vulpi_credential_android_free(value, n) }
 				return CredentialValue{
 					found: true
-					value: tos(value, n).clone()
+					value: tos(value, int(n)).clone()
 				}
 			}
 		}
