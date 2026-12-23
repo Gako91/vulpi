@@ -1,5 +1,6 @@
 module camera
 
+import os
 import vulpi.plugins
 
 fn test_camera_validation_and_fail_closed_desktop() {
@@ -149,4 +150,10 @@ fn test_camera_plugin_harness_and_permissions() ! {
 	bar_res := harness.invoke('camera.scan_barcode', '{"formats":["qr"]}')!
 	assert bar_res.contains('https://vulpi-apps.github.io')
 	harness.stop()!
+}
+
+fn test_android_camera_header_requests_runtime_permission() ! {
+	hdr := os.read_file(os.join_path(os.dir(@FILE), 'camera_android.h'))!
+	assert hdr.contains('"requestPermission"')
+	assert !hdr.contains('"checkPermission"')
 }
