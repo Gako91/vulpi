@@ -471,7 +471,7 @@ fn handle_linux_event_stream(request voidptr, req ProtocolRequest, webview_id u6
 			'')
 		return true
 	}
-	mut bctx := lookup_bridge_context(webview_id)
+	mut bctx := lookup_bridge_context(webview_id) or { unsafe { nil } }
 	if bctx == unsafe { nil } || bctx.frame_token.trim_space() == '' {
 		finish_linux_scheme_request(request, true, finalize_native_body_error(req, 403,
 			'Forbidden', 'Event stream unavailable', 'capability_denied'), '')
@@ -591,8 +591,9 @@ fn on_linux_uri_scheme(request voidptr, _user_data voidptr) {
 			reg.mu.unlock()
 		}
 		if webview_id != 0 {
-			max_body = effective_scheme_body_limit(lookup_bridge_context(webview_id), raw_uri,
-				max_body)
+			max_body = effective_scheme_body_limit(lookup_bridge_context(webview_id) or {
+				unsafe { nil }
+			}, raw_uri, max_body)
 		}
 		fk := match C.vulpi_gtk_scheme_request_frame_kind(request) {
 			1 { FrameKind.main }

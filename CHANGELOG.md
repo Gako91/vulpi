@@ -4,6 +4,14 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`webview` builds again with current V 0.5.3:** `lookup_bridge_context` returned a null
+  `&BridgeContext` from a function that is not `@[unsafe]`, which recent V compilers reject
+  (`a function that is not @[unsafe] cannot return a null &webview.BridgeContext`); every app
+  importing `vulpi` failed to compile since 0.22.3. It now returns `?&BridgeContext`; the two
+  Linux callers keep their nil checks.
+
 ## [0.23.1] - 2026-12-24
 
 ### Added
