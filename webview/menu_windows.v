@@ -17,6 +17,18 @@ $if windows {
 		store_menu_tree(u64(ctx), updated)
 	}
 
+	// on_windows_menu_action dispatches native menu item activations to V-side
+	// handlers registered via `on_menu_action`.
+	fn on_windows_menu_action(_ctx voidptr, c_id &char) {
+		if c_id == unsafe { nil } {
+			return
+		}
+		id := unsafe { c_id.vstring().clone() }
+		if id != '' {
+			dispatch_menu_action(id)
+		}
+	}
+
 	// set_menu replaces the native menu bar; an empty tree clears it.
 	// Main thread only.
 	pub fn (wv WindowsWebView) set_menu(items []MenuItem) ! {
@@ -27,6 +39,7 @@ $if windows {
 					message: 'webview: set_menu called on a closed webview'
 				}
 			}
+			C.vulpi_wv2_menu_set_action_cb(voidptr(on_windows_menu_action))
 			if C.vulpi_wv2_menu_set(wv.handle, prepared.entries.data, prepared.entries.len) == 0 {
 				return BackendError{
 					message: 'webview: native menu installation failed'
@@ -163,6 +176,7 @@ $if windows {
 					message: 'webview: show_context_menu called on a closed webview'
 				}
 			}
+			C.vulpi_wv2_menu_set_action_cb(voidptr(on_windows_menu_action))
 			if C.vulpi_wv2_menu_popup_at(wv.handle, prepared.entries.data, prepared.entries.len,
 				has_pos, x_val, y_val, closed_js.str) == 0 {
 				return BackendError{
