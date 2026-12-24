@@ -1,6 +1,7 @@
 module http
 
 import compress.deflate
+import encoding.base64
 import io
 import net
 import net.ssl
@@ -12,20 +13,48 @@ import time
 
 #include "@VMODROOT/http/http_socket_native.h"
 
-fn C.vulpi_http_set_nodelay(fd int)
-fn C.vulpi_http_connect_fd(fd int, addr voidptr, addrlen u32, timeout_ms int, out_errno &int) int
-fn C.vulpi_http_connect_start(fd int, addr voidptr, addrlen u32, out_errno &int) int
-fn C.vulpi_http_connect_poll(fd int, timeout_ms int, out_errno &int) int
-fn C.vulpi_http_wait_readable(fd int, timeout_ms int) int
-fn C.vulpi_http_socket_is_idle_alive(fd int) int
+fn C.vulpi_http_set_nodelay(fd i32)
+fn C.vulpi_http_set_keepalive(fd i32, idle_sec i32, intvl_sec i32, cnt i32, user_timeout_ms i32) i32
+fn C.vulpi_http_get_keepalive_enabled(fd i32) i32
+fn C.vulpi_http_connect_fd(fd i32, addr voidptr, addrlen u32, timeout_ms i32, out_errno &i32) i32
+fn C.vulpi_http_connect_start(fd i32, addr voidptr, addrlen u32, out_errno &i32) i32
+fn C.vulpi_http_connect_poll(fd i32, timeout_ms i32, out_errno &i32) i32
+fn C.vulpi_http_connect_poll_many(fds &i32, count i32, timeout_ms i32, out_states &i32, out_errnos &i32) i32
+fn C.vulpi_http_wait_readable(fd i32, timeout_ms i32) i32
+fn C.vulpi_http_has_readable_bytes(fd i32) i32
+fn C.vulpi_http_socket_is_idle_alive(fd i32) i32
+
+$if !use_openssl ? {
+	#include "@VMODROOT/http/http_tls_nested_native.h"
+
+	fn C.vulpi_http_nested_tls_setup(ssl voidptr, host &char, outer_ctx voidptr, f_send voidptr, f_recv voidptr, f_recv_timeout voidptr) i32
+	fn C.vulpi_http_nested_tls_handshake(ssl voidptr) i32
+	fn C.vulpi_http_nested_tls_read(ssl voidptr, buf &u8, len u32) i32
+	fn C.vulpi_http_nested_tls_write(ssl voidptr, buf &u8, len u32) i32
+	fn C.vulpi_http_tls_close_notify(ssl voidptr) i32
+}
 
 const default_connect_timeout_ms = 10_000
+const default_pool_idle_timeout_ms = 90_000
 const default_max_response_headers = 512
 const default_max_header_bytes = 64 * 1024
+const hard_max_header_bytes = 16 * 1024 * 1024
 const default_max_redirects = 10
-const pool_idle_ttl = 15 * time.second
 const pool_max_per_key = 4
 const pool_max_total = 32
+const write_chunk_bytes = 65536
+const default_write_inactivity_ms = 30_000
+const happy_eyeballs_delay_ms = 250
+const early_response_read_ms = 500
+const err_code_early_response = -29999
+
+const mbedtls_err_ssl_want_read = i32(-0x6900)
+const mbedtls_err_ssl_want_write = i32(-0x6880)
+const mbedtls_err_ssl_timeout = i32(-0x6800)
+const mbedtls_err_ssl_peer_close_notify = i32(-0x7880)
+const mbedtls_err_ssl_new_session_ticket = i32(-0x7680)
+const mbedtls_err_net_recv_failed = i32(-0x004c)
+const mbedtls_err_net_send_failed = i32(-0x004e)
 
 struct ParsedHttpUrl {
 	scheme         string
@@ -35,20 +64,32 @@ struct ParsedHttpUrl {
 	default_port   bool
 	request_target string
 	raw_url        string
+	basic_auth     string
 }
 
 struct TransportConn {
 mut:
-	tcp    &net.TcpConn = unsafe { nil }
-	ssl    &ssl.SSLConn = unsafe { nil }
-	is_tls bool
-	fd     int          = -1
-	tok    &StreamToken = unsafe { nil }
+	tcp              &net.TcpConn = unsafe { nil }
+	ssl              &ssl.SSLConn = unsafe { nil }
+	outer_ssl        &ssl.SSLConn = unsafe { nil }
+	is_tls           bool
+	is_nested_tls    bool
+	tls_unclean_eof  bool
+	total_write_sent int
+	fd               int          = -1
+	tok              &StreamToken = unsafe { nil }
 }
 
 fn (mut c TransportConn) set_io_timeout(dur time.Duration) {
 	d := if dur <= 0 { time.millisecond } else { dur }
-	if c.is_tls && !isnil(c.ssl) {
+	if c.is_nested_tls && !isnil(c.outer_ssl) {
+		c.outer_ssl.set_read_timeout(d)
+		c.outer_ssl.set_write_timeout(d)
+		if !isnil(c.ssl) {
+			c.ssl.set_read_timeout(d)
+			c.ssl.set_write_timeout(d)
+		}
+	} else if c.is_tls && !isnil(c.ssl) {
 		c.ssl.set_read_timeout(d)
 		c.ssl.set_write_timeout(d)
 	} else if !isnil(c.tcp) {
@@ -57,7 +98,12 @@ fn (mut c TransportConn) set_io_timeout(dur time.Duration) {
 	}
 }
 
-fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
+fn (mut c TransportConn) read(mut buf []u8, deadline time.Time, has_deadline bool, idle_timeout_ms int) !int {
+	idle_deadline := if idle_timeout_ms > 0 {
+		time.now().add(i64(idle_timeout_ms) * time.millisecond)
+	} else {
+		time.Time{}
+	}
 	for {
 		if !isnil(c.tok) {
 			mut mt := unsafe { c.tok }
@@ -65,34 +111,107 @@ fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
 				return error('vulpi.plugins.http: stream cancelled')
 			}
 		}
-		rem := deadline - time.now()
-		if rem <= 0 {
+		now := time.now()
+		if has_deadline && now >= deadline {
 			return error_with_code('vulpi.plugins.http: request timed out', -26624)
+		}
+		if idle_timeout_ms > 0 && now >= idle_deadline {
+			return error_with_code('vulpi.plugins.http: read idle timed out', -26624)
+		}
+		mut rem := 30 * time.second
+		mut has_limit := false
+		if has_deadline {
+			rem = deadline - now
+			has_limit = true
+		}
+		if idle_timeout_ms > 0 {
+			idle_rem := idle_deadline - now
+			if !has_limit || idle_rem < rem {
+				rem = idle_rem
+				has_limit = true
+			}
+		}
+		if c.is_nested_tls && !isnil(c.ssl) && !isnil(c.outer_ssl) {
+			$if !use_openssl ? {
+				slice := time.Duration(if has_limit {
+					rem
+				} else if !isnil(c.tok) {
+					200 * time.millisecond
+				} else {
+					30 * time.second
+				})
+				c.set_io_timeout(slice)
+				res := unsafe {
+					C.vulpi_http_nested_tls_read(voidptr(&c.ssl.ssl), &u8(buf.data), u32(buf.len))
+				}
+				if res > 0 {
+					return int(res)
+				}
+				if res == mbedtls_err_ssl_peer_close_notify {
+					return 0
+				}
+				if res == 0 || res == err_code_tls_truncated {
+					c.tls_unclean_eof = true
+					return error_with_code('vulpi.plugins.http: TLS connection closed without close_notify (possible truncation)',
+						err_code_tls_truncated)
+				}
+				if res == mbedtls_err_ssl_new_session_ticket || res == mbedtls_err_ssl_want_read
+					|| res == mbedtls_err_ssl_want_write {
+					continue
+				}
+				if res == mbedtls_err_ssl_timeout {
+					if !has_limit || time.now() < (if has_deadline {
+						deadline
+					} else {
+						idle_deadline
+					}) {
+						if has_deadline && time.now() >= deadline {
+							return error_with_code('vulpi.plugins.http: request timed out',
+								-26624)
+						}
+						if idle_timeout_ms > 0 && time.now() >= idle_deadline {
+							return error_with_code('vulpi.plugins.http: read idle timed out',
+								-26624)
+						}
+						continue
+					}
+					return error_with_code('vulpi.plugins.http: request timed out', -26624)
+				}
+				return error(format_tls_error(error_with_code('nested TLS read failed',
+					int(res))))
+			}
 		}
 		$if windows {
 			if !isnil(c.tok) {
-				slice := if rem > 50 * time.millisecond {
-					50 * time.millisecond
-				} else {
+				slice := time.Duration(if has_limit && rem < 50 * time.millisecond {
 					rem
-				}
+				} else {
+					50 * time.millisecond
+				})
 				if c.is_tls && !isnil(c.ssl) {
 					c.set_io_timeout(slice)
 					n := c.ssl.read(mut buf) or {
-						if err is io.Eof {
-							mut mt := unsafe { c.tok }
-							if mt.is_cancelled() {
-								return error('vulpi.plugins.http: stream cancelled')
-							}
-							return 0
-						}
 						mut mt := unsafe { c.tok }
 						if mt.is_cancelled() {
 							return error('vulpi.plugins.http: stream cancelled')
 						}
+						if err is io.Eof || err.code() == err_code_tls_truncated {
+							c.tls_unclean_eof = true
+							return error_with_code('vulpi.plugins.http: TLS connection closed without close_notify (possible truncation)',
+								err_code_tls_truncated)
+						}
 						if err.code() == -26624 || err.msg().contains('timed out')
 							|| err.msg().contains('MBEDTLS_ERR_SSL_TIMEOUT') {
-							if time.now() < deadline {
+							if has_deadline && time.now() >= deadline {
+								return error_with_code('vulpi.plugins.http: request timed out',
+									-26624)
+							}
+							if idle_timeout_ms > 0 && time.now() >= idle_deadline {
+								return error_with_code('vulpi.plugins.http: read idle timed out',
+									-26624)
+							}
+							if !has_limit || (has_deadline && time.now() < deadline)
+								|| (idle_timeout_ms > 0 && time.now() < idle_deadline) {
 								continue
 							}
 						}
@@ -102,11 +221,11 @@ fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
 				}
 				if c.fd >= 0 {
 					slice_ms := int(slice.milliseconds())
-					ready := C.vulpi_http_wait_readable(c.fd, if slice_ms > 0 {
+					ready := C.vulpi_http_wait_readable(i32(c.fd), i32(if slice_ms > 0 {
 						slice_ms
 					} else {
 						1
-					})
+					}))
 					if ready == 0 {
 						continue
 					}
@@ -122,7 +241,7 @@ fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
 						return error('vulpi.plugins.http: stream cancelled')
 					}
 				}
-				c.set_io_timeout(rem)
+				c.set_io_timeout(if has_limit { rem } else { 30 * time.second })
 				n := c.tcp.read(mut buf) or {
 					if err is io.Eof {
 						mut mt := unsafe { c.tok }
@@ -140,11 +259,27 @@ fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
 				return n
 			}
 		}
-		c.set_io_timeout(rem)
+		if !has_limit {
+			c.set_io_timeout(if !isnil(c.tok) { 500 * time.millisecond } else { 3600 * time.second })
+		} else {
+			c.set_io_timeout(rem)
+		}
 		if c.is_tls && !isnil(c.ssl) {
 			n := c.ssl.read(mut buf) or {
-				if err is io.Eof {
-					return 0
+				if !isnil(c.tok) {
+					mut mt := unsafe { c.tok }
+					if mt.is_cancelled() {
+						return error('vulpi.plugins.http: stream cancelled')
+					}
+				}
+				if err is io.Eof || err.code() == err_code_tls_truncated {
+					c.tls_unclean_eof = true
+					return error_with_code('vulpi.plugins.http: TLS connection closed without close_notify (possible truncation)',
+						err_code_tls_truncated)
+				}
+				if !has_limit && (err.code() == -26624 || err.msg().contains('timed out')
+					|| err.msg().contains('MBEDTLS_ERR_SSL_TIMEOUT')) {
+					continue
 				}
 				return error(format_tls_error(err))
 			}
@@ -154,6 +289,9 @@ fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
 			if err is io.Eof {
 				return 0
 			}
+			if !has_limit && err.msg().contains('timed out') {
+				continue
+			}
 			return err
 		}
 		return n
@@ -161,35 +299,114 @@ fn (mut c TransportConn) read(mut buf []u8, deadline time.Time) !int {
 	return error('vulpi.plugins.http: read loop exited unexpectedly')
 }
 
-fn (mut c TransportConn) write_all(data []u8, deadline time.Time) !int {
+fn (mut c TransportConn) write_all(data []u8, deadline time.Time, has_deadline bool, idle_timeout_ms int) !int {
+	c.total_write_sent = 0
 	if data.len == 0 {
 		return 0
 	}
+	inactivity := if idle_timeout_ms > 0 {
+		time.Duration(i64(idle_timeout_ms) * time.millisecond)
+	} else {
+		time.Duration(i64(default_write_inactivity_ms) * time.millisecond)
+	}
 	mut total := 0
 	for total < data.len {
-		rem := deadline - time.now()
-		if rem <= 0 {
-			return error_with_code('vulpi.plugins.http: request timed out', -26624)
+		if !isnil(c.tok) {
+			mut mt := unsafe { c.tok }
+			if mt.is_cancelled() {
+				return error('vulpi.plugins.http: stream cancelled')
+			}
 		}
-		c.set_io_timeout(rem)
+		// Watch for an early server response (such as 413 or 401) between chunks
+		// on plain HTTP/1.1 connections using MSG_PEEK so we only stop when
+		// actual response bytes are queued (ignoring bare EOF/RST).
+		if !c.is_tls && total > 0 && c.fd >= 0 && C.vulpi_http_has_readable_bytes(i32(c.fd)) == 1 {
+			return error_with_code('vulpi.plugins.http: early server response readable during write',
+				err_code_early_response)
+		}
+		mut chunk_timeout := inactivity
+		if has_deadline {
+			rem := deadline - time.now()
+			if rem <= 0 {
+				return error_with_code('vulpi.plugins.http: request timed out', -26624)
+			}
+			if rem < chunk_timeout {
+				chunk_timeout = rem
+			}
+		}
+		// Renew the per-chunk inactivity timeout on every 64 KiB slice so slow
+		// steady uploads never hit a single fixed 30s deadline while stalled
+		// uploads still time out.
+		c.set_io_timeout(chunk_timeout)
+		step := if data.len - total > write_chunk_bytes {
+			write_chunk_bytes
+		} else {
+			data.len - total
+		}
+		if c.is_nested_tls && !isnil(c.ssl) && !isnil(c.outer_ssl) {
+			$if !use_openssl ? {
+				res := unsafe {
+					C.vulpi_http_nested_tls_write(voidptr(&c.ssl.ssl), &u8(data.data) + total,
+						u32(step))
+				}
+				if res > 0 {
+					total += int(res)
+					c.total_write_sent = total
+					continue
+				}
+				if res == mbedtls_err_ssl_want_read || res == mbedtls_err_ssl_want_write {
+					continue
+				}
+				if total == 0 {
+					c.total_write_sent = -1
+				}
+				return error(format_tls_error(error_with_code('nested TLS write failed',
+					int(res))))
+			}
+		}
 		if c.is_tls && !isnil(c.ssl) {
-			n := c.ssl.write(data[total..]) or { return error(format_tls_error(err)) }
+			n := c.ssl.write(data[total..total + step]) or {
+				if total == 0 {
+					c.total_write_sent = c.ssl.last_write_sent
+				}
+				if err.code() == -26624 || err.msg().contains('timed out')
+					|| err.msg().contains('MBEDTLS_ERR_SSL_TIMEOUT') {
+					return error_with_code('vulpi.plugins.http: write timed out', -26624)
+				}
+				return error(format_tls_error(err))
+			}
 			if n <= 0 {
+				if total == 0 {
+					c.total_write_sent = -1
+				}
 				return error('vulpi.plugins.http: TLS write returned ${n}')
 			}
 			total += n
+			c.total_write_sent = total
 		} else {
-			n := c.tcp.write(data[total..])!
+			n := c.tcp.write(data[total..total + step]) or {
+				if total == 0 {
+					c.total_write_sent = c.tcp.last_write_sent
+				}
+				return err
+			}
 			if n <= 0 {
+				if total == 0 {
+					c.total_write_sent = -1
+				}
 				return error('vulpi.plugins.http: TCP write returned ${n}')
 			}
 			total += n
+			c.total_write_sent = total
 		}
 	}
 	return total
 }
 
 fn (mut c TransportConn) last_write_sent() int {
+	if c.total_write_sent != 0 {
+		return c.total_write_sent
+	}
 	if c.is_tls && !isnil(c.ssl) {
 		return c.ssl.last_write_sent
 	}
@@ -204,6 +421,10 @@ fn (mut c TransportConn) close_all() {
 		c.ssl.shutdown() or {}
 		c.ssl = unsafe { nil }
 	}
+	if !isnil(c.outer_ssl) {
+		c.outer_ssl.shutdown() or {}
+		c.outer_ssl = unsafe { nil }
+	}
 	if !isnil(c.tcp) {
 		c.tcp.close() or {}
 		c.tcp = unsafe { nil }
@@ -215,6 +436,7 @@ struct PooledEntry {
 mut:
 	conn      TransportConn
 	last_used time.Time
+	idle_ttl  time.Duration
 }
 
 @[heap]
@@ -240,7 +462,21 @@ fn pool_total_count(buckets map[string][]PooledEntry) int {
 	return total
 }
 
-fn pool_take(key string) ?TransportConn {
+fn effective_pool_ttl(pool_idle_timeout_ms int) time.Duration {
+	if pool_idle_timeout_ms < 0 {
+		return time.Duration(0)
+	}
+	if pool_idle_timeout_ms == 0 {
+		return time.Duration(i64(default_pool_idle_timeout_ms) * time.millisecond)
+	}
+	return time.Duration(i64(pool_idle_timeout_ms) * time.millisecond)
+}
+
+fn pool_take(key string, pool_idle_timeout_ms int) ?TransportConn {
+	max_ttl := effective_pool_ttl(pool_idle_timeout_ms)
+	if max_ttl <= 0 {
+		return none
+	}
 	mut pool := unsafe { g_http_pool }
 	now := time.now()
 	mut stale := []TransportConn{}
@@ -251,8 +487,13 @@ fn pool_take(key string) ?TransportConn {
 		mut kept := []PooledEntry{}
 		for i := list.len - 1; i >= 0; i-- {
 			entry := list[i]
-			if (now - entry.last_used) <= pool_idle_ttl
-				&& C.vulpi_http_socket_is_idle_alive(entry.conn.fd) == 1 {
+			eff := if entry.idle_ttl > 0 && entry.idle_ttl < max_ttl {
+				entry.idle_ttl
+			} else {
+				max_ttl
+			}
+			if (now - entry.last_used) <= eff
+				&& C.vulpi_http_socket_is_idle_alive(i32(entry.conn.fd)) == 1 {
 				if picked == none {
 					picked = entry.conn
 				} else {
@@ -277,8 +518,9 @@ fn pool_take(key string) ?TransportConn {
 	return picked
 }
 
-fn pool_put(key string, mut conn TransportConn) {
-	if conn.fd < 0 || C.vulpi_http_socket_is_idle_alive(conn.fd) != 1 {
+fn pool_put(key string, mut conn TransportConn, pool_idle_timeout_ms int) {
+	idle_ttl := effective_pool_ttl(pool_idle_timeout_ms)
+	if idle_ttl <= 0 || conn.fd < 0 || C.vulpi_http_socket_is_idle_alive(i32(conn.fd)) != 1 {
 		conn.close_all()
 		return
 	}
@@ -292,7 +534,12 @@ fn pool_put(key string, mut conn TransportConn) {
 	for k, list in pool.buckets {
 		mut fresh := []PooledEntry{}
 		for item in list {
-			if (now - item.last_used) <= pool_idle_ttl {
+			item_ttl := if item.idle_ttl > 0 {
+				item.idle_ttl
+			} else {
+				time.Duration(i64(default_pool_idle_timeout_ms) * time.millisecond)
+			}
+			if (now - item.last_used) <= item_ttl {
 				fresh << item
 			} else {
 				evicted << item.conn
@@ -324,6 +571,7 @@ fn pool_put(key string, mut conn TransportConn) {
 	bucket << PooledEntry{
 		conn:      conn
 		last_used: now
+		idle_ttl:  idle_ttl
 	}
 	pool.buckets[key] = bucket
 	pool.mu.unlock()
@@ -333,10 +581,14 @@ fn pool_put(key string, mut conn TransportConn) {
 	}
 }
 
-// parse_http_url parses an HTTP/HTTPS URL while preserving the raw path and
-// raw `?query` verbatim (never re-encoding query bytes) and supporting
-// bracketed IPv6 literals such as `http://[::1]:11434/path?a=1`.
 fn parse_http_url(raw_url string, strip_fragment bool) !ParsedHttpUrl {
+	return parse_http_url_with_options(raw_url, strip_fragment, false)
+}
+
+// parse_http_url_with_options parses an HTTP/HTTPS URL while preserving the raw
+// path and raw `?query` verbatim (never re-encoding query bytes) and supporting
+// bracketed IPv6 literals and optional `allow_userinfo` Basic-auth extraction.
+fn parse_http_url_with_options(raw_url string, strip_fragment bool, allow_userinfo bool) !ParsedHttpUrl {
 	mut trimmed := raw_url.trim_space()
 	if trimmed == '' {
 		return error('vulpi.plugins.http: url must not be empty')
@@ -348,12 +600,12 @@ fn parse_http_url(raw_url string, strip_fragment bool) !ParsedHttpUrl {
 	}
 	if hash_idx := trimmed.index('#') {
 		if !strip_fragment {
-			return error('vulpi.plugins.http: url fragment denied: "${redact_url(raw_url)}"')
+			return error('vulpi.plugins.http: url fragment denied: "${sanitize_url_for_error(raw_url)}"')
 		}
 		trimmed = trimmed[..hash_idx]
 	}
 	sep := trimmed.index('://') or {
-		return error('vulpi.plugins.http: invalid url "${redact_url(raw_url)}": missing scheme')
+		return error('vulpi.plugins.http: invalid url "${sanitize_url_for_error(raw_url)}": missing scheme')
 	}
 	scheme := trimmed[..sep].to_lower()
 	if scheme != 'http' && scheme != 'https' {
@@ -361,7 +613,7 @@ fn parse_http_url(raw_url string, strip_fragment bool) !ParsedHttpUrl {
 	}
 	after_scheme := trimmed[sep + 3..]
 	if after_scheme == '' {
-		return error('vulpi.plugins.http: url host must not be empty: "${redact_url(raw_url)}"')
+		return error('vulpi.plugins.http: url host must not be empty: "${sanitize_url_for_error(raw_url)}"')
 	}
 	mut auth_end := after_scheme.len
 	for i, ch in after_scheme {
@@ -370,12 +622,26 @@ fn parse_http_url(raw_url string, strip_fragment bool) !ParsedHttpUrl {
 			break
 		}
 	}
-	authority := after_scheme[..auth_end]
-	if authority.contains('@') {
-		return error('vulpi.plugins.http: url credentials denied: "${redact_url(raw_url)}"')
+	mut authority := after_scheme[..auth_end]
+	mut basic_auth := ''
+	mut clean_raw_url := trimmed
+	if at := authority.last_index('@') {
+		if !allow_userinfo {
+			return error('vulpi.plugins.http: url credentials denied: "${sanitize_url_for_error(raw_url)}"')
+		}
+		creds := authority[..at]
+		authority = authority[at + 1..]
+		mut user := creds
+		mut pass := ''
+		if colon := creds.index(':') {
+			user = creds[..colon]
+			pass = creds[colon + 1..]
+		}
+		basic_auth = 'Basic ' + base64.encode('${user}:${pass}'.bytes())
+		clean_raw_url = '${scheme}://${authority}${after_scheme[auth_end..]}'
 	}
 	if authority == '' {
-		return error('vulpi.plugins.http: url host must not be empty: "${redact_url(raw_url)}"')
+		return error('vulpi.plugins.http: url host must not be empty: "${sanitize_url_for_error(raw_url)}"')
 	}
 	def_port := if scheme == 'https' { u16(443) } else { u16(80) }
 	host, port := parse_host_and_port(authority, def_port)!
@@ -394,7 +660,8 @@ fn parse_http_url(raw_url string, strip_fragment bool) !ParsedHttpUrl {
 		port:           port
 		default_port:   port == def_port
 		request_target: req_target
-		raw_url:        trimmed
+		raw_url:        clean_raw_url
+		basic_auth:     basic_auth
 	}
 }
 
@@ -465,16 +732,57 @@ fn (u ParsedHttpUrl) origin_key() string {
 	return '${u.scheme}://${u.bracketed_host.to_lower()}:${u.port}'
 }
 
-fn format_tls_error(err IError) string {
-	mut code := err.code()
-	msg := err.msg()
-	if code == 0 {
-		if idx := msg.last_index('ret: ') {
-			parsed := msg[idx + 5..].trim_space().int()
-			if parsed != 0 {
-				code = parsed
+fn parse_ret_code_from_text(msg string) int {
+	if idx := msg.last_index('ret: ') {
+		tail := msg[idx + 5..].trim_space()
+		if tail == '' {
+			return 0
+		}
+		mut sign := 1
+		mut s := tail
+		if s.starts_with('-') {
+			sign = -1
+			s = s[1..]
+		} else if s.starts_with('+') {
+			s = s[1..]
+		}
+		if s.starts_with('0x') || s.starts_with('0X') {
+			mut end := 2
+			for end < s.len {
+				ch := s[end]
+				if (ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)
+					|| (ch >= `A` && ch <= `F`) {
+					end++
+				} else {
+					break
+				}
+			}
+			if end > 2 {
+				v := strconv.parse_int(s[2..end], 16, 32) or { return 0 }
+				return int(v) * sign
+			}
+		} else {
+			mut end := 0
+			for end < s.len && s[end] >= `0` && s[end] <= `9` {
+				end++
+			}
+			if end > 0 {
+				v := strconv.parse_int(s[..end], 10, 32) or { return 0 }
+				return int(v) * sign
 			}
 		}
+	}
+	return 0
+}
+
+fn format_tls_error(err IError) string {
+	msg := err.msg()
+	// Parse any explicit `ret: <code_num>` in the error text FIRST, because
+	// V's mbedtls wrapper can attach a non-zero wrapper code (e.g. 11) while
+	// placing the real mbedTLS code (`-9984`) only in the error string.
+	mut code := parse_ret_code_from_text(msg)
+	if code == 0 {
+		code = err.code()
 	}
 	match code {
 		-9984 { // -0x2700 MBEDTLS_ERR_X509_CERT_VERIFY_FAILED
@@ -504,126 +812,395 @@ fn format_tls_error(err IError) string {
 	}
 }
 
-fn dial_tcp_with_deadline(dial_addr string, connect_deadline time.Time, tok &StreamToken) !&net.TcpConn {
-	addrs := net.resolve_ipaddrs(dial_addr, .unspec, .tcp) or {
-		return error('vulpi.plugins.http: DNS resolution failed for "${dial_addr}": ${err.msg()}')
-	}
-	if addrs.len == 0 {
-		return error('vulpi.plugins.http: no addresses resolved for "${dial_addr}"')
-	}
-	mut last_err := ''
-	for addr in addrs {
-		if !isnil(tok) {
-			mut mt := unsafe { tok }
-			if mt.is_cancelled() {
-				return error('vulpi.plugins.http: stream cancelled')
-			}
-		}
-		rem_ms := int((connect_deadline - time.now()).milliseconds())
-		if rem_ms <= 0 {
-			return error('vulpi.plugins.http: TCP connect timed out')
-		}
-		mut s := net.new_tcp_socket(addr.family()) or {
-			last_err = err.msg()
-			continue
-		}
-		if !isnil(tok) {
-			mut mt := unsafe { tok }
-			mt.set_active_fd(s.handle)
-			if mt.is_cancelled() {
-				mt.clear_active_fd()
-				net.shutdown(s.handle)
-				net.close(s.handle) or {}
-				return error('vulpi.plugins.http: stream cancelled')
-			}
-		}
-		net.set_blocking(s.handle, false) or {
-			if !isnil(tok) {
-				mut mt := unsafe { tok }
-				mt.clear_active_fd()
-			}
-			net.shutdown(s.handle)
-			net.close(s.handle) or {}
-			last_err = err.msg()
-			continue
-		}
-		mut err_no := 0
-		mut rc := 0
-		$if windows {
-			if !isnil(tok) {
-				rc = unsafe { C.vulpi_http_connect_start(s.handle, voidptr(&addr), addr.len(), &err_no) }
-				if rc > 0 {
-					for {
-						mut mt := unsafe { tok }
-						if mt.is_cancelled() {
-							rc = -3
-							break
-						}
-						cur_rem := int((connect_deadline - time.now()).milliseconds())
-						if cur_rem <= 0 {
-							rc = -2
-							break
-						}
-						slice_ms := if cur_rem > 50 { 50 } else { cur_rem }
-						rc = unsafe { C.vulpi_http_connect_poll(s.handle, slice_ms, &err_no) }
-						if rc != -2 {
-							break
-						}
-					}
-				}
-			} else {
-				rc = unsafe { C.vulpi_http_connect_fd(s.handle, voidptr(&addr), addr.len(), rem_ms, &err_no) }
-			}
-		} $else {
-			rc = unsafe { C.vulpi_http_connect_fd(s.handle, voidptr(&addr), addr.len(), rem_ms, &err_no) }
-		}
-		if rc != 0 {
-			if !isnil(tok) {
-				mut mt := unsafe { tok }
-				mt.clear_active_fd()
-			}
-			net.shutdown(s.handle)
-			net.close(s.handle) or {}
-			if !isnil(tok) && tok.is_cancelled() {
-				return error('vulpi.plugins.http: stream cancelled')
-			}
-			if rc == -2 {
-				return error('vulpi.plugins.http: TCP connect timed out')
-			}
-			last_err = $if windows {
-				'connect failed (wsa=${err_no})'
-			} $else {
-				os.posix_get_error_msg(err_no)
-			}
-			continue
-		}
-		net.set_blocking(s.handle, true) or {
-			if !isnil(tok) {
-				mut mt := unsafe { tok }
-				mt.clear_active_fd()
-			}
-			net.shutdown(s.handle)
-			net.close(s.handle) or {}
-			last_err = err.msg()
-			continue
-		}
-		C.vulpi_http_set_nodelay(s.handle)
-		mut conn := &net.TcpConn{
-			sock:          s
-			read_timeout:  time.Duration(rem_ms) * time.millisecond
-			write_timeout: time.Duration(rem_ms) * time.millisecond
-			is_blocking:   true
-		}
-		conn.set_read_timeout(time.Duration(rem_ms) * time.millisecond)
-		return conn
-	}
-	return error('vulpi.plugins.http: connect failed for "${dial_addr}": ${last_err}')
+struct KeepaliveTuning {
+	idle_s          int
+	interval_s      int
+	count           int
+	user_timeout_ms int
 }
 
-fn upgrade_tls_with_deadline(mut tcp net.TcpConn, sni_host string, connect_deadline time.Time, validate bool) !&ssl.SSLConn {
-	rem := connect_deadline - time.now()
-	if rem <= 0 {
-		return error('vulpi.plugins.http: TLS connect timed out')
+struct DialPolicy {
+	check_ssrf       bool
+	explicit_allowed bool
+}
+
+struct DnsResolveResult {
+	addrs []net.Addr
+	err   string
+}
+
+struct PendingDialAttempt {
+mut:
+	sock net.TcpSocket
+	fd   int
+}
+
+fn addr_ip_literal(addr net.Addr) string {
+	s := addr.str()
+	if s.starts_with('[') {
+		if end := s.index(']') {
+			return s[1..end]
+		}
+	}
+	if colon := s.last_index(':') {
+		return s[..colon]
+	}
+	return s
+}
+
+fn check_dial_candidate_ip(ip string, policy DialPolicy) ! {
+	if !policy.check_ssrf {
+		return
+	}
+	lower := ip.trim_space().trim('[]').to_lower()
+	if lower == '127.0.0.1' || lower == '::1' {
+		if !policy.explicit_allowed {
+			return error('vulpi.plugins.http: ssrf loopback address denied: "${ip}"')
+		}
+		return
+	}
+	if is_private_or_reserved_ip(lower) {
+		return error('vulpi.plugins.http: ssrf private or reserved address denied: "${ip}"')
+	}
+}
+
+// interleave_addrs_happy_eyeballs implements RFC 8305 §4 address-family
+// interleaving, alternating between IPv6 and IPv4 while preserving relative
+// order within each family.
+fn interleave_addrs_happy_eyeballs(addrs []net.Addr) []net.Addr {
+	if addrs.len <= 1 {
+		return addrs.clone()
+	}
+	mut v6 := []net.Addr{}
+	mut v4 := []net.Addr{}
+	for a in addrs {
+		if a.family() == .ip6 {
+			v6 << a
+		} else {
+			v4 << a
+		}
+	}
+	if v6.len == 0 || v4.len == 0 {
+		return addrs.clone()
+	}
+	mut out := []net.Addr{cap: addrs.len}
+	first_v6 := addrs[0].family() == .ip6
+	mut i6 := 0
+	mut i4 := 0
+	for i6 < v6.len || i4 < v4.len {
+		if first_v6 {
+			if i6 < v6.len {
+				out << v6[i6]
+				i6++
+			}
+			if i4 < v4.len {
+				out << v4[i4]
+				i4++
+			}
+		} else {
+			if i4 < v4.len {
+				out << v4[i4]
+				i4++
+			}
+			if i6 < v6.len {
+				out << v6[i6]
+				i6++
+			}
+		}
+	}
+	return out
+}
+
+fn is_ip_literal_dial_addr(dial_addr string) bool {
+	if dial_addr.starts_with('[') {
+		return true
+	}
+	if colon := dial_addr.last_index(':') {
+		host := dial_addr[..colon]
+		return parse_ipv4_u32(host) != none
+	}
+	return false
+}
+
+fn resolve_addrs_with_deadline(dial_addr string, connect_deadline time.Time, has_connect_deadline bool, tok &StreamToken) ![]net.Addr {
+	if !isnil(tok) {
+		mut mt := unsafe { tok }
+		if mt.is_cancelled() {
+			return error('vulpi.plugins.http: stream cancelled')
+		}
+	}
+	if has_connect_deadline && time.now() >= connect_deadline {
+		return error_with_code('vulpi.plugins.http: DNS resolution timed out', -26624)
+	}
+	if is_ip_literal_dial_addr(dial_addr) {
+		return net.resolve_ipaddrs(dial_addr, .unspec, .tcp) or {
+			return error('vulpi.plugins.http: DNS resolution failed for "${dial_addr}": ${err.msg()}')
+		}
+	}
+	// Run blocking OS DNS resolution off-thread so connect timeouts and
+	// cancellation can interrupt promptly.
+	res_ch := chan DnsResolveResult{cap: 1}
+	spawn fn (addr_str string, out chan DnsResolveResult) {
+		resolved := net.resolve_ipaddrs(addr_str, .unspec, .tcp) or {
+			out <- DnsResolveResult{
+				err: err.msg()
+			}
+			return
+		}
+		out <- DnsResolveResult{
+			addrs: resolved
+		}
+	}(dial_addr, res_ch)
+
+	for {
+		if !isnil(tok) {
+			mut mt := unsafe { tok }
+			if mt.is_cancelled() {
+				return error('vulpi.plugins.http: stream cancelled')
+			}
+		}
+		mut wait_dur := 50 * time.millisecond
+		if has_connect_deadline {
+			rem := connect_deadline - time.now()
+			if rem <= 0 {
+				return error_with_code('vulpi.plugins.http: DNS resolution timed out', -26624)
+			}
+			if rem < wait_dur {
+				wait_dur = rem
+			}
+		}
+		select {
+			res := <-res_ch {
+				if res.err != '' {
+					return error('vulpi.plugins.http: DNS resolution failed for "${dial_addr}": ${res.err}')
+				}
+				return res.addrs
+			}
+			wait_dur {
+				continue
+			}
+		}
+	}
+	return error_with_code('vulpi.plugins.http: DNS resolution timed out', -26624)
+}
+
+fn close_pending_attempts(mut attempts []PendingDialAttempt, keep_idx int) {
+	for i, att in attempts {
+		if i == keep_idx {
+			continue
+		}
+		net.shutdown(att.fd)
+		net.close(att.fd) or {}
+	}
+}
+
+fn finalize_connected_tcp(mut s net.TcpSocket, connect_deadline time.Time, has_connect_deadline bool, ka KeepaliveTuning) !&net.TcpConn {
+	net.set_blocking(s.handle, true)!
+	C.vulpi_http_set_nodelay(i32(s.handle))
+	if ka.idle_s > 0 || ka.user_timeout_ms > 0 {
+		_ = C.vulpi_http_set_keepalive(i32(s.handle), i32(ka.idle_s), i32(ka.interval_s),
+			i32(ka.count), i32(ka.user_timeout_ms))
+	}
+	io_dur := if has_connect_deadline {
+		d := connect_deadline - time.now()
+		if d > 0 { d } else { time.millisecond }
+	} else {
+		30 * time.second
+	}
+	mut conn := &net.TcpConn{
+		sock:          s
+		read_timeout:  io_dur
+		write_timeout: io_dur
+		is_blocking:   true
+	}
+	conn.set_read_timeout(io_dur)
+	return conn
+}
+
+fn dial_addrs_happy_eyeballs(addrs []net.Addr, dial_label string, connect_deadline time.Time, has_connect_deadline bool, tok &StreamToken, ka KeepaliveTuning, policy DialPolicy) !&net.TcpConn {
+	if addrs.len == 0 {
+		return error('vulpi.plugins.http: no addresses resolved for "${dial_label}"')
+	}
+	// Apply SSRF private-address policy to EVERY candidate address before dialing.
+	for addr in addrs {
+		check_dial_candidate_ip(addr_ip_literal(addr), policy)!
+	}
+	ordered := interleave_addrs_happy_eyeballs(addrs)
+
+	mut pending := []PendingDialAttempt{}
+	mut next_idx := 0
+	mut next_start := time.now()
+	mut last_err := ''
+	mut any_timed_out := false
+
+	for next_idx < ordered.len || pending.len > 0 {
+		if !isnil(tok) {
+			mut mt := unsafe { tok }
+			if mt.is_cancelled() {
+				close_pending_attempts(mut pending, -1)
+				return error('vulpi.plugins.http: stream cancelled')
+			}
+		}
+		now := time.now()
+		if has_connect_deadline && now >= connect_deadline {
+			close_pending_attempts(mut pending, -1)
+			return error_with_code('vulpi.plugins.http: TCP connect timed out', -26624)
+		}
+
+		// Launch the next staggered Happy Eyeballs attempt when no attempts are
+		// active or once the 250ms connection-attempt delay has elapsed.
+		if next_idx < ordered.len && (pending.len == 0 || now >= next_start) {
+			addr := ordered[next_idx]
+			next_idx++
+			mut s := net.new_tcp_socket(addr.family()) or {
+				last_err = err.msg()
+				next_start = time.now()
+				continue
+			}
+			net.set_blocking(s.handle, false) or {
+				net.shutdown(s.handle)
+				net.close(s.handle) or {}
+				last_err = err.msg()
+				next_start = time.now()
+				continue
+			}
+			mut err_no := i32(0)
+			rc := unsafe {
+				C.vulpi_http_connect_start(i32(s.handle), voidptr(&addr), addr.len(), &err_no)
+			}
+			if rc == 0 {
+				close_pending_attempts(mut pending, -1)
+				conn := finalize_connected_tcp(mut s, connect_deadline, has_connect_deadline,
+					ka) or {
+					net.shutdown(s.handle)
+					net.close(s.handle) or {}
+					last_err = err.msg()
+					next_start = time.now()
+					continue
+				}
+				return conn
+			}
+			if rc < 0 {
+				net.shutdown(s.handle)
+				net.close(s.handle) or {}
+				last_err = $if windows {
+					'connect failed (wsa=${err_no})'
+				} $else {
+					os.posix_get_error_msg(int(err_no))
+				}
+				next_start = time.now()
+				continue
+			}
+			pending << PendingDialAttempt{
+				sock: s
+				fd:   s.handle
+			}
+			next_start = time.now().add(i64(happy_eyeballs_delay_ms) * time.millisecond)
+		}
+
+		if pending.len == 0 {
+			continue
+		}
+
+		mut poll_ms := if !isnil(tok) { 50 } else { 250 }
+		if next_idx < ordered.len {
+			until_next := int((next_start - time.now()).milliseconds())
+			if until_next <= 0 {
+				poll_ms = 1
+			} else if until_next < poll_ms {
+				poll_ms = until_next
+			}
+		}
+		if has_connect_deadline {
+			rem_ms := int((connect_deadline - time.now()).milliseconds())
+			if rem_ms <= 0 {
+				any_timed_out = true
+				close_pending_attempts(mut pending, -1)
+				return error_with_code('vulpi.plugins.http: TCP connect timed out', -26624)
+			}
+			if rem_ms < poll_ms {
+				poll_ms = rem_ms
+			}
+		}
+		if poll_ms < 1 {
+			poll_ms = 1
+		}
+
+		mut fds := []i32{len: pending.len}
+		mut states := []i32{len: pending.len}
+		mut errnos := []i32{len: pending.len}
+		for i, att in pending {
+			fds[i] = i32(att.fd)
+		}
+		pr := unsafe {
+			C.vulpi_http_connect_poll_many(&fds[0], i32(pending.len), i32(poll_ms),
+				&states[0], &errnos[0])
+		}
+		if pr <= 0 {
+			continue
+		}
+		// Check for a winning connected socket first.
+		for i, st in states {
+			if st == 1 {
+				mut win_sock := pending[i].sock
+				close_pending_attempts(mut pending, i)
+				conn := finalize_connected_tcp(mut win_sock, connect_deadline,
+					has_connect_deadline, ka) or {
+					net.shutdown(win_sock.handle)
+					net.close(win_sock.handle) or {}
+					return error('vulpi.plugins.http: connect finalize failed for "${dial_label}": ${err.msg()}')
+				}
+				return conn
+			}
+		}
+		// Close and remove failed attempts; if none remain, advance immediately.
+		mut still_pending := []PendingDialAttempt{cap: pending.len}
+		for i, att in pending {
+			if states[i] == -1 {
+				net.shutdown(att.fd)
+				net.close(att.fd) or {}
+				e_no := errnos[i]
+				last_err = $if windows {
+					'connect failed (wsa=${e_no})'
+				} $else {
+					os.posix_get_error_msg(int(e_no))
+				}
+			} else {
+				still_pending << att
+			}
+		}
+		pending = still_pending.clone()
+		if pending.len == 0 && next_idx < ordered.len {
+			next_start = time.now()
+		}
+	}
+	if any_timed_out {
+		return error_with_code('vulpi.plugins.http: TCP connect timed out', -26624)
+	}
+	return error('vulpi.plugins.http: connect failed for "${dial_label}": ${last_err}')
+}
+
+fn dial_tcp_with_deadline(dial_addr string, connect_deadline time.Time, has_connect_deadline bool, tok &StreamToken, ka KeepaliveTuning) !&net.TcpConn {
+	return dial_tcp_with_deadline_policy(dial_addr, connect_deadline, has_connect_deadline,
+		tok, ka, DialPolicy{})
+}
+
+fn dial_tcp_with_deadline_policy(dial_addr string, connect_deadline time.Time, has_connect_deadline bool, tok &StreamToken, ka KeepaliveTuning, policy DialPolicy) !&net.TcpConn {
+	addrs := resolve_addrs_with_deadline(dial_addr, connect_deadline, has_connect_deadline,
+		tok)!
+	return dial_addrs_happy_eyeballs(addrs, dial_addr, connect_deadline, has_connect_deadline,
+		tok, ka, policy)
+}
+
+fn upgrade_tls_with_deadline(mut tcp net.TcpConn, sni_host string, connect_deadline time.Time, has_connect_deadline bool, validate bool) !&ssl.SSLConn {
+	rem := if has_connect_deadline {
+		d := connect_deadline - time.now()
+		if d <= 0 {
+			return error('vulpi.plugins.http: TLS connect timed out')
+		}
+		d
+	} else {
+		30 * time.second
 	}
 	tcp.set_read_timeout(rem)
 	tcp.set_write_timeout(rem)
@@ -648,6 +1225,108 @@ fn upgrade_tls_with_deadline(mut tcp net.TcpConn, sni_host string, connect_deadl
 	return ssl_conn
 }
 
+fn nested_tls_send_cb(ctx voidptr, buf &u8, len uint) i32 {
+	if ctx == unsafe { nil } {
+		return mbedtls_err_net_send_failed
+	}
+	mut outer := unsafe { &ssl.SSLConn(ctx) }
+	n := outer.write_ptr(buf, int(len)) or { return mbedtls_err_net_send_failed }
+	return i32(n)
+}
+
+fn nested_tls_recv_cb(ctx voidptr, buf &u8, len uint) i32 {
+	if ctx == unsafe { nil } {
+		return mbedtls_err_net_recv_failed
+	}
+	mut outer := unsafe { &ssl.SSLConn(ctx) }
+	n := outer.socket_read_into_ptr(buf, int(len)) or {
+		if err is io.Eof {
+			return 0
+		}
+		if err.code() == -26624 || err.msg().contains('timed out')
+			|| err.msg().contains('MBEDTLS_ERR_SSL_TIMEOUT') {
+			return mbedtls_err_ssl_timeout
+		}
+		return mbedtls_err_net_recv_failed
+	}
+	return i32(n)
+}
+
+fn nested_tls_recv_timeout_cb(ctx voidptr, buf &u8, len uint, timeout u32) i32 {
+	if ctx == unsafe { nil } {
+		return mbedtls_err_net_recv_failed
+	}
+	mut outer := unsafe { &ssl.SSLConn(ctx) }
+	if timeout > 0 {
+		outer.set_read_timeout(time.Duration(i64(timeout) * time.millisecond))
+	}
+	return nested_tls_recv_cb(ctx, buf, len)
+}
+
+fn upgrade_nested_tls_with_deadline(mut outer_ssl ssl.SSLConn, sni_host string, connect_deadline time.Time, has_connect_deadline bool, validate bool) !&ssl.SSLConn {
+	$if use_openssl ? {
+		return error('vulpi.plugins.http: nested TLS over HTTPS proxy requires mbedtls backend')
+	} $else {
+		rem := if has_connect_deadline {
+			d := connect_deadline - time.now()
+			if d <= 0 {
+				return error('vulpi.plugins.http: TLS connect timed out')
+			}
+			d
+		} else {
+			30 * time.second
+		}
+		outer_ssl.set_read_timeout(rem)
+		outer_ssl.set_write_timeout(rem)
+
+		mut verify_val := ''
+		mut in_mem := false
+		if validate {
+			verify_val, in_mem = resolve_system_ca_bundle()!
+		}
+		mut inner := ssl.new_ssl_conn(
+			validate:               validate
+			verify:                 verify_val
+			in_memory_verification: in_mem
+			read_timeout:           rem
+			write_timeout:          rem
+			alpn_protocols:         ['http/1.1']
+		) or { return error(format_tls_error(err)) }
+
+		inner.handle = outer_ssl.handle
+		inner.set_read_timeout(rem)
+		inner.set_write_timeout(rem)
+		ret_setup := unsafe {
+			C.vulpi_http_nested_tls_setup(voidptr(&inner.ssl), &char(sni_host.str),
+				voidptr(outer_ssl), voidptr(nested_tls_send_cb), voidptr(nested_tls_recv_cb),
+				voidptr(nested_tls_recv_timeout_cb))
+		}
+		if ret_setup != 0 {
+			inner.shutdown() or {}
+			return error(format_tls_error(error_with_code('vulpi_http_nested_tls_setup failed',
+				int(ret_setup))))
+		}
+		for {
+			if has_connect_deadline && time.now() >= connect_deadline {
+				inner.shutdown() or {}
+				return error('vulpi.plugins.http: TLS connect timed out')
+			}
+			ret := unsafe { C.vulpi_http_nested_tls_handshake(voidptr(&inner.ssl)) }
+			if ret == 0 {
+				break
+			}
+			if ret == mbedtls_err_ssl_want_read || ret == mbedtls_err_ssl_want_write {
+				continue
+			}
+			inner.shutdown() or {}
+			return error(format_tls_error(error_with_code('nested TLS handshake failed',
+				int(ret))))
+		}
+		inner.opened = true
+		return inner
+	}
+}
+
 struct ConnReader {
 mut:
 	conn    TransportConn
@@ -655,15 +1334,20 @@ mut:
 	pending []u8
 }
 
-fn (mut r ConnReader) read_more(deadline time.Time) !int {
-	n := r.conn.read(mut r.buf, deadline)!
+fn (mut r ConnReader) read_more(deadline time.Time, has_deadline bool, idle_timeout_ms int) !int {
+	n := r.conn.read(mut r.buf, deadline, has_deadline, idle_timeout_ms)!
 	if n > 0 {
 		r.pending << r.buf[..n]
 	}
 	return n
 }
 
-fn (mut r ConnReader) read_head_bytes(deadline time.Time, max_header_bytes int) ![]u8 {
+fn (mut r ConnReader) read_head_bytes(deadline time.Time, has_deadline bool, idle_timeout_ms int, max_header_bytes int) ![]u8 {
+	cap_hdr := if max_header_bytes > hard_max_header_bytes {
+		hard_max_header_bytes
+	} else {
+		max_header_bytes
+	}
 	for {
 		if r.pending.len >= 4 {
 			if idx := find_header_end(r.pending) {
@@ -672,10 +1356,10 @@ fn (mut r ConnReader) read_head_bytes(deadline time.Time, max_header_bytes int) 
 				return head
 			}
 		}
-		if r.pending.len > max_header_bytes {
-			return error('vulpi.plugins.http: response headers exceed ${max_header_bytes} bytes')
+		if r.pending.len > cap_hdr {
+			return error('vulpi.plugins.http: response headers exceed ${cap_hdr} bytes')
 		}
-		n := r.read_more(deadline)!
+		n := r.read_more(deadline, has_deadline, idle_timeout_ms)!
 		if n == 0 {
 			if r.pending.len == 0 {
 				return error('vulpi.plugins.http: connection closed before response headers')
@@ -686,7 +1370,7 @@ fn (mut r ConnReader) read_head_bytes(deadline time.Time, max_header_bytes int) 
 	return error('vulpi.plugins.http: failed reading response headers')
 }
 
-fn (mut r ConnReader) read_line_crlf(deadline time.Time, max_len int) !string {
+fn (mut r ConnReader) read_line_crlf(deadline time.Time, has_deadline bool, idle_timeout_ms int, max_len int) !string {
 	for {
 		for i := 0; i + 1 < r.pending.len; i++ {
 			if r.pending[i] == `\r` && r.pending[i + 1] == `\n` {
@@ -698,7 +1382,7 @@ fn (mut r ConnReader) read_line_crlf(deadline time.Time, max_len int) !string {
 		if r.pending.len > max_len {
 			return error('vulpi.plugins.http: chunk header line exceeds limit')
 		}
-		n := r.read_more(deadline)!
+		n := r.read_more(deadline, has_deadline, idle_timeout_ms)!
 		if n == 0 {
 			return error('vulpi.plugins.http: unexpected EOF in chunked stream')
 		}
@@ -706,12 +1390,12 @@ fn (mut r ConnReader) read_line_crlf(deadline time.Time, max_len int) !string {
 	return error('vulpi.plugins.http: failed reading chunk line')
 }
 
-fn (mut r ConnReader) read_exact_chunk(want int, deadline time.Time) ![]u8 {
+fn (mut r ConnReader) read_exact_chunk(want int, deadline time.Time, has_deadline bool, idle_timeout_ms int) ![]u8 {
 	if want == 0 {
 		return []u8{}
 	}
 	for r.pending.len < want {
-		n := r.read_more(deadline)!
+		n := r.read_more(deadline, has_deadline, idle_timeout_ms)!
 		if n == 0 {
 			return error('vulpi.plugins.http: unexpected EOF while reading chunk')
 		}
@@ -721,13 +1405,13 @@ fn (mut r ConnReader) read_exact_chunk(want int, deadline time.Time) ![]u8 {
 	return out
 }
 
-fn (mut r ConnReader) read_any(deadline time.Time) ![]u8 {
+fn (mut r ConnReader) read_any(deadline time.Time, has_deadline bool, idle_timeout_ms int) ![]u8 {
 	if r.pending.len > 0 {
 		out := r.pending.clone()
 		r.pending.clear()
 		return out
 	}
-	n := r.conn.read(mut r.buf, deadline)!
+	n := r.conn.read(mut r.buf, deadline, has_deadline, idle_timeout_ms)!
 	if n == 0 {
 		return []u8{}
 	}
@@ -787,8 +1471,8 @@ fn parse_response_head(head_bytes []u8, max_headers int) !(int, string, [][2]str
 		}
 		name := line[..colon].trim_space().to_lower()
 		val := line[colon + 1..].trim(' \t')
-		if name == '' {
-			return error('vulpi.plugins.http: empty response header name')
+		if !is_valid_http_token(name) {
+			return error('vulpi.plugins.http: invalid response header name "${name}"')
 		}
 		raw_headers << [name, val]!
 		if existing := hdr_map[name] {
@@ -818,9 +1502,14 @@ fn strip_compression_headers(raw_in [][2]string) ([][2]string, map[string]string
 	return raw_out, map_out
 }
 
-fn build_http1_request_bytes(method HttpMethod, target ParsedHttpUrl, proxy ProxyEndpoint, headers map[string]string, raw_headers [][2]string, body string, disable_keep_alive bool, advertise_encoding bool) []u8 {
-	method_str := method_to_wire(method)
-	req_target := if proxy.enabled && target.scheme == 'http' {
+fn build_http1_request_bytes(method HttpMethod, custom_method string, target ParsedHttpUrl, proxy ProxyEndpoint, headers map[string]string, raw_headers [][2]string, body string, disable_keep_alive bool, advertise_encoding bool) []u8 {
+	method_str := if method == .custom && custom_method != '' {
+		custom_method
+	} else {
+		method_to_wire(method)
+	}
+	is_http_proxy := proxy.enabled && proxy.scheme in ['http', 'https']
+	req_target := if is_http_proxy && target.scheme == 'http' {
 		target.absolute_uri()
 	} else {
 		target.request_target
@@ -880,19 +1569,19 @@ fn build_http1_request_bytes(method HttpMethod, target ParsedHttpUrl, proxy Prox
 	if advertise_encoding && !has_ae {
 		sb.write_string('Accept-Encoding: gzip, deflate\r\n')
 	}
-	if proxy.enabled && target.scheme == 'http' && !has_proxy_auth {
+	if is_http_proxy && target.scheme == 'http' && !has_proxy_auth {
 		pa := proxy_auth_header_value(proxy)
 		if pa != '' {
 			sb.write_string('Proxy-Authorization: ${pa}\r\n')
 		}
 	}
 	if !has_cl && !has_te {
-		if body.len > 0 || method in [.post, .put, .patch] {
+		if body != '' || method in [.post, .put, .patch] {
 			sb.write_string('Content-Length: ${body.len}\r\n')
 		}
 	}
 	sb.write_string('\r\n')
-	if body.len > 0 {
+	if body != '' {
 		sb.write_string(body)
 	}
 	return sb.str().bytes()
@@ -917,6 +1606,7 @@ fn method_to_wire(m HttpMethod) string {
 		.patch { 'PATCH' }
 		.head { 'HEAD' }
 		.options { 'OPTIONS' }
+		.custom { 'GET' }
 	}
 }
 
@@ -992,14 +1682,16 @@ fn decompress_body_bytes(encoding string, raw []u8, limit u64) ![]u8 {
 	return decoded
 }
 
-fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_code int, raw_headers [][2]string, limit u64, deadline time.Time, tok &StreamToken, on_chunk fn ([]u8) !) !(bool, u64) {
+fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_code int, raw_headers [][2]string, limit u64, deadline time.Time, has_deadline bool, idle_timeout_ms int, allow_unclean_tls_eof bool, tok &StreamToken, on_chunk fn ([]u8) !) !(bool, u64, bool) {
 	if method == .head || status_code in [204, 304] || (status_code >= 100 && status_code < 200) {
-		return !server_wants_close(raw_headers), u64(0)
+		return !server_wants_close(raw_headers), u64(0), false
 	}
 	chunked := is_chunked_encoding(raw_headers)
 	has_cl, cl_val := parse_content_length_strict(raw_headers)!
-	if has_cl && !chunked && limit > 0 && cl_val > limit {
-		return error('vulpi.plugins.http: response body of ${cl_val} bytes exceeds max_bytes ${limit}')
+	if has_cl && !chunked {
+		if cl_val > u64(0x7fff_ffff) || (limit > 0 && cl_val > limit) {
+			return error('vulpi.plugins.http: response body of ${cl_val} bytes exceeds max_bytes ${limit}')
+		}
 	}
 
 	mut total := u64(0)
@@ -1011,7 +1703,8 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 					return error('vulpi.plugins.http: stream cancelled')
 				}
 			}
-			size_line := reader.read_line_crlf(deadline, 4096)!
+			size_line := reader.read_line_crlf(deadline, has_deadline, idle_timeout_ms,
+				4096)!
 			size_hex := size_line.all_before(';').trim_space()
 			if size_hex == '' {
 				return error('vulpi.plugins.http: empty chunk size')
@@ -1022,14 +1715,16 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 			if chunk_len_u64 == 0 {
 				// Consume optional trailers up to empty line.
 				for {
-					tr := reader.read_line_crlf(deadline, 8192)!
+					tr := reader.read_line_crlf(deadline, has_deadline, idle_timeout_ms,
+						8192)!
 					if tr == '' {
 						break
 					}
 				}
-				return !server_wants_close(raw_headers), total
+				return !server_wants_close(raw_headers), total, false
 			}
-			if limit > 0 && (chunk_len_u64 > limit || total + chunk_len_u64 > limit) {
+			if chunk_len_u64 > u64(0x7fff_ffff)
+				|| (limit > 0 && (chunk_len_u64 > limit || total + chunk_len_u64 > limit)) {
 				return error('vulpi.plugins.http: response body exceeds max_bytes ${limit}')
 			}
 			mut rem := chunk_len_u64
@@ -1041,12 +1736,12 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 					}
 				}
 				step := if rem > 65536 { 65536 } else { int(rem) }
-				part := reader.read_exact_chunk(step, deadline)!
+				part := reader.read_exact_chunk(step, deadline, has_deadline, idle_timeout_ms)!
 				total += u64(part.len)
 				on_chunk(part)!
 				rem -= u64(part.len)
 			}
-			crlf := reader.read_exact_chunk(2, deadline)!
+			crlf := reader.read_exact_chunk(2, deadline, has_deadline, idle_timeout_ms)!
 			if crlf.len != 2 || crlf[0] != `\r` || crlf[1] != `\n` {
 				return error('vulpi.plugins.http: missing CRLF after chunk payload')
 			}
@@ -1060,7 +1755,13 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 					return error('vulpi.plugins.http: stream cancelled')
 				}
 			}
-			piece := reader.read_any(deadline)!
+			piece := reader.read_any(deadline, has_deadline, idle_timeout_ms)!
+			if !isnil(tok) {
+				mut mt := unsafe { tok }
+				if mt.is_cancelled() {
+					return error('vulpi.plugins.http: stream cancelled')
+				}
+			}
 			if piece.len == 0 {
 				return error('vulpi.plugins.http: unexpected EOF before Content-Length satisfied')
 			}
@@ -1075,9 +1776,11 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 			on_chunk(take)!
 			rem -= u64(take.len)
 		}
-		return !server_wants_close(raw_headers), total
+		return !server_wants_close(raw_headers), total, false
 	} else {
-		// Read until EOF.
+		// Close-delimited body (no Content-Length and not chunked): read until
+		// authenticated TLS close_notify (for HTTPS) or TCP EOF (for plain HTTP).
+		mut unverified_eof := false
 		for {
 			if !isnil(tok) {
 				mut mt := unsafe { tok }
@@ -1085,7 +1788,16 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 					return error('vulpi.plugins.http: stream cancelled')
 				}
 			}
-			piece := reader.read_any(deadline)!
+			piece := reader.read_any(deadline, has_deadline, idle_timeout_ms) or {
+				if err.code() == err_code_tls_truncated || reader.conn.tls_unclean_eof {
+					if allow_unclean_tls_eof {
+						unverified_eof = true
+						break
+					}
+					return err
+				}
+				return err
+			}
 			if !isnil(tok) {
 				mut mt := unsafe { tok }
 				if mt.is_cancelled() {
@@ -1101,57 +1813,79 @@ fn read_response_body_stream(mut reader ConnReader, method HttpMethod, status_co
 			}
 			on_chunk(piece)!
 		}
-		return false, total
+		return false, total, unverified_eof
 	}
-	return false, total
+	return false, total, false
 }
 
 struct HopResponse {
-	status_code int
-	status_text string
-	headers     map[string]string
-	raw_headers [][2]string
-	body        []u8
+	status_code        int
+	status_text        string
+	headers            map[string]string
+	raw_headers        [][2]string
+	body               []u8
+	unverified_tls_eof bool
 }
 
-fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, headers map[string]string, raw_headers [][2]string, body string, limit u64, deadline time.Time, connect_timeout_ms int, max_hdrs int, max_hdr_bytes int, raw_compressed bool, proxy_override string, mut tok StreamToken, on_head ?fn (int, string, map[string]string, [][2]string) !, on_chunk ?fn ([]u8) !) !HopResponse {
-	proxy := resolve_proxy_for_url(c, target, proxy_override)!
-	if proxy.enabled && proxy.scheme == 'https' && target.scheme == 'https' {
-		return error('vulpi.plugins.http: HTTPS target over HTTPS proxy (nested TLS CONNECT tunnel) is not supported')
+fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, custom_method string, headers map[string]string, raw_headers [][2]string, body string, limit u64, deadline time.Time, has_deadline bool, connect_timeout_ms int, idle_timeout_ms int, max_hdrs int, max_hdr_bytes int, raw_compressed bool, proxy_override string, eff_redir RedirectPolicy, allow_unclean_tls_eof bool, mut tok StreamToken, on_head ?fn (int, string, map[string]string, [][2]string) !, on_chunk ?fn ([]u8) !) !HopResponse {
+	proxy := resolve_proxy_for_url(c, target, proxy_override) or {
+		return make_http_error('proxy', target.raw_url, err.msg(), 0, err.code())
 	}
 	proxy_key := if proxy.enabled { proxy.raw_url } else { '' }
 	validate_tls := !c.insecure_skip_tls_verify
 	pkey := pool_key(target.scheme, target.host, target.port, proxy_key, validate_tls)
 	can_pool := !c.disable_keep_alive
+	pool_ttl_ms := c.pool_idle_timeout_ms
+	ka := KeepaliveTuning{
+		idle_s:          c.tcp_keepalive_idle_s
+		interval_s:      c.tcp_keepalive_interval_s
+		count:           c.tcp_keepalive_count
+		user_timeout_ms: c.tcp_user_timeout_ms
+	}
+	target_dial_pol := DialPolicy{
+		check_ssrf:       !c.allow_private_network
+		explicit_allowed: c.allows_host(target.bracketed_host)
+	}
+	proxy_dial_pol := DialPolicy{
+		check_ssrf:       !c.allow_private_network && !c.allow_private_proxy
+		explicit_allowed: proxy.enabled
+			&& (c.allows_host(proxy.host) || c.allows_host('[${proxy.host.trim('[]')}]'))
+	}
 
 	advertise_enc := c.auto_decompress && !raw_compressed
-	wire_req := build_http1_request_bytes(method, target, proxy, headers, raw_headers,
-		body, c.disable_keep_alive, advertise_enc)
+	wire_req := build_http1_request_bytes(method, custom_method, target, proxy, headers,
+		raw_headers, body, c.disable_keep_alive, advertise_enc)
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if !isnil(tok) && tok.is_cancelled() {
-			return error('vulpi.plugins.http: stream cancelled')
+			return make_http_error_kind('connect', .cancelled, target.raw_url, 'vulpi.plugins.http: stream cancelled',
+				0, 0)
 		}
 		mut reused := false
 		mut conn := TransportConn{}
 		if attempt == 0 && can_pool {
-			if pooled := pool_take(pkey) {
+			if pooled := pool_take(pkey, pool_ttl_ms) {
 				conn = pooled
 				reused = true
 			}
 		}
 		if !reused {
-			conn_budget_ms := if connect_timeout_ms > 0 {
-				connect_timeout_ms
-			} else {
-				default_connect_timeout_ms
+			mut has_conn_deadline := false
+			mut conn_deadline := time.Time{}
+			if connect_timeout_ms > 0 {
+				has_conn_deadline = true
+				conn_deadline = time.now().add(i64(connect_timeout_ms) * time.millisecond)
 			}
-			rem_req_ms := int((deadline - time.now()).milliseconds())
-			if rem_req_ms <= 0 {
-				return error('vulpi.plugins.http: request timed out')
+			if has_deadline {
+				if time.now() >= deadline {
+					return make_http_error('connect', target.raw_url, 'vulpi.plugins.http: request timed out',
+						0, -26624)
+				}
+				if !has_conn_deadline || deadline < conn_deadline {
+					has_conn_deadline = true
+					conn_deadline = deadline
+				}
 			}
-			eff_conn_ms := if rem_req_ms < conn_budget_ms { rem_req_ms } else { conn_budget_ms }
-			conn_deadline := time.now().add(i64(eff_conn_ms) * time.millisecond)
 
 			if proxy.enabled {
 				proxy_addr := if proxy.host.contains(':') {
@@ -1159,18 +1893,49 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 				} else {
 					'${proxy.host}:${proxy.port}'
 				}
-				mut tcp := dial_tcp_with_deadline(proxy_addr, conn_deadline, tok)!
+				mut tcp := dial_tcp_with_deadline_policy(proxy_addr, conn_deadline,
+					has_conn_deadline, tok, ka, proxy_dial_pol) or {
+					return make_http_error('proxy', target.raw_url, err.msg(), 0, err.code())
+				}
 				if !isnil(tok) {
 					tok.set_active_fd(tcp.sock.handle)
 				}
-				if proxy.scheme == 'https' {
+				if proxy.scheme in ['socks5', 'socks5h'] {
+					conn = TransportConn{
+						tcp:    tcp
+						is_tls: false
+						fd:     tcp.sock.handle
+						tok:    unsafe { tok }
+					}
+					establish_socks5_tunnel(mut conn, target, proxy, conn_deadline,
+						has_conn_deadline) or {
+						if !isnil(tok) {
+							tok.clear_active_fd()
+						}
+						conn.close_all()
+						return make_http_error('proxy', target.raw_url, err.msg(), 0, err.code())
+					}
+					if target.scheme == 'https' {
+						ssl_t := upgrade_tls_with_deadline(mut conn.tcp, target.host,
+							conn_deadline, has_conn_deadline, validate_tls) or {
+							if !isnil(tok) {
+								tok.clear_active_fd()
+							}
+							conn.close_all()
+							return make_http_error('tls', target.raw_url, err.msg(), 0,
+								err.code())
+						}
+						conn.ssl = ssl_t
+						conn.is_tls = true
+					}
+				} else if proxy.scheme == 'https' {
 					ssl_p := upgrade_tls_with_deadline(mut tcp, proxy.host, conn_deadline,
-						validate_tls) or {
+						has_conn_deadline, validate_tls) or {
 						if !isnil(tok) {
 							tok.clear_active_fd()
 						}
 						tcp.close() or {}
-						return err
+						return make_http_error('tls', target.raw_url, err.msg(), 0, err.code())
 					}
 					conn = TransportConn{
 						tcp:    tcp
@@ -1179,6 +1944,31 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 						fd:     tcp.sock.handle
 						tok:    unsafe { tok }
 					}
+					if target.scheme == 'https' {
+						establish_proxy_connect_tunnel(mut conn, target, proxy, conn_deadline,
+							has_conn_deadline, max_hdr_bytes) or {
+							if !isnil(tok) {
+								tok.clear_active_fd()
+							}
+							conn.close_all()
+							return make_http_error('proxy', target.raw_url, err.msg(), 0,
+								err.code())
+						}
+						mut outer_ssl := conn.ssl
+						inner_ssl := upgrade_nested_tls_with_deadline(mut outer_ssl,
+							target.host, conn_deadline, has_conn_deadline, validate_tls) or {
+							if !isnil(tok) {
+								tok.clear_active_fd()
+							}
+							conn.close_all()
+							return make_http_error('tls', target.raw_url, err.msg(), 0,
+								err.code())
+						}
+						conn.outer_ssl = outer_ssl
+						conn.ssl = inner_ssl
+						conn.is_tls = true
+						conn.is_nested_tls = true
+					}
 				} else {
 					conn = TransportConn{
 						tcp:    tcp
@@ -1186,48 +1976,45 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 						fd:     tcp.sock.handle
 						tok:    unsafe { tok }
 					}
-				}
-				if target.scheme == 'https' {
-					if conn.is_tls {
-						if !isnil(tok) {
-							tok.clear_active_fd()
+					if target.scheme == 'https' {
+						establish_proxy_connect_tunnel(mut conn, target, proxy, conn_deadline,
+							has_conn_deadline, max_hdr_bytes) or {
+							if !isnil(tok) {
+								tok.clear_active_fd()
+							}
+							conn.close_all()
+							return make_http_error('proxy', target.raw_url, err.msg(), 0,
+								err.code())
 						}
-						conn.close_all()
-						return error('vulpi.plugins.http: HTTPS target over HTTPS proxy (nested TLS CONNECT tunnel) is not supported')
-					}
-					establish_proxy_connect_tunnel(mut conn, target, proxy, conn_deadline,
-						max_hdr_bytes) or {
-						if !isnil(tok) {
-							tok.clear_active_fd()
+						ssl_t := upgrade_tls_with_deadline(mut conn.tcp, target.host,
+							conn_deadline, has_conn_deadline, validate_tls) or {
+							if !isnil(tok) {
+								tok.clear_active_fd()
+							}
+							conn.close_all()
+							return make_http_error('tls', target.raw_url, err.msg(), 0,
+								err.code())
 						}
-						conn.close_all()
-						return err
+						conn.ssl = ssl_t
+						conn.is_tls = true
 					}
-					ssl_t := upgrade_tls_with_deadline(mut conn.tcp, target.host, conn_deadline,
-						validate_tls) or {
-						if !isnil(tok) {
-							tok.clear_active_fd()
-						}
-						conn.close_all()
-						return err
-					}
-					conn.ssl = ssl_t
-					conn.is_tls = true
 				}
 			} else {
-				mut tcp := dial_tcp_with_deadline(target.dial_address(), conn_deadline,
-					tok)!
+				mut tcp := dial_tcp_with_deadline_policy(target.dial_address(), conn_deadline,
+					has_conn_deadline, tok, ka, target_dial_pol) or {
+					return make_http_error('connect', target.raw_url, err.msg(), 0, err.code())
+				}
 				if !isnil(tok) {
 					tok.set_active_fd(tcp.sock.handle)
 				}
 				if target.scheme == 'https' {
 					ssl_c := upgrade_tls_with_deadline(mut tcp, target.host, conn_deadline,
-						validate_tls) or {
+						has_conn_deadline, validate_tls) or {
 						if !isnil(tok) {
 							tok.clear_active_fd()
 						}
 						tcp.close() or {}
-						return err
+						return make_http_error('tls', target.raw_url, err.msg(), 0, err.code())
 					}
 					conn = TransportConn{
 						tcp:    tcp
@@ -1251,17 +2038,15 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 		}
 
 		mut keep_for_pool := false
-		conn.write_all(wire_req, deadline) or {
-			sent := conn.last_write_sent()
-			if !isnil(tok) {
-				tok.clear_active_fd()
-			}
-			conn.close_all()
-			if reused && attempt == 0 && (is_idempotent_method(method) || sent == 0)
-				&& (isnil(tok) || !tok.is_cancelled()) {
-				continue
-			}
-			return err
+		mut early_response := false
+		mut write_failed := false
+		mut write_err_msg := ''
+		mut write_err_code := 0
+		conn.write_all(wire_req, deadline, has_deadline, idle_timeout_ms) or {
+			write_failed = true
+			write_err_msg = err.msg()
+			write_err_code = err.code()
+			0
 		}
 
 		mut reader := ConnReader{
@@ -1273,45 +2058,93 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 		mut resp_raw := [][2]string{}
 		mut resp_map := map[string]string{}
 		mut head_retry := false
-		for {
-			head_bytes := reader.read_head_bytes(deadline, max_hdr_bytes) or {
-				if reused && attempt == 0 && is_idempotent_method(method)
-					&& (isnil(tok) || !tok.is_cancelled()) {
-					head_retry = true
-					break
+
+		if write_failed {
+			sent := conn.last_write_sent()
+			cancelled := !isnil(tok) && tok.is_cancelled()
+			is_write_timeout := write_err_code == -26624 || write_err_msg.contains('timed out')
+			// If a server replied early (e.g. 413/401) and closed before reading the
+			// whole body, or became readable mid-upload, try briefly to read that
+			// response before failing with `send`.
+			mut try_early := !cancelled && (write_err_code == err_code_early_response
+				|| !is_write_timeout
+				|| (conn.fd >= 0 && C.vulpi_http_has_readable_bytes(i32(conn.fd)) == 1))
+			if try_early {
+				mut early_dl := time.now().add(i64(early_response_read_ms) * time.millisecond)
+				if has_deadline && deadline < early_dl {
+					early_dl = deadline
 				}
+				if early_head := reader.read_head_bytes(early_dl, true, early_response_read_ms,
+					max_hdr_bytes)
+				{
+					if sc, st, rh, hm := parse_response_head(early_head, max_hdrs) {
+						status_code = sc
+						status_text = st
+						resp_raw = rh.clone()
+						resp_map = hm.clone()
+						early_response = true
+					}
+				}
+			}
+			if !early_response {
 				if !isnil(tok) {
 					tok.clear_active_fd()
 				}
 				conn.close_all()
-				return err
+				if reused && attempt == 0 && (is_idempotent_method(method) || sent == 0)
+					&& !cancelled {
+					continue
+				}
+				return make_http_error('send', target.raw_url, write_err_msg, 0, write_err_code)
 			}
-			sc, st, rh, hm := parse_response_head(head_bytes, max_hdrs) or {
+		}
+
+		if !early_response {
+			for {
+				head_bytes := reader.read_head_bytes(deadline, has_deadline, idle_timeout_ms,
+					max_hdr_bytes) or {
+					if reused && attempt == 0 && is_idempotent_method(method)
+						&& (isnil(tok) || !tok.is_cancelled()) {
+						head_retry = true
+						break
+					}
+					if !isnil(tok) {
+						tok.clear_active_fd()
+					}
+					conn.close_all()
+					return make_http_error('read', target.raw_url, err.msg(), 0, err.code())
+				}
+				sc, st, rh, hm := parse_response_head(head_bytes, max_hdrs) or {
+					if !isnil(tok) {
+						tok.clear_active_fd()
+					}
+					conn.close_all()
+					return make_http_error('read', target.raw_url, err.msg(), 0, err.code())
+				}
+				if sc >= 100 && sc < 200 && sc != 101 {
+					continue
+				}
+				status_code = sc
+				status_text = st
+				resp_raw = rh.clone()
+				resp_map = hm.clone()
+				break
+			}
+			if head_retry {
 				if !isnil(tok) {
 					tok.clear_active_fd()
 				}
 				conn.close_all()
-				return err
-			}
-			if sc >= 100 && sc < 200 && sc != 101 {
 				continue
 			}
-			status_code = sc
-			status_text = st
-			resp_raw = rh.clone()
-			resp_map = hm.clone()
-			break
-		}
-		if head_retry {
-			if !isnil(tok) {
-				tok.clear_active_fd()
-			}
-			conn.close_all()
-			continue
 		}
 
 		ce := header_value_ci(resp_map, 'content-encoding').to_lower()
-		should_decompress := !raw_compressed && c.auto_decompress && !is_redirect_status(status_code)
+		is_redirect := is_redirect_status(status_code)
+		has_location := header_value_ci(resp_map, 'location') != ''
+		will_follow_redirect := is_redirect && has_location && eff_redir == .follow
+		will_reject_redirect := is_redirect && (eff_redir == .error || eff_redir == .inherit)
+		should_decompress := !raw_compressed && c.auto_decompress && !is_redirect
 			&& ce in ['gzip', 'x-gzip', 'deflate']
 		mut emit_raw := resp_raw.clone()
 		mut emit_map := resp_map.clone()
@@ -1319,24 +2152,29 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 			emit_raw, emit_map = strip_compression_headers(resp_raw)
 		}
 
-		if !is_redirect_status(status_code) {
+		// Decide whether to follow/reject a redirect when the head arrives; if
+		// returning the response to the caller (including 3xx without Location
+		// or `.manual` policy), emit `.headers` immediately BEFORE any `.chunk`.
+		if !will_follow_redirect && !will_reject_redirect {
 			if head_cb := on_head {
 				head_cb(status_code, status_text, emit_map, emit_raw) or {
 					if !isnil(tok) {
 						tok.clear_active_fd()
 					}
 					conn.close_all()
-					return err
+					return make_http_error('read', target.raw_url, err.msg(), status_code,
+						err.code())
 				}
 			}
 		}
 
 		mut body_buf := []u8{}
 		body_ptr := &body_buf
-		is_redirect := is_redirect_status(status_code)
-		can_reuse, _ := read_response_body_stream(mut reader, method, status_code, resp_raw,
-			limit, deadline, tok, fn [should_decompress, is_redirect, on_chunk, body_ptr] (piece []u8) ! {
-				if is_redirect {
+		skip_redirect_body := will_follow_redirect || will_reject_redirect
+		can_reuse, _, unverified_eof := read_response_body_stream(mut reader, method, status_code,
+			resp_raw, limit, deadline, has_deadline, idle_timeout_ms, allow_unclean_tls_eof,
+			tok, fn [should_decompress, skip_redirect_body, on_chunk, body_ptr] (piece []u8) ! {
+				if skip_redirect_body {
 					return
 				}
 				if should_decompress || on_chunk == none {
@@ -1351,33 +2189,46 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 			}) or {
 			if !isnil(tok) {
 				tok.clear_active_fd()
+				if tok.is_cancelled() {
+					conn.close_all()
+					return make_http_error_kind('read', .cancelled, target.raw_url,
+						'vulpi.plugins.http: stream cancelled', status_code, 0)
+				}
 			}
 			conn.close_all()
-			return err
+			return make_http_error('read', target.raw_url, err.msg(), status_code, err.code())
 		}
 
 		if !isnil(tok) {
 			tok.clear_active_fd()
 			if tok.is_cancelled() {
 				conn.close_all()
-				return error('vulpi.plugins.http: stream cancelled')
+				return make_http_error_kind('read', .cancelled, target.raw_url, 'vulpi.plugins.http: stream cancelled',
+					status_code, 0)
 			}
 		}
-		if can_pool && can_reuse && reader.pending.len == 0 {
+		if can_pool && can_reuse && !early_response && reader.pending.len == 0
+			&& !conn.is_nested_tls {
 			keep_for_pool = true
 		}
 		if keep_for_pool {
 			conn.tok = unsafe { nil }
-			pool_put(pkey, mut conn)
+			pool_put(pkey, mut conn, pool_ttl_ms)
 		} else {
 			conn.close_all()
 		}
 
 		if should_decompress {
-			decoded := decompress_body_bytes(ce, body_buf, limit)!
+			decoded := decompress_body_bytes(ce, body_buf, limit) or {
+				return make_http_error('read', target.raw_url, err.msg(), status_code,
+					err.code())
+			}
 			if cb := on_chunk {
 				if decoded.len > 0 {
-					cb(decoded)!
+					cb(decoded) or {
+						return make_http_error('read', target.raw_url, err.msg(), status_code,
+							err.code())
+					}
 				}
 				body_buf.clear()
 			} else {
@@ -1386,37 +2237,29 @@ fn (c HttpClient) execute_single_hop(target ParsedHttpUrl, method HttpMethod, he
 		}
 
 		return HopResponse{
-			status_code: status_code
-			status_text: status_text
-			headers:     emit_map
-			raw_headers: emit_raw
-			body:        body_buf
+			status_code:        status_code
+			status_text:        status_text
+			headers:            emit_map
+			raw_headers:        emit_raw
+			body:               body_buf
+			unverified_tls_eof: unverified_eof
 		}
 	}
-	return error('vulpi.plugins.http: connection retry exhausted')
+	return make_http_error('connect', target.raw_url, 'vulpi.plugins.http: connection retry exhausted',
+		0, 0)
 }
 
 fn (c HttpClient) transport_request(opts RequestOptions, limit int) !HttpResponse {
-	mut current_url := c.validate_url(opts.url)!
-	validate_headers(opts.headers)!
-	validate_raw_headers(opts.raw_headers)!
-	// Check for `request_timeout_ms` vs `timeout_ms` on client.
-	eff_req_timeout_ms := if opts.timeout_ms > 0 {
-		opts.timeout_ms
-	} else if c.request_timeout_ms > 0 && c.request_timeout_ms != default_timeout_ms
-		&& c.timeout_ms == default_timeout_ms {
-		c.request_timeout_ms
-	} else {
-		c.effective_timeout(0)
+	mut current_url, basic_auth := c.validate_url_with_userinfo(opts.url)!
+	validate_headers(opts.headers) or {
+		return make_http_error('validate', current_url, err.msg(), 0, err.code())
 	}
-	timeout_ms := eff_req_timeout_ms
-	connect_ms := if opts.connect_timeout_ms > 0 {
-		opts.connect_timeout_ms
-	} else if c.connect_timeout_ms > 0 {
-		c.connect_timeout_ms
-	} else {
-		default_connect_timeout_ms
+	validate_raw_headers(opts.raw_headers) or {
+		return make_http_error('validate', current_url, err.msg(), 0, err.code())
 	}
+	timeout_ms := c.effective_total_timeout_ms(opts)
+	connect_ms := c.effective_connect_timeout_ms(opts.connect_timeout_ms)
+	idle_ms := c.effective_idle_timeout_ms(opts.idle_timeout_ms)
 	max_hdrs := if opts.max_response_headers > 0 {
 		opts.max_response_headers
 	} else if c.max_response_headers > 0 {
@@ -1424,19 +2267,35 @@ fn (c HttpClient) transport_request(opts RequestOptions, limit int) !HttpRespons
 	} else {
 		default_max_response_headers
 	}
-	max_hdr_bytes := if opts.max_header_bytes > 0 {
+	mut max_hdr_bytes := if opts.max_header_bytes > 0 {
 		opts.max_header_bytes
 	} else if c.max_header_bytes > 0 {
 		c.max_header_bytes
 	} else {
 		default_max_header_bytes
 	}
-	deadline := time.now().add(i64(timeout_ms) * time.millisecond)
+	if max_hdr_bytes > hard_max_header_bytes {
+		max_hdr_bytes = hard_max_header_bytes
+	}
+	has_deadline := timeout_ms > 0
+	deadline := if has_deadline {
+		time.now().add(i64(timeout_ms) * time.millisecond)
+	} else {
+		time.Time{}
+	}
 
-	mut cur_method := opts.method
+	mut cur_method, mut cur_custom_method := resolve_effective_method(opts) or {
+		return make_http_error('validate', current_url, err.msg(), 0, err.code())
+	}
 	mut cur_headers := opts.headers.clone()
 	mut cur_raw_headers := opts.raw_headers.clone()
-	encoded_body, extra_ct := encode_request_body(opts.body, opts.body_v2)!
+	if basic_auth != '' && !has_header_ci(cur_headers, 'authorization')
+		&& !has_pair_ci(cur_raw_headers, 'authorization') {
+		cur_headers['Authorization'] = basic_auth
+	}
+	encoded_body, extra_ct := encode_request_body(opts.body, opts.body_v2) or {
+		return make_http_error('validate', current_url, err.msg(), 0, err.code())
+	}
 	if extra_ct != '' && !has_header_ci(cur_headers, 'content-type')
 		&& !has_pair_ci(cur_raw_headers, 'content-type') {
 		cur_headers['Content-Type'] = extra_ct
@@ -1449,49 +2308,99 @@ fn (c HttpClient) transport_request(opts RequestOptions, limit int) !HttpRespons
 	} else {
 		default_max_redirects
 	}
-	mut tok := &StreamToken{
-		mu: sync.new_mutex()
+	mut tok := if !isnil(opts.cancel_token) {
+		unsafe { opts.cancel_token }
+	} else {
+		&StreamToken{
+			mu: sync.new_mutex()
+		}
 	}
+	allow_unclean_eof := c.allow_unclean_tls_eof || opts.allow_unclean_tls_eof
 
 	eff_redir := c.effective_redirect_policy(opts.redirect_policy)
+	cross_body_pol := c.effective_cross_origin_body_redirect_policy(opts)
 	for hop := 0; hop <= max_hops; hop++ {
-		parsed := parse_http_url(current_url, c.strip_url_fragment)!
-		hop_resp := c.execute_single_hop(parsed, cur_method, cur_headers, cur_raw_headers,
-			cur_body, u64(limit), deadline, connect_ms, max_hdrs, max_hdr_bytes,
-			opts.raw_compressed, opts.proxy_url, mut tok, none, none)!
+		parsed := parse_http_url_with_options(current_url, c.strip_url_fragment, c.allow_url_userinfo) or {
+			return make_http_error('validate', current_url, err.msg(), 0, err.code())
+		}
+		hop_resp := c.execute_single_hop(parsed, cur_method, cur_custom_method, cur_headers,
+			cur_raw_headers, cur_body, u64(limit), deadline, has_deadline, connect_ms,
+			idle_ms, max_hdrs, max_hdr_bytes, opts.raw_compressed, opts.proxy_url,
+			eff_redir, allow_unclean_eof, mut tok, none, none)!
 
 		if is_redirect_status(hop_resp.status_code) {
 			match eff_redir {
 				.manual {
 					return HttpResponse{
-						status_code: hop_resp.status_code
-						status_text: hop_resp.status_text
-						headers:     hop_resp.headers
-						raw_headers: hop_resp.raw_headers
-						body:        hop_resp.body.bytestr()
-						final_url:   current_url
+						status_code:        hop_resp.status_code
+						status_text:        hop_resp.status_text
+						headers:            hop_resp.headers
+						raw_headers:        hop_resp.raw_headers
+						body:               hop_resp.body.bytestr()
+						final_url:          current_url
+						unverified_tls_eof: hop_resp.unverified_tls_eof
 					}
 				}
 				.error, .inherit {
-					return error('vulpi.plugins.http: redirect denied (${hop_resp.status_code}) from "${redact_url(current_url)}"')
+					return make_http_error('redirect', current_url, 'vulpi.plugins.http: redirect denied (${hop_resp.status_code}) from "${sanitize_url_for_error(current_url)}"',
+						hop_resp.status_code, 0)
 				}
 				.follow {
-					if hop >= max_hops {
-						return error('vulpi.plugins.http: exceeded max_redirects (${max_hops})')
-					}
 					loc := header_value_ci(hop_resp.headers, 'location')
 					if loc == '' {
-						return error('vulpi.plugins.http: redirect response (${hop_resp.status_code}) missing Location header')
+						// HTTP-8: 3xx without Location returns response as-is.
+						return HttpResponse{
+							status_code:        hop_resp.status_code
+							status_text:        hop_resp.status_text
+							headers:            hop_resp.headers
+							raw_headers:        hop_resp.raw_headers
+							body:               hop_resp.body.bytestr()
+							final_url:          current_url
+							unverified_tls_eof: hop_resp.unverified_tls_eof
+						}
 					}
-					next_raw := resolve_redirect_url(current_url, loc)!
+					if hop >= max_hops {
+						return make_http_error('redirect', current_url, 'vulpi.plugins.http: exceeded max_redirects (${max_hops})',
+							hop_resp.status_code, 0)
+					}
+					next_raw := resolve_redirect_url(current_url, loc) or {
+						return make_http_error('redirect', current_url, err.msg(), hop_resp.status_code,
+							err.code())
+					}
 					next_url := c.validate_url(next_raw)!
-					if !same_origin(current_url, next_url) {
+					cross_origin := !same_origin(current_url, next_url)
+					if cross_origin {
 						strip_sensitive_cross_origin_headers(mut cur_headers)
 						strip_sensitive_cross_origin_raw_headers(mut cur_raw_headers)
 					}
-					if hop_resp.status_code == 303
-						|| ((hop_resp.status_code == 301 || hop_resp.status_code == 302) && cur_method == .post) {
+					if cross_origin && cur_body.len > 0
+						&& (hop_resp.status_code in [307, 308] || cur_method in [.put, .patch,
+							.delete]) {
+						match cross_body_pol {
+							.refuse {
+								return make_http_error('redirect', next_url, 'redirect_denied: cross-origin redirect with body refused (${hop_resp.status_code})',
+									hop_resp.status_code, 0)
+							}
+							.strip_body_to_get {
+								cur_method = .get
+								cur_custom_method = 'GET'
+								cur_body = ''
+								strip_body_headers(mut cur_headers, mut cur_raw_headers)
+							}
+							.allow {}
+						}
+					}
+					if hop_resp.status_code == 303 {
+						if cur_method != .head {
+							cur_method = .get
+							cur_custom_method = 'GET'
+						}
+						cur_body = ''
+						strip_body_headers(mut cur_headers, mut cur_raw_headers)
+					} else if (hop_resp.status_code == 301 || hop_resp.status_code == 302)
+						&& cur_method == .post {
 						cur_method = .get
+						cur_custom_method = 'GET'
 						cur_body = ''
 						strip_body_headers(mut cur_headers, mut cur_raw_headers)
 					}
@@ -1502,13 +2411,15 @@ fn (c HttpClient) transport_request(opts RequestOptions, limit int) !HttpRespons
 		}
 
 		return HttpResponse{
-			status_code: hop_resp.status_code
-			status_text: hop_resp.status_text
-			headers:     hop_resp.headers
-			raw_headers: hop_resp.raw_headers
-			body:        hop_resp.body.bytestr()
-			final_url:   current_url
+			status_code:        hop_resp.status_code
+			status_text:        hop_resp.status_text
+			headers:            hop_resp.headers
+			raw_headers:        hop_resp.raw_headers
+			body:               hop_resp.body.bytestr()
+			final_url:          current_url
+			unverified_tls_eof: hop_resp.unverified_tls_eof
 		}
 	}
-	return error('vulpi.plugins.http: exceeded max_redirects (${max_hops})')
+	return make_http_error('redirect', current_url, 'vulpi.plugins.http: exceeded max_redirects (${max_hops})',
+		0, 0)
 }

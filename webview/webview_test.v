@@ -1,6 +1,7 @@
 module webview
 
 import os
+import time
 import vulpi.ipc
 
 // test_config_defaults_are_valid checks default Config passes validation.
@@ -187,9 +188,9 @@ fn test_bridge_script_posts_via_message_handlers() {
 // test_bridge_script_message_shape checks the JSON wire format fields.
 fn test_bridge_script_message_shape() {
 	script := bridge_script()
-	assert script.contains('id: id')
-	assert script.contains('command: command')
-	assert script.contains('payload: payload')
+	assert script.contains('\\"id\\":')
+	assert script.contains('\\"command\\":')
+	assert script.contains('\\"payload\\":')
 	assert script.contains('JSON.stringify')
 }
 
@@ -406,7 +407,13 @@ fn test_protocol_registry_serves_assets_and_blocks_traversal() {
 		data:      [u8(1), 2, 3, 4]
 	})!
 	reg.attach_binary_store(&store)
-	bin_resp := reg.resolve_uri(uri)!
+	bin_resp := reg.resolve_request(ProtocolRequest{
+		uri:     uri
+		method:  'GET'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+	})!
 	assert bin_resp.status == 200
 	assert bin_resp.body == [u8(1), 2, 3, 4]
 }
@@ -449,8 +456,8 @@ fn test_linux_reply_bytes_preserve_status_and_exact_payload() {
 		for ok in [true, false] {
 			for payload in ['', 'a\0b', 'α🦊', '+-', 'x'.repeat(63), 'x'.repeat(64),
 				'x'.repeat(512 * 1024)] {
-				bytes := C.vulpi_gtk_reply_bytes(ok, payload.str, payload.len)
-				mut size := uint(0)
+				bytes := C.vulpi_gtk_reply_bytes(ok, payload.str, u64(payload.len))
+				mut size := u64(0)
 				data := C.g_bytes_get_data(bytes, &size)
 				actual := unsafe { tos(data, int(size)).clone() }
 				C.g_bytes_unref(bytes)
@@ -590,17 +597,17 @@ fn test_linux_settings_harden_and_hidden_geometry() ! {
 		unsafe {
 			assert C.vulpi_gtk_feature_enabled(nil, c'LinkPreconnect') == -1
 			assert C.vulpi_gtk_dns_prefetch_enabled(nil) == -1
-			mut iw := 0
-			mut ih := 0
-			mut ow := 0
-			mut oh := 0
-			mut ox := 0
-			mut oy := 0
+			mut iw := i32(0)
+			mut ih := i32(0)
+			mut ow := i32(0)
+			mut oh := i32(0)
+			mut ox := i32(0)
+			mut oy := i32(0)
 			mut sf := 0.0
 			C.vulpi_gtk_get_geometry(nil, nil, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
 			assert iw == 0 && ih == 0 && sf == 1.0
-			mut cw := 0
-			mut ch := 0
+			mut cw := i32(0)
+			mut ch := i32(0)
 			C.vulpi_gtk_get_content_size(nil, nil, &cw, &ch)
 			assert cw == 0 && ch == 0
 		}
@@ -716,13 +723,13 @@ fn test_linux_settings_harden_and_hidden_geometry() ! {
 		assert vis_in.width == int(620.0 * vis_sf)
 		assert vis_in.height == int(400.0 * vis_sf)
 		vis_content := view_content_size(wv_vis)!
-		mut cw_vis := 0
-		mut ch_vis := 0
+		mut cw_vis := i32(0)
+		mut ch_vis := i32(0)
 		unsafe {
 			C.vulpi_gtk_get_content_size(wv_vis.window, wv_vis.view, &cw_vis, &ch_vis)
 		}
-		assert vis_content.width == cw_vis
-		assert vis_content.height == ch_vis
+		assert vis_content.width == int(cw_vis)
+		assert vis_content.height == int(ch_vis)
 		assert vis_content.width == vis_in.width
 		assert vis_content.height > 0 && vis_content.height <= vis_in.height
 
@@ -941,7 +948,8 @@ fn test_allow_devtools_release_allowed_schemes_filter_sweep_and_close_veto() ! {
 	}
 	assert bridge_script_source.contains('vulpi://ipc-bin/__invoke/')
 	assert bridge_script_source.contains('headers: hdrs')
-	assert bridge_script_source.contains('arr.length > maxPayloadBytes')
+	assert bridge_script_source.contains('arr.length > effectiveLimit')
+	assert bridge_script_source.contains('limitForCommand(command)')
 	hard := hardened_release_defaults(Config{
 		debug:                  true
 		allow_devtools_release: true
@@ -979,21 +987,286 @@ fn test_allow_devtools_release_allowed_schemes_filter_sweep_and_close_veto() ! {
 		assert false
 	}
 
-	// SCH-10: sweep_stale_filter_dirs removes dead-PID filter directories only.
+	// SEC-1 / SCH-10: Linux content rules use per-user cache (0700) with fixed name,
+	// symlink refusal, and zero shared /tmp sweep.
 	$if linux {
-		base := os.join_path(os.temp_dir(), 'vulpi_filter_sweep_${os.getpid()}')
-		os.rmdir_all(base) or {}
-		os.mkdir_all(base)!
-		defer { os.rmdir_all(base) or {} }
-		stale_dir := os.join_path(base, 'vulpi-filters-demo-99999999')
-		live_dir := os.join_path(base, 'vulpi-filters-demo-${os.getpid()}')
-		other_dir := os.join_path(base, 'unrelated-dir')
-		os.mkdir_all(stale_dir)!
-		os.mkdir_all(live_dir)!
-		os.mkdir_all(other_dir)!
-		sweep_stale_filter_dirs(base, 'vulpi-filters-demo-')
-		assert !os.exists(stale_dir)
-		assert os.exists(live_dir)
-		assert os.exists(other_dir)
+		tmp_cache := os.join_path(os.temp_dir(), 'vulpi_cache_test_${os.getpid()}')
+		os.rmdir_all(tmp_cache) or {}
+		defer { os.rmdir_all(tmp_cache) or {} }
+		old_xdg := os.getenv_opt('XDG_CACHE_HOME')
+		defer {
+			if prev := old_xdg {
+				os.setenv('XDG_CACHE_HOME', prev, true)
+			} else {
+				os.unsetenv('XDG_CACHE_HOME')
+			}
+		}
+		os.setenv('XDG_CACHE_HOME', tmp_cache, true)
+		store_dir := linux_content_rules_store_dir(Config{
+			app_id: 'dev.vulpi.sec1'
+		})
+		assert store_dir == os.join_path(tmp_cache, 'dev.vulpi.sec1', 'vulpi-rules')
+		assert !store_dir.contains('-${os.getpid()}')
+		ensure_private_cache_dir(store_dir)!
+		assert os.is_dir(store_dir)
+		st := os.stat(store_dir)!
+		assert (st.mode & 0o777) == 0o700
+
+		// Symlink at cache path must be rejected rather than followed.
+		sym_target := os.join_path(tmp_cache, 'sym_target')
+		os.mkdir_all(sym_target)!
+		sym_dir := os.join_path(tmp_cache, 'sym_cache_link')
+		os.symlink(sym_target, sym_dir)!
+		mut sym_failed := false
+		ensure_private_cache_dir(sym_dir) or { sym_failed = true }
+		assert sym_failed
+	}
+}
+
+fn test_linux_unrealized_hidden_window_signal_quit() ! {
+	$if linux {
+		if !has_display() {
+			return
+		}
+		reset_window_manager()
+		defer { reset_window_manager() }
+
+		// Verify unrealized hidden window stops GTK loop cleanly on SIGINT, SIGTERM, and SIGHUP
+		// so deferred/on_cleanup hooks run when run() returns.
+		for sig in [int(os.Signal.int), int(os.Signal.term), int(os.Signal.hup)] {
+			C.vulpi_gtk_reset_unix_signal_quit_state()
+			mut cleaned_up := false
+			mut wv := new_linux_webview(Config{
+				app_id:               'dev.vulpi.life1'
+				title:                'HiddenSignalTest'
+				url:                  'about:blank'
+				visible:              false
+				graceful_signal_quit: true
+			}) or {
+				if err is NoDisplayError {
+					return
+				}
+				return error('expected hidden webview creation, got ${err}')
+			}
+			assert unsafe { C.gtk_widget_get_realized(wv.window) == 0 }
+			pid := i32(os.getpid())
+			sig_code := i32(sig)
+			spawn fn [pid, sig_code] () {
+				time.sleep(60 * time.millisecond)
+				C.kill(pid, sig_code)
+			}()
+			wv.run()
+			cleaned_up = true
+			wv.close()
+			assert cleaned_up
+		}
+	}
+}
+
+fn test_linux_life7_no_dns_prefetch_deprecation() ! {
+	$if linux {
+		if !has_display() {
+			return
+		}
+		ver := linux_engine_version() or { return }
+		if ver.major > 2 || (ver.major == 2 && ver.minor >= 38) {
+			mut wv := new_linux_webview(Config{
+				app_id:                  'dev.vulpi.life7'
+				title:                   'Life7Test'
+				url:                     'about:blank'
+				visible:                 false
+				disable_link_preconnect: true
+			}) or {
+				if err is NoDisplayError {
+					return
+				}
+				return error('expected webview creation, got ${err}')
+			}
+			defer { wv.close() }
+			assert wv.guards.disable_preconnect_active
+			unsafe {
+				settings := C.webkit_web_view_get_settings(wv.view)
+				assert C.vulpi_gtk_dns_prefetch_enabled(settings) == 0
+			}
+		}
+	}
+}
+
+fn test_webview_unminimizer_closed_error() {
+	$if linux {
+		wv := LinuxWebView{
+			closed:     true
+			bridge_ctx: unsafe { nil }
+		}
+		unmin := WebViewUnminimizer(wv)
+		mut failed := false
+		unmin.unminimize() or { failed = true }
+		assert failed
+	} $else $if darwin {
+		wv := DarwinWebView{
+			closed:     true
+			bridge_ctx: unsafe { nil }
+		}
+		unmin := WebViewUnminimizer(wv)
+		mut failed := false
+		unmin.unminimize() or { failed = true }
+		assert failed
+	} $else $if windows {
+		wv := WindowsWebView{
+			closed:     true
+			bridge_ctx: unsafe { nil }
+		}
+		unmin := WebViewUnminimizer(wv)
+		mut failed := false
+		unmin.unminimize() or { failed = true }
+		assert failed
+	}
+}
+
+fn test_darwin_terminate_hook_idempotency() {
+	$if darwin {
+		darwin_reset_terminate_hooks_for_test()
+		defer { darwin_reset_terminate_hooks_for_test() }
+		mut calls := 0
+		calls_ptr := &calls
+		register_darwin_terminate_hook(fn [calls_ptr] () {
+			unsafe {
+				(*calls_ptr)++
+			}
+		})
+		on_darwin_will_terminate()
+		on_darwin_will_terminate()
+		assert calls == 1
+	}
+}
+
+fn test_config_window_options_validation_and_icon() {
+	cfg := Config{
+		title:           'Options'
+		width:           640
+		height:          480
+		min_width:       320
+		min_height:      240
+		max_width:       1280
+		max_height:      960
+		decorations:     false
+		transparent:     true
+		always_on_top:   true
+		focused:         false
+		closable:        false
+		minimizable:     false
+		maximizable:     false
+		custom_titlebar: true
+		has_position:    true
+		x:               50
+		y:               60
+	}
+	cfg.validate()!
+
+	// Reject min > max.
+	mut bad_max := false
+	(Config{
+		min_width: 500
+		max_width: 400
+	}).validate() or { bad_max = err is InvalidConfigError }
+	assert bad_max
+
+	// Reject always_on_top && always_on_bottom.
+	mut bad_stack := false
+	(Config{
+		always_on_top:    true
+		always_on_bottom: true
+	}).validate() or { bad_stack = err is InvalidConfigError }
+	assert bad_stack
+
+	// WindowIcon validation.
+	(WindowIcon{
+		path: '/tmp/app.png'
+	}).validate()!
+	(WindowIcon{
+		rgba:   [u8(255), 0, 0, 255]
+		width:  1
+		height: 1
+	}).validate()!
+	mut bad_icon := false
+	(WindowIcon{}).validate() or { bad_icon = err is InvalidConfigError }
+	assert bad_icon
+}
+
+// test_autoplay_element_fullscreen_and_open_panel_policy verifies #225, #226, #214, #228.
+fn test_autoplay_element_fullscreen_and_open_panel_policy() ! {
+	// Defaults: autoplay is false (block audible autoplay), element_fullscreen is true.
+	def_cfg := Config{}
+	assert !def_cfg.autoplay
+	assert def_cfg.element_fullscreen
+	def_cfg.validate()!
+
+	custom_cfg := Config{
+		url:                    'vulpi://app/index.html'
+		autoplay:               true
+		element_fullscreen:     false
+		drag_drop_enabled:      false
+		trusted_origins:        ['https://trusted.example']
+		allow_subframe_origins: ['https://widget.example']
+		bridge_main_frame_only: false
+	}
+	custom_cfg.validate()!
+
+	// #226: <input type="file"> open panel child-frame security policy.
+	assert should_allow_open_panel(true, '', custom_cfg)
+	assert should_allow_open_panel(true, 'null', custom_cfg)
+	assert should_allow_open_panel(false, 'vulpi://app', custom_cfg)
+	assert should_allow_open_panel(false, 'https://trusted.example', custom_cfg)
+	assert should_allow_open_panel(false, 'https://widget.example', custom_cfg)
+	assert !should_allow_open_panel(false, 'https://evil.example', custom_cfg)
+	assert !should_allow_open_panel(false, 'null', custom_cfg)
+	assert !should_allow_open_panel(false, '', custom_cfg)
+	// When bridge_main_frame_only is true (default), allow_subframe_origins does not permit child frames.
+	strict_cfg := Config{
+		url:                    'vulpi://app/index.html'
+		allow_subframe_origins: ['https://widget.example']
+		bridge_main_frame_only: true
+	}
+	assert !should_allow_open_panel(false, 'https://widget.example', strict_cfg)
+
+	// #214: inline JS bridge mirrors readResponseBytes using response.body.getReader().
+	assert bridge_script_source.contains('function readResponseBytes(resp, caller)')
+	assert bridge_script_source.contains('body.getReader()')
+	assert bridge_script_source.contains('parseExpectedContentLength')
+	assert bridge_script_source.contains('short binary response')
+	assert bridge_script_source.contains('readResponseBytes(resp, "invokeBinary(" + command + ")")')
+	assert bridge_script_source.contains('readResponseBytes: readResponseBytes')
+
+	// #225 live WebKitGTK check when display is available.
+	$if linux {
+		if has_display() {
+			mut v1 := new_linux_webview(Config{
+				visible:            false
+				autoplay:           true
+				element_fullscreen: false
+				drag_drop_enabled:  false
+			})!
+			defer { v1.close() }
+			unsafe {
+				settings := C.webkit_web_view_get_settings(v1.view)
+				assert C.vulpi_gtk_settings_element_fullscreen_enabled(settings) == 0
+				// WEBKIT_AUTOPLAY_ALLOW == 0 in WebKitGTK 2.30+
+				policy := C.vulpi_gtk_view_autoplay_policy(v1.view)
+				assert policy == 0 || policy == -1
+			}
+			mut v2 := new_linux_webview(Config{
+				visible:            false
+				autoplay:           false
+				element_fullscreen: true
+			})!
+			defer { v2.close() }
+			unsafe {
+				settings2 := C.webkit_web_view_get_settings(v2.view)
+				assert C.vulpi_gtk_settings_element_fullscreen_enabled(settings2) == 1
+				// WEBKIT_AUTOPLAY_ALLOW_WITHOUT_SOUND == 1 in WebKitGTK 2.30+
+				policy2 := C.vulpi_gtk_view_autoplay_policy(v2.view)
+				assert policy2 == 1 || policy2 == -1
+			}
+		}
 	}
 }

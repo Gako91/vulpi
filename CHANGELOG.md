@@ -4,14 +4,352 @@ All notable changes to `vulpi-apps/vulpi` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`webview` builds again with current V 0.5.3:** `lookup_bridge_context` returned a null
+  `&BridgeContext` from a function that is not `@[unsafe]`, which recent V compilers reject
+  (`a function that is not @[unsafe] cannot return a null &webview.BridgeContext`); every app
+  importing `vulpi` failed to compile since 0.22.3. It now returns `?&BridgeContext`; the two
+  Linux callers keep their nil checks.
+- **Closures in `WebviewBackend` `mut`-receiver methods captured a copy of the backend:**
+  `create_window_with` (called by `create_window`), `ensure_darwin_terminate_hook`, and
+  `bind_window_adapters` have `mut` receivers, so `mut b_ref := b` / `mut b_ref := unsafe { b }` /
+  `mut self_ptr := b` copied the struct, causing the `on_webview_ready`, `on_page_load`,
+  file-drop, notification, mobile lifecycle, macOS terminate cleanup, channel emitter, and window
+  event forwarder closures to update a stale copy. On Android and iOS, `is_mobile_paused()` never
+  changed for the app, whatever the activity state. All three now capture `&b`, and the mobile
+  lifecycle callback comes from the new `WebviewBackend.mobile_lifecycle_handler()`, covered by
+  `test_mobile_lifecycle_handler_updates_this_backend` and
+  `test_bind_window_adapters_closures_capture_backend_ref`.
+
+## [0.23.1] - 2026-12-24
+
 ### Added
 
-- **Development Page Reload for Embedded Front Ends:** Added `webview.dev_serve_dir` and
+- **CLI toolchain verification, icon generator, process lifecycle, and declarative CLI args
+  (`#297`, `#222`, `#242`, `#258`, `#286`, `#277`):**
+  - Embedded tested V version/commit (`0.5.3` / `4446856`) and canonical Vulpi module content
+    fingerprint in `cmd/vulpi/version.v` and `cmd/vulpi/toolchain.v`, warning on V compiler or
+    same-version content-hash drift, failing clearly when Vulpi is missing or under `--locked`,
+    providing `--allow-version-mismatch` / `--allow-toolchain-mismatch` /
+    `VULPI_ALLOW_TOOLCHAIN_MISMATCH=1` overrides, enforcing checks in `vulpi run`, and reporting
+    toolchain/module hash status in `vulpi doctor` (`#222`).
+  - Added pure-V `vulpi icon <source> [--output dir] [--update-config] [--json]`
+    (`cmd/vulpi/icon.v`) generating desktop PNGs, Windows Store logos, multi-resolution `.ico`,
+    Apple `.icns`, Android mipmaps + adaptive icon layers, and iOS `AppIcon.appiconset` +
+    `Contents.json` with zero platform-only external tools (`#242`).
+  - Added `vulpi.plugins.process` (`plugins/process/`) with once-only cleanup hooks, sidecar
+    shutdown, single-instance lock release before relaunch, and cross-platform target resolution
+    (plain binaries, Linux AppImages via `$APPIMAGE`, macOS `.app` bundles, installed Windows
+    apps), exposed via separate deny-by-default `process.exit` and `process.relaunch` IPC adapters
+    (`#286`).
+  - Added `vulpi.plugins.cli` (`plugins/cli/`) for declarative flags, values, multi-values,
+    positionals, subcommands, `--help` / `--version` (with Windows `AttachConsole`), second-launch
+    parsing, `vulpi.config.json` `cli` schema validation, and the deny-by-default `cli.matches`
+    IPC adapter (`182` total commands: `181` adapter + `1` builtin, `#277`).
+  - Audited and aligned `docs/KNOWN_LIMITS.md` (`max_payload_bytes` default, Linux `<video>`
+    custom scheme guidance, `V-9` and `V-10`), `docs/native_sidecars.md`, `SECURITY.md`,
+    `docs/SECURITY_POSTURE.md`, and `docs/COMPETITOR_MATRIX.csv` (`#258`).
+
+### Fixed
+
+- **WebView, IPC backpressure, per-command limits, and JSON fast paths (`#298`, `#226`, `#227`,
+  `#228`, `#225`, `#214`, `#216`, `#215`, `#218`):**
+  - Implemented macOS `<input type="file">` via `NSOpenPanel` in `VulpiDarwinNavDelegate` with
+    single completion-handler guarantees and untrusted/opaque child-frame denial (`#226`).
+  - Offloaded macOS file-backed custom-scheme streaming onto a background GCD queue in 256 KiB
+    chunks with main-queue callback marshaling and cancellation checks (`#227`).
+  - Preserved standard HTML5 file drag-and-drop across Linux, macOS, and Windows when
+    `drag_drop_enabled: false` without stripping engine drag registrations (`#228`).
+  - Added `autoplay` (default `false`) and `element_fullscreen` (default `true`) across WebView,
+    runtime, embedded `vulpi.config.json`, and `VulpiWindowOptions` on WebKitGTK, WKWebView, and
+    WebView2 (`#225`).
+  - Mirrored streaming binary `readResponseBytes` in the inline `webview/webview.v` JS bridge for
+    `invokeBinary` (`#214`).
+  - Wired `ipc.BackpressurePolicy` (`.wait`, `.fail`, `.drop`), window-scoped channel ownership,
+    and window-enforced `ipc.channel_ack` into `WebviewBackend.emit_channel*` (`#216`).
+  - Added per-command `max_payload_bytes` on `ipc.Router` and `ipc.CommandSpec` (with JSON Schema
+    and TypeScript `VULPI_COMMAND_LIMITS` codegen), enforced before body buffering across JSON and
+    binary transports (`#215`).
+  - Eliminated redundant JSON decode/re-encode and double-stringification on event and invoke
+    paths via `webview.is_valid_json_syntax` and single-pass `webview.json_string_literal` (`#218`).
+- **Desktop menus, save dialogs, grants, notifications, scoped fs, idle, and sidecar stdin
+  (`#299`, `#229`, `#230`, `#232`, `#233`, `#234`, `#245`, `#248`, `#257`):**
+  - Added `AcceleratorMode` (`default`, `none`, `display_only`) across Linux, macOS, and Windows
+    menus and fixed Linux About dialog icon aspect-ratio scaling (`#229`).
+  - Removed the macOS `isVisible` gate on custom menu actions and wired cross-platform V-side
+    `on_menu_action` dispatch across Linux, macOS, and Windows (`#230`).
+  - Split `default_path` into directory + suggested filename for save dialogs and added
+    `clean_native_grant_path` so native picker and drop paths preserve trailing spaces and literal
+    `%2e` sequences (`#232`).
+  - Made Linux `GetCapabilities` asynchronous and avoided duplicate Wayland `focus_window(0)`
+    activation on notification click (`#233`).
+  - Added `NotificationStateEvent` (`notification:state`) across all five platforms, macOS
+    notification dismiss dispatch, and explicit unbundled `.app` failure status (`#234`).
+  - Opened POSIX files with `O_NONBLOCK` + `S_ISREG` (and Win32 `FILE_TYPE_DISK`) rejecting
+    non-regular files with `NonRegularFileError`, and wired millisecond `modified_ms` precision on
+    `FileStat` and `FileTreeNode` (`#245`).
+  - Prioritized X11 SYNC `IDLETIME` ahead of `libXss`/D-Bus, made `ScreenSaver` D-Bus unit-aware,
+    connected Wayland idle monitoring via `wl_display_connect_to_fd`, and added `probe_user_idle`
+    diagnostics (`#248`).
+  - Replaced blocking sidecar `write_stdin` with a bounded per-run FIFO queue
+    (`max_stdin_queue_bytes`, `StdinQueueFullError`, `write_stdin_with_timeout`,
+    `close_stdin_immediate`) backed by non-blocking POSIX and overlapped Windows writers (`#257`).
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.23.0`
+  to `0.23.1`.
+
+## [0.23.0] - 2026-12-24
+
+### Added
+
+- **Multi-window identity, per-window capabilities, and native window options (`#295`, `#260`,
+  `#261`):**
+  - Added `runtime.WindowCreateOptions`, `runtime.WindowInfo`, and
+    `WebviewBackend.create_window_with(opts)` with unique window labels, per-window URL/origin
+    routing, per-label capability isolation (`permissions_for_label`, trusted
+    `ipc.Message.window`/`origin`), manifest `window_create` / `allowed_labels` / `allowed_urls`
+    policy checks, native parent-child stacking and teardown on Linux/macOS/Windows,
+    label-targeted event delivery (`emit_to_label`, `emit_to_window`), and capability-gated
+    `window.create`, `window.list`, and `window.get_by_label` commands.
+  - Added shared native `VulpiWindowOptions` (`webview/window_options_native.h`) for frameless,
+    transparent, always-on-top/bottom, custom-titlebar, size-constraint, and parent-owned windows
+    across Linux, macOS, and Windows, plus `webview.WindowOptionsHost` and all 11 runtime option
+    setters (`window.set_decorations`, `window.set_always_on_top`, `window.set_always_on_bottom`,
+    `window.set_resizable`, `window.set_closable`, `window.set_minimizable`,
+    `window.set_maximizable`, `window.set_min_size`, `window.set_max_size`, `window.set_icon`,
+    and `window.center`).
+- **Mobile dialogs, clipboard, local notifications, and document URI grants (`#293`, `#280`):**
+  - Implemented native dialogs (Android Storage Access Framework `ACTION_OPEN_DOCUMENT` /
+    `ACTION_CREATE_DOCUMENT` / `ACTION_OPEN_DOCUMENT_TREE` and `AlertDialog.Builder`; iOS
+    `UIDocumentPickerViewController` with security-scoped URLs and `UIAlertController`),
+    UI-thread-safe clipboard (`ClipboardManager` / `UIPasteboard`), and local notifications
+    (`NotificationChannel`, API 33+ `POST_NOTIFICATIONS`, `UNUserNotificationCenter`, click
+    activation callbacks) on Android and iOS.
+  - Extended `GrantRegistry`, `MultiRootFs`, `ScopedFs`, and `Adapters` to grant and access
+    Android `content://` URIs via `ContentResolver` and iOS security-scoped `file://` URLs while
+    rejecting traversal and remote hosts.
+- **Custom system tray, single-instance push deep links, and in-app updater (`#294`, `#270`,
+  `#272`, `#243`):**
+  - Added multi-icon, worker-thread-safe `plugins/tray` with custom menus (submenus, check items,
+    separators), Linux SNI dbusmenu layout builder, PNG/RGBA/file/template icons, tray events,
+    `start_hidden` integration, explicit missing tray host reporting, and `tray.*` IPC adapters.
+  - Added peer-authenticated per-user forwarding (`SO_PEERCRED`, `getpeereid`, SID-protected DACL
+    named pipe) in `plugins/single_instance` with payload caps, background push listener thread,
+    main-window focus (including Wayland `XDG_ACTIVATION_TOKEN`), and scheme-validated cold-start /
+    pre-ready deep-link queuing in `plugins/deep_link` pushing `deep-link` events without polling.
+  - Added end-to-end `updater.Updater` runtime layer (`updater/client.v`, `updater/format.v`,
+    `plugins/updater`) with `vulpi.config.json` endpoint templates, build-time Ed25519
+    `VerifyPolicy`, streaming downloads with progress/cancel, install format detection, relaunch,
+    rollback health confirmation, real HTTPS E2E tests, and capability-gated `updater.*` IPC
+    adapters refusing web-supplied keys or endpoints (`179` total commands: `178` adapter + `1`
+    builtin).
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.22.3`
+  to `0.23.0`.
+
+## [0.22.3] - 2026-12-24
+
+### Security
+
+- **Runtime, WebView, and IPC hardening (`#291`):** Hardened custom-scheme file serving with
+  no-follow descriptor validation and safe range/cancellation lifecycle handling, tightened
+  WebView security guard verification (`disable_link_preconnect`, `disable_webrtc`, and
+  `content_rules_json` reporting across Linux and macOS), and hardened IPC/async dispatch
+  memory lifecycle.
+- **HTTP transport, error sanitization, confinement, and sidecar hardening (`#290`):**
+  Sanitized HTTP error messages to avoid including sensitive URL paths or query values by
+  default, enforced TLS close-delimiter truncation checks across request, stream, and download
+  paths, enforced fail-closed architecture verification in Linux seccomp confinement policies,
+  and fixed sidecar process lifecycle and cleanup edge cases.
+- **Embedded `vulpi.config.json` security wiring (`#289`):** Wired parsed `vulpi.config.json`
+  security and runtime settings (`strict_guards`, `disable_webrtc`, `disable_link_preconnect`,
+  `require_sandbox`, `engine_policy`, `webview.csp`) into generated runtime config embedding,
+  and hardened Linux and Windows bundler staging, signing, and packaging checks.
+
+### Fixed
+
+- **JS SDK command parity and streaming channels (`#288`):** Registered missing adapter
+  commands (`app.info`, plugin parity commands, and `channel.ack` / `channel.cancel` / event
+  adapters) aligned with `@vulpi-apps/*` `0.22.3`.
+- **CLI dev workflow, asset generation, and updater conformance (`#289`):** Fixed `vulpi dev`
+  crash and asset staging edge cases, ensured generated config files are emitted only for
+  projects importing `vulpi.runtime`, and added ADR-0008 v2 updater conformance tests.
+- **Android camera/gallery permission never requested (`#204`, thanks `@Gako91`):**
+  `VulpiBridge.capturePhoto`, `pickImages` and `scanBarcode` (plus the pre-call JNI guard in
+  `plugins/camera/camera_android.h`) only called `checkPermission`, so on a fresh install
+  `camera.capture_photo`, `camera.pick_image` and `camera.scan_barcode` returned
+  `PermissionDeniedError` without ever showing the system dialog, even with `camera` / `photos`
+  declared. They now call `requestPermission` (they already run off the UI thread), which prompts
+  when the permission is undecided and returns the current state otherwise. Covered by
+  `test_android_media_requests_runtime_permission` and
+  `test_android_camera_header_requests_runtime_permission`.
+
+### Changed
+
+- Rewrote `tools/audit_public_docs` in V (`.vsh`) using vlib `flag` parsing (`#206`, `#207`)
+  and resolved static analysis findings in Windows shim and CI configs (`#202`, `#203`).
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.22.2`
+  to `0.22.3`.
+
+## [0.22.2] - 2026-12-23
+
+### Added
+
+- **Android secure storage (`#195`, thanks `@Gako91`):** `webview.CredentialStore` now works on
+  Android. Secrets are encrypted with AES-256-GCM under a non-exportable Android Keystore key
+  (`vulpi.credential.<app_id>`) and only the IV and ciphertext are written to private
+  `SharedPreferences` (`VulpiBridge.credentialSet/Get/Delete`, `webview/secure_storage_android.h`,
+  with `i32` JNI ABI parity in `webview/secure_storage.c.v`).
+
+### Fixed
+
+- **Android action bar above the WebView (`#196`, thanks `@Gako91`):** `VulpiActivity` had no
+  theme in the generated `AndroidManifest.xml`, so Android drew its default title/action bar (with
+  the app label) above the full-window WebView. The activity now declares
+  `@android:style/Theme.DeviceDefault.Light.NoActionBar` (`android_activity_theme`), covered by
+  `test_android_activity_has_no_action_bar`.
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.22.1`
+  to `0.22.2`.
+
+## [0.22.1] - 2026-12-22
+
+### Added
+
+- **Security, Native Menus, Docs & macOS Linker Flags (`SEC-6`, `DESK-11`, `IPC-11`, `PKG-9`):**
+  - Enforced exact-token capability matching across `plugins/adapters`, including
+    `fs.export_file` `token` support and `dialog.open`/`dialog.save` `CommandSpec` updates
+    (`SEC-6`).
+  - Added in-place `NSMenuItem` (macOS) and `HMENU` (Windows) menu item mutation and atomic
+    `menu.set_accelerators` parity (`DESK-11`).
+  - Documented `AdaptersOptions.json_responses` (default `false` backward compatibility vs
+    uniform `'{"ok":true}'` JSON opt-in, `@vulpi-apps/api` dual decoding, and dev vs release
+    `'not registered'` / `'not granted'` distinction) in `docs/KNOWN_LIMITS.md` (`IPC-11`).
+  - Propagated `-mmacosx-version-min` onto `macos_ldflags` alongside `macos_cflags` in
+    `cmd/vulpi/project.v` (`PKG-9`).
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.22.0`
+  to `0.22.1`.
+
+## [0.22.0] - 2026-12-22
+
+### Added
+
+- **`vulpi dev` Hardening & Developer Ergonomics (`DEV-1` .. `DEV-9`):** Added numbered `[1/4]`
+  to `[4/4]` dev progress logs with elapsed timings (`DEV-1`), automatic frontend build skipping
+  with empty `vulpi_assets_gen.v` stub when `devUrl` is set (`DEV-2`), `SIGINT`/`SIGTERM`/`SIGHUP`
+  signal cleanup for the child app, `beforeDevCommand` process group, and `.vulpi/dev-url`
+  (`DEV-3`), configurable `build.devStopTimeoutMs` (default 3000 ms polling every 50 ms, `DEV-4`),
+  native `.h`/`.c`/`.m`/`.mm`/`.cpp` + `build.watchPaths`/`watchIgnore` + symlink-safe Linux
+  `inotify` watching (`DEV-5`), initial-build-failure retry loop unless `--once` (`DEV-6`),
+  `dev_origins` manifest/schema support (`DEV-8`), and dev staging of `bundle.resources` and
+  `bundle.external_bins` (`DEV-9`).
+- **CLI, Packaging, Schemas & Docs (`CLI-1` .. `CLI-11`, `PKG-1` .. `PKG-9`, `SEC-5`, `SEC-11`,
+  `DOC-1`, `DOC-2`, `DOC-4`):**
+  - Added `build.vFlags` per-profile support (`CLI-1`), unified shell/list `beforeBuildCommand`
+    and `beforeDevCommand` execution (`CLI-2`), active `vulpi` module version alignment checks
+    (`CLI-3`, `--allow-version-mismatch`), glibc 2.35 Linux CLI release builds + required
+    `linux-arm64-musl` (`CLI-4`), `--target <os>-<arch>` desktop triples (`CLI-5`), deprecated
+    top-level `resources` fallback with warning (`CLI-6`), filtered `vulpi check` targets (`CLI-7`),
+    automatic empty `vulpi_assets_gen.v` stub on `check`/`test` (`CLI-8`), project-aware `vulpi
+    capabilities` (`CLI-9`), desktop-aware `vulpi doctor` with `tcc`/`use_bundled_libgc` checks
+    (`CLI-10`, `V-5`), and comprehensive Tauri migration findings (`CLI-11`, `SEC-11`).
+  - Enforced Draft 2020-12 JSON Schema validation first in `vulpi permissions validate` (`SEC-5`).
+  - Extended `cmd/vulpi/codegen_specs.v` with `window.unminimize` (`DESK-6`), `window.min_size`
+    and `window.outer_size.frame_known` (`DESK-10`), `menu.set_accelerators` (`DESK-11`), and
+    `webview.devtoolsShortcut` schema support (`DESK-13`).
+  - Added full AppImage bundling (`linuxdeploy` + WebKit helper staging), pinned
+    `appimagetool`/`--runtime-file` SHA-256 verification, and `VULPI_HOST_*` `AppRun` preservation
+    (`PKG-1`..`PKG-3`); signed `--format app` with inside-out codesigning without `--deep`,
+    per-binary `external_bin_entitlements`, and `--options runtime` (`PKG-4`, `PKG-5`); emitted
+    `CFBundleVersion` and `CFBundleDisplayName` (`PKG-6`); added `bundle.dmg.files`, background,
+    and headless `.DS_Store` layout (`PKG-7`); added `xcrun actool` `.icon` compilation (`PKG-8`);
+    and propagated `bundle.minimum_system_version` to `-mmacosx-version-min` (`PKG-9`).
+  - Fixed `skills/` manifests and `vulpi://app` origin usage (`DOC-1`, `DOC-2`), added
+    [`docs/KNOWN_LIMITS.md`](docs/KNOWN_LIMITS.md) (`DOC-4`, `V-1`..`V-8`), and added CI probes
+    for `IPC-1`, `LIFE-1`, `LIFE-7`, and `DOC-1`.
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.21.0`
+  to `0.22.0`.
+
+## [0.21.0] - 2026-12-21
+
+### Added
+
+- **Native Remote Push Notifications (`plugins/push`, `#189`, `#191`):** Added capability-gated
+  `vulpi.plugins.push` (`push:register`, `push:receive`) with `push.register`, `push.unregister`,
+  `push.get_permission_state`, `push.request_permission`, `push.get_endpoint`, and
+  `push.deliver_incoming` commands plus origin-gated IPC events (`push:received`, `push:opened`,
+  `push:token_refreshed`). Supports Android UnifiedPush distributor discovery and registration
+  (zero Play Services dependency) with optional FCM reflection hook, iOS/macOS APNs via
+  `UNUserNotificationCenter` and `UIApplicationDelegate`, desktop fail-closed handling, and
+  RFC 8291 (`aes128gcm` / `aesgcm`) encrypted payload envelope validation. Wired across
+  `plugins/adapters` (132 total commands), `cmd/vulpi/commands.v`, `cmd/vulpi/codegen_specs.v`,
+  `schemas/v1/capabilities.schema.json`, `schemas/v1/vulpi.config.schema.json`, and
+  [`docs/native_push.md`](docs/native_push.md).
+- **Mobile Store Signing, F-Droid Reproducible Builds & Device Matrix (`#190`, `#192`):** Extended
+  `schemas/v1/vulpi.config.schema.json`, `cmd/vulpi/`, `bundler/android.v`, and `bundler/ios.v`
+  with structured Android release signing (`keystore_path`, `keystore_env`, `key_alias`,
+  `play_app_signing`, `reproducible_foss` with pure-V `normalize_zip_timestamps`) and iOS store
+  distribution (`signing_identity`, `provisioning_profile` staged to `embedded.mobileprovision`,
+  `export_method`, `upload_testflight`, `notarize`). Published the physical-device verification
+  matrix in `STATUS.md` and `docs/MOBILE_RESEARCH_AND_ARCHITECTURE.md`.
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.20.2`
+  to `0.21.0`.
+
+## [0.20.2] - 2026-12-21
+
+### Added
+
+- **Development Page Reload for Embedded Front Ends (`#184`):** Added `webview.dev_serve_dir` and
   `webview.dev_watch_dir` (with `ProtocolRegistry.serve_dir_from_disk` /
   `watch_dir_from_disk`, `DevReloadOptions`, and a stoppable `DevReloadWatcher`), which serve
   `vulpi://app/` from the front end's source folder and report file changes so the app can
   reload the page without a rebuild. Both are refused in release builds. See
   [`docs/dev_reload.md`](docs/dev_reload.md).
+
+### Fixed
+
+- **Android: Crash at Launch From Host-Architecture Closure Trampolines (`#186`):**
+  `vulpi build --target android` ran `v -os android` without `-arch`, so V emitted the *host* CPU's
+  closure trampolines (x86-64 on most workstations) into `libvulpi_app.so`. Any V closure,
+  including the runtime's own lifecycle handler, then crashed the app on the device with `SIGILL`.
+  The bundler now generates one C unit per ABI (`vulpi_android_<abi>.c`) with the matching `-arch`
+  (`arm64`, `arm32`, `amd64`, `i386`).
+- **Android: Boehm GC Abort on First JNI Callback (`#186`):** `webview_android_jni.c` registers JNI
+  threads with `GC_register_my_thread`, which aborts with "Threads explicit registering is not
+  previously enabled" unless `GC_allow_register_threads` was called first. The JNI glue now
+  initializes the collector and enables explicit thread registration before `vulpi_v_main`.
+- **Android: IPC Silently Dropped on Newer WebView Versions (`#186`):** For a `vulpi://app` page,
+  newer Android WebView versions report `window.origin` as the bare `"vulpi://"` instead of
+  `"null"`. `unwrap_android_bridge_message` treated it as an origin mismatch and dropped every
+  `invoke`, so promises never settled. A host-less origin matching the native origin's custom
+  scheme is now handled like `"null"`; http(s) origins and subframes still fail closed.
+- **Android: Crash When Relaunching a Closed App (`#187`):** Closing the app destroys
+  `VulpiActivity` but Android keeps the process alive. On the next launch `nativeInit` found no
+  open window and ran the V `main` again in that process; V's second `_vinit` resets the closure
+  state without rebuilding it, so the first closure call crashed with `SIGSEGV`. `onDestroy` now
+  ends the process after the native teardown, and the activity declares the common configuration
+  changes (`uiMode`, `locale`, `fontScale`, `density`, ...) so it is not recreated in place.
+
+### Changed
+
+- Bumped root module version (`v.mod`) and `examples/mobile-probe/vulpi.config.json` from `0.20.1`
+  to `0.20.2`.
 
 ## [0.20.1] - 2026-12-17
 

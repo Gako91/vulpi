@@ -16,6 +16,7 @@ $if windows {
 	struct WindowsNavGuard {
 	mut:
 		cfg             Config
+		handle          voidptr
 		content_rules   string
 		page_generation u64 = 1
 		has_committed   bool
@@ -68,20 +69,20 @@ $if windows {
 	}
 
 	// on_windows_geometry_event emits `window:moved` and `window:resized`.
-	fn on_windows_geometry_event(user_data voidptr, is_resize int, a int, b int) {
+	fn on_windows_geometry_event(user_data voidptr, is_resize i32, a i32, b i32) {
 		if user_data == unsafe { nil } {
 			return
 		}
 		ctx := &BridgeContext(user_data)
 		if is_resize != 0 {
-			emit_window_resized_event(ctx, a, b)
+			emit_window_resized_event(ctx, int(a), int(b))
 		} else {
-			emit_window_moved_event(ctx, a, b)
+			emit_window_moved_event(ctx, int(a), int(b))
 		}
 	}
 
 	// on_windows_dnd_event maps Win32 IDropTarget transitions onto `FileDropEvent`.
-	fn on_windows_dnd_event(user_data voidptr, kind int, paths_ptr &&char, count int, x f64, y f64) {
+	fn on_windows_dnd_event(user_data voidptr, kind i32, paths_ptr &&char, count i32, x f64, y f64) {
 		if user_data == unsafe { nil } {
 			return
 		}
@@ -89,7 +90,7 @@ $if windows {
 		mut paths := []string{}
 		unsafe {
 			if paths_ptr != nil && count > 0 {
-				for i in 0 .. count {
+				for i in 0 .. int(count) {
 					p := paths_ptr[i]
 					if p != nil {
 						paths << p.vstring().clone()
@@ -133,6 +134,27 @@ $if windows {
 
 	// on_windows_scheme_request serves `vulpi://` and custom schemes via `ProtocolRegistry`
 	// with async `ICoreWebView2Deferral` support.
+	fn on_windows_scheme_reply(req_ctx voidptr, resp ProtocolResponse) {
+		unsafe {
+			hdr_block := format_http_headers_block(resp.headers)
+			body_ptr := if resp.body.len > 0 { voidptr(resp.body.data) } else { nil }
+			C.vulpi_wv2_scheme_reply(req_ctx, i32(resp.status), resp.reason.str,
+				resp.mime_type.str, hdr_block.str, resp.file_path.str,
+				resp.range_start, resp.range_end,
+				if resp.is_partial { i32(1) } else { i32(0) }, body_ptr,
+				i32(resp.body.len))
+		}
+	}
+
+	fn on_windows_scheme_fail(req_ctx voidptr, reason string) {
+		unsafe {
+			msg := reason.bytes()
+			C.vulpi_wv2_scheme_reply(req_ctx, i32(400), c'Bad Request',
+				c'text/plain; charset=utf-8', c'', c'', 0, 0, i32(0),
+				voidptr(msg.data), i32(msg.len))
+		}
+	}
+
 	fn on_windows_scheme_request(ctx_ptr voidptr, req_ctx voidptr, c_uri &char, c_method &char, c_range &char) {
 		unsafe {
 			if req_ctx == nil || c_uri == nil {
@@ -147,43 +169,85 @@ $if windows {
 			if range_hdr != '' && 'Range' !in col.headers {
 				col.headers['Range'] = range_hdr
 			}
+			mut fk_code := i32(0)
+			mut orig_buf := [512]u8{}
+			C.vulpi_wv2_scheme_request_frame_info(req_ctx, &fk_code,
+				&char(&orig_buf[0]), i32(512))
+			req_origin := cstring_to_vstring(&char(&orig_buf[0]))
+			fk := match fk_code {
+				1 { FrameKind.main }
+				2 { FrameKind.child }
+				else { FrameKind.unknown }
+			}
+			_, raw_host, raw_path, _ := split_uri_raw(raw_uri) or { '', '', '', '' }
+			mut webview_id := u64(0)
+			mut max_body := ipc.default_max_message_bytes
+			mut bctx := &BridgeContext(nil)
+			if ctx_ptr != nil {
+				bctx = &BridgeContext(ctx_ptr)
+				webview_id = bctx.view_id
+				if bctx.max_payload_bytes > 0 {
+					max_body = bctx.max_payload_bytes
+				}
+			}
+			max_body = effective_scheme_body_limit(bctx, raw_uri, max_body)
+			base_req := ProtocolRequest{
+				uri:            raw_uri
+				method:         method
+				headers:        col.headers
+				raw_headers:    col.raw_headers
+				range:          range_hdr
+				raw_range:      range_hdr
+				raw_host:       raw_host
+				raw_path:       raw_path
+				frame_kind:     fk
+				request_origin: req_origin
+				webview_id:     webview_id
+			}
+			mut too_large := i32(0)
+			mut read_error := i32(0)
+			C.vulpi_wv2_scheme_request_body_status(req_ctx, &too_large, &read_error)
+			if read_error != 0 {
+				on_windows_scheme_reply(req_ctx, finalize_native_body_error(base_req,
+					400, 'Bad Request', 'request body read failed', 'body_read_error'))
+				return
+			}
+			if too_large != 0 {
+				msg := format_payload_too_large_message(base_req, max_body)
+				on_windows_scheme_reply(req_ctx, finalize_native_body_error(base_req,
+					413, 'Payload Too Large', msg, 'payload_too_large'))
+				return
+			}
 			mut body_bytes := []u8{}
-			mut body_len := 0
+			mut body_len := i32(0)
 			raw_body := C.vulpi_wv2_scheme_request_body(req_ctx, &body_len)
 			if raw_body != nil && body_len > 0 {
-				body_bytes = []u8{len: body_len}
-				C.memcpy(body_bytes.data, raw_body, body_len)
+				body_bytes = []u8{len: int(body_len)}
+				C.memcpy(body_bytes.data, raw_body, int(body_len))
 			}
 			if raw_body != nil {
 				C.vulpi_wv2_free_bytes(raw_body)
 			}
-			mut webview_id := u64(0)
-			if ctx_ptr != nil {
-				bctx := &BridgeContext(ctx_ptr)
-				webview_id = bctx.view_id
+			full_req := ProtocolRequest{
+				...base_req
+				body: body_bytes
 			}
-			resolve_native_protocol_request_async(ProtocolRequest{
-				uri:         raw_uri
-				method:      method
-				headers:     col.headers
-				raw_headers: col.raw_headers
-				body:        body_bytes
-				range:       range_hdr
-				webview_id:  webview_id
-			}, fn [req_ctx] (resp ProtocolResponse) {
-				hdr_block := format_http_headers_block(resp.headers)
-				body_ptr := if resp.body.len > 0 { voidptr(resp.body.data) } else { nil }
-				C.vulpi_wv2_scheme_reply(req_ctx, resp.status, resp.reason.str,
-					resp.mime_type.str, hdr_block.str, resp.file_path.str,
-					resp.range_start, resp.range_end, if resp.is_partial { 1 } else { 0 },
-					body_ptr, resp.body.len)
-			}, fn [req_ctx] (reason string) {
-				msg := reason.bytes()
-				C.vulpi_wv2_scheme_reply(req_ctx, 400, c'Bad Request',
-					c'text/plain; charset=utf-8', c'', c'', 0, 0, 0,
-					voidptr(msg.data), msg.len)
-			})
+			if len_err := validate_request_body_length(full_req) {
+				on_windows_scheme_reply(req_ctx, len_err)
+				return
+			}
+			resolve_native_protocol_request_async_raw(full_req, req_ctx,
+				on_windows_scheme_reply, on_windows_scheme_fail)
 		}
+	}
+
+	fn on_windows_body_limit(user_data voidptr, c_uri &char) i32 {
+		if user_data == unsafe { nil } || c_uri == unsafe { nil } {
+			return 0
+		}
+		ctx := &BridgeContext(user_data)
+		raw_uri := unsafe { c_uri.vstring().clone() }
+		return i32(effective_scheme_body_limit(ctx, raw_uri, ctx.max_payload_bytes))
 	}
 
 	fn on_windows_oversize_message(user_data voidptr, c_prefix &char) {
@@ -208,7 +272,7 @@ $if windows {
 		}
 	}
 
-	fn on_windows_page_load(user_data voidptr, phase_code int, c_url &char) {
+	fn on_windows_page_load(user_data voidptr, phase_code i32, c_url &char) {
 		if user_data == unsafe { nil } {
 			return
 		}
@@ -245,7 +309,67 @@ $if windows {
 		}
 	}
 
-	fn on_windows_close_requested(user_data voidptr) int {
+	fn on_windows_load_failed(user_data voidptr, c_url &char, c_err &char, err_code i32) {
+		if user_data == unsafe { nil } {
+			return
+		}
+		ctx := &BridgeContext(user_data)
+		url := if c_url != unsafe { nil } { unsafe { c_url.vstring().clone() } } else { '' }
+		err_msg := if c_err != unsafe { nil } {
+			unsafe { c_err.vstring().clone() }
+		} else {
+			'load failed'
+		}
+		eprintln('vulpi.webview: page load failed (url=${url}, code=${err_code}): ${err_msg}')
+		mut reg := unsafe { g_windows_registry }
+		reg.mu.lock()
+		guard := reg.guards[ctx.view_id] or {
+			reg.mu.unlock()
+			return
+		}
+		handle := guard.handle
+		cb := guard.cfg.on_page_load_error
+		reg.mu.unlock()
+		ev := PageLoadErrorEvent{
+			url:           url
+			error_message: err_msg
+			provisional:   false
+		}
+		if handle != unsafe { nil } {
+			windows_eval_script_raw(handle, bridge_page_load_error_script(ev))
+		}
+		if cb_fn := cb {
+			cb_fn(int(ctx.view_id), ev)
+		}
+	}
+
+	fn on_windows_process_terminated(user_data voidptr, kind_code i32) {
+		if user_data == unsafe { nil } {
+			return
+		}
+		ctx := &BridgeContext(user_data)
+		eprintln('vulpi.webview: web content process terminated (windows, kind=${kind_code})')
+		mut reg := unsafe { g_windows_registry }
+		reg.mu.lock()
+		guard := reg.guards[ctx.view_id] or {
+			reg.mu.unlock()
+			return
+		}
+		handle := guard.handle
+		cb := guard.cfg.on_web_process_terminated
+		reg.mu.unlock()
+		ev := WebProcessTerminatedEvent{
+			reason: 'process_failed_${kind_code}'
+		}
+		if handle != unsafe { nil } {
+			windows_eval_script_raw(handle, bridge_web_process_terminated_script(ev))
+		}
+		if cb_fn := cb {
+			cb_fn(int(ctx.view_id), ev)
+		}
+	}
+
+	fn on_windows_close_requested(user_data voidptr) i32 {
 		if user_data == unsafe { nil } {
 			return 0
 		}
@@ -258,16 +382,16 @@ $if windows {
 		}
 		reg.mu.unlock()
 		if cb := close_cb {
-			return if cb(int(ctx.view_id)) { 1 } else { 0 }
+			return if cb(int(ctx.view_id)) { i32(1) } else { i32(0) }
 		}
 		return 0
 	}
 
-	// on_windows_nav_policy enforces navigation allowlists (main frame + subframes) and popup denial.
-	fn on_windows_nav_policy(user_data voidptr, c_url &char, is_popup int, is_main_frame int) int {
+	// on_windows_nav_policy enforces navigation allowlists, context filters, and popup denial.
+	fn on_windows_nav_policy(user_data voidptr, phase_code i32, c_url &char, is_main_frame i32) i32 {
 		unsafe {
 			if user_data == nil || c_url == nil {
-				return if is_popup != 0 { 0 } else { 1 }
+				return if phase_code == 1 { i32(0) } else { i32(1) }
 			}
 			ctx := &BridgeContext(user_data)
 			target := c_url.vstring().clone()
@@ -275,18 +399,48 @@ $if windows {
 			reg.mu.lock()
 			guard := reg.guards[ctx.view_id] or {
 				reg.mu.unlock()
-				return if is_popup != 0 { 0 } else { 1 }
+				return if phase_code == 1 { i32(0) } else { i32(1) }
 			}
 			reg.mu.unlock()
-			if is_popup != 0 {
-				return if should_allow_popup(target, guard.cfg) { 1 } else { 0 }
+			phase := match phase_code {
+				1 { NavigationPhase.new_window }
+				else { NavigationPhase.request }
 			}
-			return if check_navigation_frame(target, guard.cfg, is_main_frame != 0) { 1 } else { 0 }
+			frame_kind := if is_main_frame != 0 {
+				NavFrameKind.main_frame
+			} else {
+				NavFrameKind.sub_frame
+			}
+			if phase == .new_window {
+				ctx_ok := if guard.cfg.navigation_context_filter != unsafe { nil } {
+					guard.cfg.navigation_context_filter(NavigationDecisionContext{
+						target_url: target
+						phase:      phase
+						frame_kind: frame_kind
+					})
+				} else {
+					true
+				}
+				return if ctx_ok && should_allow_popup(target, guard.cfg) {
+					i32(1)
+				} else {
+					i32(0)
+				}
+			}
+			return if navigation_context_decision(NavigationDecisionContext{
+				target_url: target
+				phase:      phase
+				frame_kind: frame_kind
+			}, guard.cfg) == .allow {
+				i32(1)
+			} else {
+				i32(0)
+			}
 		}
 	}
 
 	// on_windows_rule_check enforces WebKit-equivalent content rules on WebView2 requests.
-	fn on_windows_rule_check(user_data voidptr, c_url &char, c_res_type &char) int {
+	fn on_windows_rule_check(user_data voidptr, c_url &char, c_res_type &char) i32 {
 		unsafe {
 			if user_data == nil || c_url == nil {
 				return 0
@@ -342,6 +496,7 @@ $if windows {
 				}
 				eval_script_fn:         windows_eval_script_raw
 				frame_token:            token
+				require_frame_token:    true
 			}
 			retain_bridge_context(view_id, bridge_ctx)
 			mut reg := g_windows_registry
@@ -358,34 +513,58 @@ $if windows {
 			} else {
 				cfg.user_data_folder.trim_space()
 			}
-			debug_flag := if effective_debug_for_config(cfg) { 1 } else { 0 }
-			allow_dev_rel := 0
-			visible_flag := if cfg.visible { 1 } else { 0 }
-			exit_flag := if cfg.exit_on_last_window_closed { 1 } else { 0 }
-			resizable_flag := if cfg.resizable { 1 } else { 0 }
-			drag_drop_flag := if cfg.drag_drop_enabled { 1 } else { 0 }
-			auto_flag := if automation_enabled(cfg) { 1 } else { 0 }
-			preconnect_flag := if cfg.disable_link_preconnect { 1 } else { 0 }
-			webrtc_flag := if cfg.disable_webrtc { 1 } else { 0 }
-			sig_quit_flag := if cfg.graceful_signal_quit { 1 } else { 0 }
+			debug_flag := if effective_debug_for_config(cfg) { i32(1) } else { i32(0) }
+			allow_dev_rel := i32(0)
+			visible_flag := if cfg.visible { i32(1) } else { i32(0) }
+			exit_flag := if cfg.exit_on_last_window_closed { i32(1) } else { i32(0) }
+			resizable_flag := if cfg.resizable { i32(1) } else { i32(0) }
+			drag_drop_flag := if cfg.drag_drop_enabled { i32(1) } else { i32(0) }
+			auto_flag := if automation_enabled(cfg) { i32(1) } else { i32(0) }
+			preconnect_flag := if cfg.disable_link_preconnect { i32(1) } else { i32(0) }
+			webrtc_flag := if cfg.disable_webrtc { i32(1) } else { i32(0) }
+			sig_quit_flag := if cfg.graceful_signal_quit { i32(1) } else { i32(0) }
 			rules_json := effective_content_rules_json(cfg)
-			has_rules_flag := if rules_json.trim_space() != '' { 1 } else { 0 }
+			has_rules_flag := if rules_json.trim_space() != '' { i32(1) } else { i32(0) }
 			bridge_src := bridge_script_for_config(cfg) + trusted_origin_csp_script(cfg)
 			allow_sub := !cfg.bridge_main_frame_only && cfg.allow_subframe_origins.len > 0
 			combined_script := wrap_windows_bridge_script(bridge_src, token, allow_sub)
 			mut hresult := i32(0)
-			mut harden_mask := 0
-			handle := C.vulpi_wv2_create_ex(cfg.title.str, cfg.width, cfg.height,
-				combined_script.str, eff_udf.str, cfg.app_id.str,
-				schemes_csv.str, cfg.min_width, cfg.min_height, resizable_flag,
-				drag_drop_flag, debug_flag, allow_dev_rel, visible_flag, exit_flag,
-				auto_flag, preconnect_flag, webrtc_flag, has_rules_flag, sig_quit_flag,
-				limit, voidptr(on_windows_script_message), voidptr(on_windows_oversize_message),
-				voidptr(on_windows_scheme_request), voidptr(on_windows_nav_policy),
-				voidptr(on_windows_page_load), voidptr(on_windows_close_requested),
-				voidptr(on_windows_rule_check), voidptr(on_windows_geometry_event),
-				voidptr(on_windows_dnd_event), &harden_mask, voidptr(bridge_ctx),
-				10000, &hresult)
+			mut harden_mask := i32(0)
+			native_opts := C.VulpiWindowOptions{
+				min_width:          i32(cfg.min_width)
+				min_height:         i32(cfg.min_height)
+				max_width:          i32(cfg.max_width)
+				max_height:         i32(cfg.max_height)
+				x:                  i32(cfg.x)
+				y:                  i32(cfg.y)
+				has_position:       if cfg.has_position { i32(1) } else { i32(0) }
+				center:             if cfg.center { i32(1) } else { i32(0) }
+				resizable:          resizable_flag
+				decorations:        if cfg.decorations { i32(1) } else { i32(0) }
+				transparent:        if cfg.transparent { i32(1) } else { i32(0) }
+				always_on_top:      if cfg.always_on_top { i32(1) } else { i32(0) }
+				always_on_bottom:   if cfg.always_on_bottom { i32(1) } else { i32(0) }
+				maximized:          if cfg.maximized { i32(1) } else { i32(0) }
+				fullscreen:         if cfg.fullscreen { i32(1) } else { i32(0) }
+				focused:            if cfg.focused { i32(1) } else { i32(0) }
+				closable:           if cfg.closable { i32(1) } else { i32(0) }
+				minimizable:        if cfg.minimizable { i32(1) } else { i32(0) }
+				maximizable:        if cfg.maximizable { i32(1) } else { i32(0) }
+				custom_titlebar:    if cfg.custom_titlebar { i32(1) } else { i32(0) }
+				autoplay:           if cfg.autoplay { i32(1) } else { i32(0) }
+				element_fullscreen: if cfg.element_fullscreen { i32(1) } else { i32(0) }
+				parent_window:      cfg.parent_window
+			}
+			handle := C.vulpi_wv2_create_with_options(cfg.title.str, i32(cfg.width),
+				i32(cfg.height), combined_script.str, eff_udf.str, cfg.app_id.str,
+				schemes_csv.str, &native_opts, drag_drop_flag, debug_flag, allow_dev_rel,
+				visible_flag, exit_flag, auto_flag, preconnect_flag, webrtc_flag,
+				has_rules_flag, sig_quit_flag, i32(limit), voidptr(on_windows_script_message),
+				voidptr(on_windows_oversize_message), voidptr(on_windows_scheme_request),
+				voidptr(on_windows_nav_policy), voidptr(on_windows_page_load),
+				voidptr(on_windows_close_requested), voidptr(on_windows_rule_check),
+				voidptr(on_windows_geometry_event), voidptr(on_windows_dnd_event),
+				&harden_mask, voidptr(bridge_ctx), i32(10000), &hresult)
 			if handle == nil {
 				reg.mu.lock()
 				reg.guards.delete(view_id)
@@ -396,11 +575,20 @@ $if windows {
 					message: 'webview: vulpi_wv2_create failed (HRESULT ${hresult})'
 				}
 			}
+			reg.mu.lock()
+			if mut g := reg.guards[view_id] {
+				g.handle = handle
+			}
+			reg.mu.unlock()
+			C.vulpi_wv2_set_lifecycle_callbacks(handle, voidptr(on_windows_load_failed),
+				voidptr(on_windows_process_terminated))
+			C.vulpi_wv2_set_devtools_shortcut(handle,
+				if effective_devtools_shortcut_enabled(cfg) { i32(1) } else { i32(0) })
 			C.vulpi_wv2_set_menu_hooks(handle, voidptr(on_windows_menu_check_toggle),
 				handle, menu_closed_script().str)
 			if cfg.icon_rgba.len >= 4 && cfg.icon_width > 0 && cfg.icon_height > 0 {
-				C.vulpi_wv2_set_window_icon_rgba(handle, cfg.icon_rgba.data, cfg.icon_width,
-					cfg.icon_height)
+				C.vulpi_wv2_set_window_icon_rgba(handle, cfg.icon_rgba.data,
+					i32(cfg.icon_width), i32(cfg.icon_height))
 			} else if cfg.icon_path.trim_space() != '' {
 				C.vulpi_wv2_set_window_icon_file(handle, cfg.icon_path.trim_space().str)
 			}
@@ -412,9 +600,18 @@ $if windows {
 			}
 			if has_rules_flag != 0 {
 				mut p_reg := default_protocol_registry()
-				for s in schemes {
+				for s in effective_content_rules_schemes(cfg) {
 					p_reg.mark_webview_scheme_ready(view_id, s)
 				}
+				windows_eval_script_raw(handle, bridge_content_rules_status_script(ContentRulesStatusEvent{
+					ok: true
+				}))
+				if rules_cb := cfg.on_content_rules_compiled {
+					rules_cb(int(view_id), true, '')
+				}
+			}
+			if !cfg.visible && cfg.show_fallback_timeout_ms > 0 {
+				C.vulpi_wv2_schedule_show_fallback(handle, i32(cfg.show_fallback_timeout_ms))
 			}
 			mut wv := WindowsWebView{
 				handle:     handle
@@ -423,11 +620,21 @@ $if windows {
 				view_id:    view_id
 				guards:     guard_state
 			}
+			if ready_cb := cfg.on_webview_ready {
+				ready_cb(int(view_id), handle)
+			}
 			if cfg.url != '' {
 				wv.navigate(cfg.url) or {
 					wv.close()
 					return err
 				}
+			}
+			if devtools_allowed() && effective_debug_for_config(cfg) && devtools_env_requested() {
+				C.vulpi_wv2_open_devtools_ex(handle, if cfg.allow_devtools_release {
+					i32(1)
+				} else {
+					i32(0)
+				})
 			}
 			return wv
 		}
@@ -444,10 +651,24 @@ $if windows {
 		wv.bridge_ctx.window = window
 		wv.bridge_ctx.origin = origin
 		wv.bridge_ctx.enabled = true
+		max_limit := router.max_registered_payload_bytes(wv.bridge_ctx.max_payload_bytes)
+		if wv.handle != unsafe { nil } {
+			unsafe {
+				C.vulpi_wv2_set_payload_limit_hooks(wv.handle, i32(max_limit),
+					voidptr(on_windows_body_limit))
+			}
+			cmd_limits := router.command_payload_limits()
+			if cmd_limits.len > 0 {
+				windows_eval_script_raw(wv.handle, bridge_command_limits_script(cmd_limits))
+			}
+		}
 		ctx := wv.bridge_ctx
 		mut preg := default_protocol_registry()
 		preg.register_webview_ipc_bin_invoke_handler(wv.view_id, fn [ctx] (req ProtocolRequest) ProtocolResponse {
 			return handle_bridge_ipc_bin_invoke(ctx, req)
+		})
+		preg.register_webview_ipc_bin_invoke_async_handler(wv.view_id, fn [ctx] (req ProtocolRequest, mut responder SchemeResponder) {
+			handle_bridge_ipc_bin_invoke_async(ctx, req, mut responder)
 		})
 	}
 
@@ -721,6 +942,19 @@ $if windows {
 		}
 	}
 
+	// unminimize restores a minimized Win32 window.
+	pub fn (wv WindowsWebView) unminimize() ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: unminimize called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_unminimize(wv.handle)
+		}
+	}
+
 	// is_maximized reports whether the Win32 window is maximized.
 	pub fn (wv WindowsWebView) is_maximized() !bool {
 		assert_main_thread()!
@@ -767,6 +1001,170 @@ $if windows {
 		}
 	}
 
+	// set_decorations toggles Win32 window chrome borders and titlebar.
+	pub fn (wv WindowsWebView) set_decorations(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_decorations called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_decorations(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_always_on_top pins or unpins the Win32 window above normal windows.
+	pub fn (wv WindowsWebView) set_always_on_top(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_always_on_top called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_always_on_top(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_always_on_bottom pins or unpins the Win32 window below normal windows.
+	pub fn (wv WindowsWebView) set_always_on_bottom(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_always_on_bottom called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_always_on_bottom(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_resizable toggles user resizability on the Win32 window.
+	pub fn (wv WindowsWebView) set_resizable(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_resizable called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_resizable(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_closable toggles whether the user may close the Win32 window.
+	pub fn (wv WindowsWebView) set_closable(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_closable called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_closable(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_minimizable toggles whether the Win32 window may be minimized.
+	pub fn (wv WindowsWebView) set_minimizable(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_minimizable called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_minimizable(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_maximizable toggles whether the Win32 window may be maximized.
+	pub fn (wv WindowsWebView) set_maximizable(enabled bool) ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_maximizable called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_maximizable(wv.handle, if enabled { 1 } else { 0 })
+		}
+	}
+
+	// set_min_size sets minimum logical dimensions on the Win32 window (0 clears an axis).
+	pub fn (wv WindowsWebView) set_min_size(w int, h int) ! {
+		if w < 0 || h < 0 {
+			return InvalidConfigError{
+				message: 'webview: set_min_size requires non-negative dimensions, got ${w}x${h}'
+			}
+		}
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_min_size called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_min_size(wv.handle, i32(w), i32(h))
+		}
+	}
+
+	// set_max_size sets maximum logical dimensions on the Win32 window (0 clears an axis).
+	pub fn (wv WindowsWebView) set_max_size(w int, h int) ! {
+		if w < 0 || h < 0 {
+			return InvalidConfigError{
+				message: 'webview: set_max_size requires non-negative dimensions, got ${w}x${h}'
+			}
+		}
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_max_size called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_set_max_size(wv.handle, i32(w), i32(h))
+		}
+	}
+
+	// set_icon updates the Win32 window icon from file path or RGBA pixels.
+	pub fn (wv WindowsWebView) set_icon(icon WindowIcon) ! {
+		icon.validate()!
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: set_icon called on a closed webview'
+			}
+		}
+		ok := unsafe {
+			if icon.rgba.len >= 4 {
+				C.vulpi_wv2_set_window_icon_rgba(wv.handle, icon.rgba.data, i32(icon.width),
+					i32(icon.height))
+			} else {
+				C.vulpi_wv2_set_window_icon_file(wv.handle, icon.path.trim_space().str)
+			}
+		}
+		if ok == 0 {
+			return BackendError{
+				message: 'webview: failed to apply Win32 window icon'
+			}
+		}
+	}
+
+	// center centers the Win32 window on its monitor work area.
+	pub fn (wv WindowsWebView) center() ! {
+		assert_main_thread()!
+		if wv.closed || wv.handle == nil {
+			return BackendError{
+				message: 'webview: center called on a closed webview'
+			}
+		}
+		unsafe {
+			C.vulpi_wv2_center(wv.handle)
+		}
+	}
+
 	// inner_size returns the WebView2 client area size in physical pixels.
 	pub fn (wv WindowsWebView) inner_size() !WindowSize {
 		assert_main_thread()!
@@ -775,14 +1173,14 @@ $if windows {
 				message: 'webview: inner_size called on a closed webview'
 			}
 		}
-		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := 0, 0, 0, 0, 0, 0
+		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := i32(0), i32(0), i32(0), i32(0), i32(0), i32(0)
 		mut sf := 1.0
 		unsafe {
 			C.vulpi_wv2_get_geometry(wv.handle, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
 		}
 		return WindowSize{
-			width:  iw
-			height: ih
+			width:  int(iw)
+			height: int(ih)
 		}
 	}
 
@@ -799,14 +1197,14 @@ $if windows {
 				message: 'webview: outer_size called on a closed webview'
 			}
 		}
-		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := 0, 0, 0, 0, 0, 0
+		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := i32(0), i32(0), i32(0), i32(0), i32(0), i32(0)
 		mut sf := 1.0
 		unsafe {
 			C.vulpi_wv2_get_geometry(wv.handle, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
 		}
 		return WindowSize{
-			width:  ow
-			height: oh
+			width:  int(ow)
+			height: int(oh)
 		}
 	}
 
@@ -818,14 +1216,14 @@ $if windows {
 				message: 'webview: outer_position called on a closed webview'
 			}
 		}
-		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := 0, 0, 0, 0, 0, 0
+		mut iw, mut ih, mut ow, mut oh, mut ox, mut oy := i32(0), i32(0), i32(0), i32(0), i32(0), i32(0)
 		mut sf := 1.0
 		unsafe {
 			C.vulpi_wv2_get_geometry(wv.handle, &iw, &ih, &ow, &oh, &ox, &oy, &sf)
 		}
 		return WindowPosition{
-			x: ox
-			y: oy
+			x: int(ox)
+			y: int(oy)
 		}
 	}
 
@@ -848,33 +1246,33 @@ $if windows {
 				message: 'webview: available_monitors called on a closed webview'
 			}
 		}
-		count := unsafe { C.vulpi_wv2_monitor_count() }
+		count := int(unsafe { C.vulpi_wv2_monitor_count() })
 		mut out := []MonitorInfo{cap: count}
 		for i in 0 .. count {
-			mut x, mut y, mut w, mut h := 0, 0, 0, 0
-			mut wx, mut wy, mut ww, mut wh := 0, 0, 0, 0
-			mut primary := 0
+			mut x, mut y, mut w, mut h := i32(0), i32(0), i32(0), i32(0)
+			mut wx, mut wy, mut ww, mut wh := i32(0), i32(0), i32(0), i32(0)
+			mut primary := i32(0)
 			mut sf := 1.0
 			mut buf := [128]u8{}
 			ok := unsafe {
-				C.vulpi_wv2_monitor_at_ex(i, &x, &y, &w, &h, &wx, &wy, &ww, &wh,
-					&sf, &primary, &char(&buf[0]), 128)
+				C.vulpi_wv2_monitor_at_ex(i32(i), &x, &y, &w, &h, &wx, &wy, &ww, &wh,
+					&sf, &primary, &char(&buf[0]), i32(128))
 			}
 			if ok != 0 {
 				name := unsafe { cstring_to_vstring(&char(&buf[0])) }
 				out << MonitorInfo{
 					name:         name
-					x:            x
-					y:            y
-					width:        w
-					height:       h
+					x:            int(x)
+					y:            int(y)
+					width:        int(w)
+					height:       int(h)
 					scale_factor: sf
 					is_primary:   primary != 0
 					work_area:    MonitorWorkArea{
-						x:      wx
-						y:      wy
-						width:  ww
-						height: wh
+						x:      int(wx)
+						y:      int(wy)
+						width:  int(ww)
+						height: int(wh)
 					}
 				}
 			}
@@ -975,14 +1373,20 @@ $if windows {
 			guard.content_rules = rules_json
 		}
 		reg.mu.unlock()
-		active := if rules_json.trim_space() != '' { 1 } else { 0 }
+		active := if rules_json.trim_space() != '' { i32(1) } else { i32(0) }
 		unsafe {
 			C.vulpi_wv2_set_content_rules_active(wv.handle, active)
 		}
 		if active != 0 {
 			mut p_reg := default_protocol_registry()
-			for s in merge_custom_schemes(wv.cfg) {
+			for s in effective_content_rules_schemes(wv.cfg) {
 				p_reg.mark_webview_scheme_ready(wv.view_id, s)
+			}
+			windows_eval_script_raw(wv.handle, bridge_content_rules_status_script(ContentRulesStatusEvent{
+				ok: true
+			}))
+			if rules_cb := wv.cfg.on_content_rules_compiled {
+				rules_cb(int(wv.view_id), true, '')
 			}
 		}
 	}
@@ -996,11 +1400,11 @@ $if windows {
 				message: 'webview: capture_snapshot called on a closed webview'
 			}
 		}
-		fmt_code := if clean.format == .jpeg { 1 } else { 0 }
+		fmt_code := if clean.format == .jpeg { i32(1) } else { i32(0) }
 		mut raw_ptr := unsafe { nil }
-		mut raw_len := 0
+		mut raw_len := i32(0)
 		ok := unsafe {
-			C.vulpi_wv2_capture_snapshot(wv.handle, fmt_code, clean.quality, &raw_ptr,
+			C.vulpi_wv2_capture_snapshot(wv.handle, fmt_code, i32(clean.quality), &raw_ptr,
 				&raw_len)
 		}
 		if ok == 0 || raw_ptr == unsafe { nil } || raw_len <= 0 {
@@ -1008,9 +1412,9 @@ $if windows {
 				message: 'webview: WebView2 snapshot capture failed'
 			}
 		}
-		mut out := []u8{len: raw_len}
+		mut out := []u8{len: int(raw_len)}
 		unsafe {
-			vmemcpy(out.data, raw_ptr, raw_len)
+			vmemcpy(out.data, raw_ptr, int(raw_len))
 			C.vulpi_wv2_free_bytes(raw_ptr)
 		}
 		return out

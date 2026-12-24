@@ -10,6 +10,8 @@ $if linux {
 } $else $if windows {
 	#flag windows -ladvapi32
 	#include "@VMODROOT/secure_storage_native.h"
+} $else $if android {
+	#include "@VMODROOT/secure_storage_android.h"
 }
 
 $if linux || darwin || windows {
@@ -45,6 +47,45 @@ $if linux || darwin || windows {
 	fn native_credential_delete(app string, key string) ! {
 		if C.vulpi_credential_delete(app.str, key.str) != 1 {
 			return error('secure storage: OS vault delete failed or unavailable')
+		}
+	}
+}
+
+// Android: Keystore-backed AES-GCM through the VulpiBridge JNI methods.
+$if android {
+	fn C.vulpi_credential_android_set(app &char, key &char, value &u8, value_len i32) i32
+	fn C.vulpi_credential_android_get(app &char, key &char, status &i32, out_len &i32) &u8
+	fn C.vulpi_credential_android_delete(app &char, key &char) i32
+	fn C.vulpi_credential_android_free(value &u8, len i32)
+
+	fn native_credential_set(app string, key string, value string) ! {
+		if C.vulpi_credential_android_set(app.str, key.str, value.str, i32(value.len)) != 1 {
+			return error('secure storage: Android Keystore write failed or unavailable')
+		}
+	}
+
+	fn native_credential_get(app string, key string) !CredentialValue {
+		mut status := i32(-1)
+		mut n := i32(0)
+		unsafe {
+			value := C.vulpi_credential_android_get(app.str, key.str, &status, &n)
+			if value != nil {
+				defer { C.vulpi_credential_android_free(value, n) }
+				return CredentialValue{
+					found: true
+					value: tos(value, int(n)).clone()
+				}
+			}
+		}
+		if status == 0 {
+			return CredentialValue{}
+		}
+		return error('secure storage: Android Keystore read failed or unavailable')
+	}
+
+	fn native_credential_delete(app string, key string) ! {
+		if C.vulpi_credential_android_delete(app.str, key.str) != 1 {
+			return error('secure storage: Android Keystore delete failed or unavailable')
 		}
 	}
 }

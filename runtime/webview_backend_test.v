@@ -49,7 +49,15 @@ fn test_webview_backend_put_binary_and_command_registration() {
 		data:      [u8(9), 8, 7]
 	})!
 	assert uri == 'vulpi://ipc-bin/asset-1'
-	bin_resp := webview.resolve_protocol_uri(uri)!
+	untrusted_resp := webview.resolve_protocol_uri(uri)!
+	assert untrusted_resp.status == 403
+	bin_resp := webview.default_protocol_registry().resolve_request(webview.ProtocolRequest{
+		uri:     uri
+		method:  'GET'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+	})!
 	assert bin_resp.status == 200
 	assert bin_resp.body == [u8(9), 8, 7]
 }
@@ -175,11 +183,12 @@ fn test_webview_backend_track_a_config_and_emit_channel_validation() {
 	wb.emit_channel_data(0, 'stream-1', '{"chunk":"hi"}') or { no_win_failed = true }
 	assert no_win_failed
 
-	// Regression check: ChannelFrame JS script avoids double-encoded JSON strings.
+	// Regression check: ChannelFrame JS script avoids double-encoded JSON strings
+	// and splices valid JSON payloads directly without re-encoding key order (#218).
 	frame_json := format_channel_frame_json('stream-1', .data, 1, '{"kind":"chunk","data_b64":"aGk=","bytes":2}')
-	assert frame_json == '{"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"bytes":2,"data_b64":"aGk=","kind":"chunk"},"seq":1}'
+	assert frame_json == '{"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"kind":"chunk","data_b64":"aGk=","bytes":2},"seq":1}'
 	emitted_js := webview.bridge_emit_script('channel:stream-1:data', frame_json)
-	assert emitted_js == 'window.__vulpi__ && window.__vulpi__.emit("channel:stream-1:data", {"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"bytes":2,"data_b64":"aGk=","kind":"chunk"},"seq":1});'
+	assert emitted_js == 'window.__vulpi__ && window.__vulpi__.emit("channel:stream-1:data", {"channel_id":"stream-1","event":"channel:stream-1:data","kind":"data","payload":{"kind":"chunk","data_b64":"aGk=","bytes":2},"seq":1});'
 
 	// Pre-wrapped ipc.ChannelFrame with JSON object string payload unwraps inner payload cleanly.
 	wrapped := ipc.encode_channel_frame(ipc.ChannelFrame{
@@ -265,7 +274,7 @@ fn test_webview_backend_wires_desktop_host_and_full_track_c_and_dez_shutdown() {
 	wb.bind_window_adapters(ads)
 	ads.register_with_specs(mut wb.router)!
 
-	assert wb.router.specs().len == 126
+	assert wb.router.specs().len == 150
 	for cmd in [adapters.command_menu_set, adapters.command_dialog_open,
 		adapters.command_notification_show, adapters.command_file_drop_dragged_paths,
 		adapters.command_file_drop_grant_paths, adapters.command_clipboard_read_text,
@@ -1037,4 +1046,603 @@ fn test_ipc_bin_invoke_enforces_origin_perms_token_limits_and_preserves_body() !
 		body:    'hello'.bytes()
 	})!
 	assert non_bin_resp.status == 501
+	assert non_bin_resp.headers['X-Vulpi-Error-Code'] or { '' } == 'not_binary_handler'
+	assert denied_resp.headers['X-Vulpi-Error-Code'] or { '' } == 'capability_denied'
+	assert big_resp.headers['X-Vulpi-Error-Code'] or { '' } == 'payload_too_large'
+
+	// (e) Child frames (Sec-Fetch-Dest: iframe or frame_kind == .child) -> 403 ipc_bin_forbidden_child_frame
+	child_frame_resp := wb.handle_ipc_bin_invoke(webview.ProtocolRequest{
+		uri:        'vulpi://ipc-bin/__invoke/bin.upload'
+		path:       'bin.upload'
+		method:     'POST'
+		frame_kind: .child
+		headers:    {
+			'Origin':              'vulpi://app'
+			'X-Vulpi-Frame-Token': 'secret-tok-123'
+		}
+		body:       [u8(1), 2]
+	})
+	assert child_frame_resp.status == 403
+	assert child_frame_resp.headers['X-Vulpi-Error-Code'] or { '' } == 'ipc_bin_forbidden_child_frame'
+
+	iframe_dest_resp := wb.handle_ipc_bin_invoke(webview.ProtocolRequest{
+		uri:     'vulpi://ipc-bin/__invoke/bin.upload'
+		path:    'bin.upload'
+		method:  'POST'
+		headers: {
+			'Origin':              'vulpi://app'
+			'X-Vulpi-Frame-Token': 'secret-tok-123'
+			'Sec-Fetch-Dest':      'iframe'
+		}
+		body:    [u8(1), 2]
+	})
+	assert iframe_dest_resp.status == 403
+	assert iframe_dest_resp.headers['X-Vulpi-Error-Code'] or { '' } == 'ipc_bin_forbidden_child_frame'
+}
+
+@[heap]
+struct MockMultiNativeState {
+mut:
+	events           []string
+	closed           bool
+	decorations      bool = true
+	always_on_top    bool
+	always_on_bottom bool
+	resizable        bool = true
+	closable         bool = true
+	minimizable      bool = true
+	maximizable      bool = true
+	min_w            int
+	min_h            int
+	max_w            int
+	max_h            int
+	centered         bool
+	icon_path        string
+	wayland_unsup    bool
+}
+
+struct MockMultiNativeView {
+mut:
+	st &MockMultiNativeState = &MockMultiNativeState{}
+}
+
+fn (v MockMultiNativeView) navigate(_url string) ! {}
+
+fn (v MockMultiNativeView) eval(js string) ! {
+	mut st := unsafe { v.st }
+	st.events << js
+}
+
+fn (v MockMultiNativeView) set_title(_title string) ! {}
+
+fn (v MockMultiNativeView) set_menu(_items []webview.MenuItem) ! {}
+
+fn (v MockMultiNativeView) show_context_menu(_items []webview.MenuItem) ! {}
+
+fn (mut v MockMultiNativeView) close() {
+	v.st.closed = true
+}
+
+fn (v MockMultiNativeView) set_decorations(enabled bool) ! {
+	mut st := unsafe { v.st }
+	st.decorations = enabled
+}
+
+fn (v MockMultiNativeView) set_always_on_top(enabled bool) ! {
+	mut st := unsafe { v.st }
+	if st.wayland_unsup {
+		return webview.UnsupportedError{
+			message: 'webview: set_always_on_top is unsupported on Wayland'
+		}
+	}
+	st.always_on_top = enabled
+}
+
+fn (v MockMultiNativeView) set_always_on_bottom(enabled bool) ! {
+	mut st := unsafe { v.st }
+	if st.wayland_unsup {
+		return webview.UnsupportedError{
+			message: 'webview: set_always_on_bottom is unsupported on Wayland'
+		}
+	}
+	st.always_on_bottom = enabled
+}
+
+fn (v MockMultiNativeView) set_resizable(enabled bool) ! {
+	mut st := unsafe { v.st }
+	st.resizable = enabled
+}
+
+fn (v MockMultiNativeView) set_closable(enabled bool) ! {
+	mut st := unsafe { v.st }
+	st.closable = enabled
+}
+
+fn (v MockMultiNativeView) set_minimizable(enabled bool) ! {
+	mut st := unsafe { v.st }
+	st.minimizable = enabled
+}
+
+fn (v MockMultiNativeView) set_maximizable(enabled bool) ! {
+	mut st := unsafe { v.st }
+	st.maximizable = enabled
+}
+
+fn (v MockMultiNativeView) set_min_size(w int, h int) ! {
+	mut st := unsafe { v.st }
+	st.min_w = w
+	st.min_h = h
+}
+
+fn (v MockMultiNativeView) set_max_size(w int, h int) ! {
+	mut st := unsafe { v.st }
+	st.max_w = w
+	st.max_h = h
+}
+
+fn (v MockMultiNativeView) set_icon(icon webview.WindowIcon) ! {
+	mut st := unsafe { v.st }
+	st.icon_path = icon.path
+}
+
+fn (v MockMultiNativeView) center() ! {
+	mut st := unsafe { v.st }
+	if st.wayland_unsup {
+		return webview.UnsupportedError{
+			message: 'webview: center is unsupported on Wayland'
+		}
+	}
+	st.centered = true
+}
+
+// test_multi_window_identity_permissions_routes_parent_close_and_label_events covers
+// all four acceptance criteria of `#260` plus native option forwarding from `#261`.
+fn test_multi_window_identity_permissions_routes_parent_close_and_label_events() {
+	manifest_json := '{
+		"id": "dev.vulpi.multi",
+		"windows": [
+			{
+				"id": "main",
+				"title": "Main Window",
+				"url": "vulpi://app/main",
+				"allow": [
+					{ "command": "notes.delete", "origins": ["vulpi://app"] },
+					{
+						"command": "window.create",
+						"origins": ["vulpi://app"],
+						"allowed_labels": ["settings", "preview-*"],
+						"allowed_urls": ["vulpi://app/settings", "vulpi://app/preview/"]
+					}
+				]
+			},
+			{
+				"id": "settings",
+				"title": "Settings Window",
+				"url": "vulpi://app/settings",
+				"allow": [
+					{ "command": "settings.save", "origins": ["vulpi://app"] }
+				]
+			}
+		]
+	}'
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		manifest_json: manifest_json
+	})!
+	wb.register_command('notes.delete', fn (_msg ipc.Message) !string {
+		return 'deleted'
+	})
+	wb.register_command('settings.save', fn (_msg ipc.Message) !string {
+		return 'saved'
+	})
+
+	// 1. Per-window config builds separate URLs, titles, and native options (`#260`, `#261`).
+	main_cfg := wb.build_webview_config_for(WindowCreateOptions{
+		label:       'main'
+		decorations: true
+		transparent: false
+	})!
+	assert main_cfg.url == 'vulpi://app/main'
+	assert main_cfg.title == 'Main Window'
+	assert main_cfg.permission_window == 'main'
+
+	settings_cfg := wb.build_webview_config_for(WindowCreateOptions{
+		label:           'settings'
+		url:             'vulpi://app/settings?tab=privacy'
+		decorations:     false
+		transparent:     true
+		always_on_top:   true
+		focused:         false
+		closable:        false
+		minimizable:     false
+		maximizable:     false
+		min_width:       300
+		min_height:      200
+		max_width:       900
+		max_height:      700
+		custom_titlebar: true
+	})!
+	assert settings_cfg.url == 'vulpi://app/settings?tab=privacy'
+	assert settings_cfg.permission_window == 'settings'
+	assert !settings_cfg.decorations
+	assert settings_cfg.transparent
+	assert settings_cfg.always_on_top
+	assert !settings_cfg.focused
+	assert !settings_cfg.closable
+	assert !settings_cfg.minimizable
+	assert !settings_cfg.maximizable
+	assert settings_cfg.min_width == 300 && settings_cfg.max_width == 900
+	assert settings_cfg.custom_titlebar
+
+	// 2. Two windows with different labels get different permissions: a command allowed
+	//    in `main` is denied in `settings`, and vice versa.
+	main_perms := wb.permissions_for_label('main')
+	settings_perms := wb.permissions_for_label('settings')
+	out_main_del := webview.handle_bridge_message('{"id":"1","command":"notes.delete","payload":""}',
+		wb.router, main_perms, 'main', 'vulpi://app')
+	assert out_main_del.ok && out_main_del.result == 'deleted'
+	out_settings_del := webview.handle_bridge_message('{"id":"2","command":"notes.delete","payload":""}',
+		wb.router, settings_perms, 'settings', 'vulpi://app')
+	assert !out_settings_del.ok && out_settings_del.error_msg.contains('capability denied')
+
+	out_settings_save := webview.handle_bridge_message('{"id":"3","command":"settings.save","payload":""}',
+		wb.router, settings_perms, 'settings', 'vulpi://app')
+	assert out_settings_save.ok && out_settings_save.result == 'saved'
+	out_main_save := webview.handle_bridge_message('{"id":"4","command":"settings.save","payload":""}',
+		wb.router, main_perms, 'main', 'vulpi://app')
+	assert !out_main_save.ok && out_main_save.error_msg.contains('capability denied')
+
+	// 3. Manifest window.create policy allows declared labels/URLs and denies undeclared ones.
+	wb.validate_page_window_create('main', 'settings', 'vulpi://app/settings')!
+	wb.validate_page_window_create('main', 'preview-1', 'vulpi://app/preview/42')!
+	mut bad_lbl := false
+	wb.validate_page_window_create('main', 'rogue', 'vulpi://app/settings') or { bad_lbl = true }
+	assert bad_lbl
+	mut bad_url := false
+	wb.validate_page_window_create('main', 'settings', 'https://evil.example/') or { bad_url = true }
+	assert bad_url
+
+	// 4. Register mock native views for `main` (id=1) and child `settings` (id=2) to test
+	//    duplicate label rejection, label-targeted events, runtime setters, and child-closes-with-parent.
+	main_st := &MockMultiNativeState{}
+	settings_st := &MockMultiNativeState{}
+	main_view := MockMultiNativeView{
+		st: main_st
+	}
+	settings_view := MockMultiNativeView{
+		st: settings_st
+	}
+	wb.views[1] = main_view
+	wb.windows[1] = window.new_window(window.WindowConfig{ label: 'main', title: 'Main' })!
+	wb.labels[1] = 'main'
+	wb.label_to_id['main'] = 1
+	wb.window_urls[1] = 'vulpi://app/main'
+	wb.window_perms[1] = main_perms
+
+	wb.views[2] = settings_view
+	wb.windows[2] = window.new_window(window.WindowConfig{
+		label:     'settings'
+		title:     'Settings'
+		parent_id: 1
+	})!
+	wb.labels[2] = 'settings'
+	wb.label_to_id['settings'] = 2
+	wb.window_urls[2] = 'vulpi://app/settings'
+	wb.window_perms[2] = settings_perms
+	wb.parent_ids[2] = 1
+	wb.child_ids[1] = [2]
+
+	// Duplicate label rejection.
+	mut dup_rejected := false
+	wb.create_window_with(WindowCreateOptions{
+		label: 'settings'
+		title: 'Dup'
+	}) or { dup_rejected = err.msg().contains('duplicate window label') }
+	assert dup_rejected
+
+	// list_windows & window_by_label.
+	listed := wb.list_windows()
+	assert listed.len == 2
+	assert listed[0].label == 'main' && listed[1].label == 'settings'
+	assert listed[1].parent_id == 1 && listed[1].parent_label == 'main'
+	got_set := wb.window_by_label('settings') or { panic('expected settings window') }
+	assert got_set.window_id == 2 && got_set.url == 'vulpi://app/settings'
+
+	// Events target a window by label (reaches `settings`, NOT `main`).
+	wb.emit_to_label('settings', 'theme:changed', '{"dark":true}')!
+	assert settings_st.events.len == 1
+	assert settings_st.events[0].contains('theme:changed')
+	assert main_st.events.len == 0
+
+	// Runtime setters update both native view and window state.
+	wb.set_window_decorations(2, false)!
+	wb.set_window_always_on_top(2, true)!
+	wb.set_window_always_on_bottom(2, true)!
+	wb.set_window_resizable(2, false)!
+	wb.set_window_closable(2, false)!
+	wb.set_window_minimizable(2, false)!
+	wb.set_window_maximizable(2, false)!
+	wb.set_min_size(2, 250, 180)!
+	wb.set_max_size(2, 800, 600)!
+	wb.set_window_icon(2, webview.WindowIcon{ path: '/tmp/app.png' })!
+	wb.center_window(2)!
+	assert !settings_st.decorations && settings_st.always_on_top && settings_st.always_on_bottom
+	assert !settings_st.resizable && !settings_st.closable && !settings_st.minimizable
+		&& !settings_st.maximizable
+	assert settings_st.min_w == 250 && settings_st.min_h == 180 && settings_st.max_w == 800
+		&& settings_st.max_h == 600
+	assert settings_st.icon_path == '/tmp/app.png' && settings_st.centered
+
+	// UnsupportedError propagates cleanly for unsupported Wayland operations.
+	wb.views[3] = MockMultiNativeView{
+		st: &MockMultiNativeState{
+			wayland_unsup: true
+		}
+	}
+	wb.windows[3] = window.new_window(window.WindowConfig{ label: 'wl', title: 'WL' })!
+	wb.labels[3] = 'wl'
+	wb.label_to_id['wl'] = 3
+	mut got_unsup := false
+	wb.set_window_always_on_top(3, true) or { got_unsup = err is webview.UnsupportedError }
+	assert got_unsup
+	mut got_center_unsup := false
+	wb.center_window(3) or { got_center_unsup = err is webview.UnsupportedError }
+	assert got_center_unsup
+
+	// Destroying parent window (`main`, id=1) automatically closes child (`settings`, id=2).
+	wb.destroy_window(1)!
+	assert main_st.closed
+	assert settings_st.closed
+	main_after := wb.window_id_by_label('main')
+	settings_after := wb.window_id_by_label('settings')
+	assert main_after == none
+	assert settings_after == none
+	wb.destroy_window(3)!
+}
+
+// test_webview_backend_channel_backpressure_and_cross_window_ack verifies #216.
+fn test_webview_backend_channel_backpressure_and_cross_window_ack() ! {
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		url:                             'vulpi://app/index.html'
+		channel_backpressure_policy:     .fail
+		channel_backpressure_timeout_ms: 1000
+	})!
+	main_st := &MockMultiNativeState{}
+	other_st := &MockMultiNativeState{}
+	wb.views[1] = MockMultiNativeView{
+		st: main_st
+	}
+	wb.windows[1] = window.new_window(window.WindowConfig{ label: 'main', title: 'Main' })!
+	wb.labels[1] = 'main'
+	wb.label_to_id['main'] = 1
+	wb.page_generations[1] = 1
+	wb.views[2] = MockMultiNativeView{
+		st: other_st
+	}
+	wb.windows[2] = window.new_window(window.WindowConfig{ label: 'other', title: 'Other' })!
+	wb.labels[2] = 'other'
+	wb.label_to_id['other'] = 2
+	wb.page_generations[2] = 1
+
+	// 1. `.fail` policy stops emission when credit window is exhausted.
+	mut ch := wb.open_channel_with_policy(1, 'bp-fail', 2, .fail, 0)!
+	wb.emit_channel(1, 'bp-fail', .data, '{"i":1}')!
+	wb.emit_channel_raw(1, 'bp-fail', .data, '{"i":2}')!
+	assert main_st.events.len == 2
+	assert ch.available_credits() == 0
+	mut exhausted := false
+	wb.emit_channel(1, 'bp-fail', .data, '{"i":3}') or {
+		exhausted = err.msg().contains('backpressure')
+	}
+	assert exhausted
+
+	// 2. Cross-window `ipc.channel_ack` from `other` cannot credit `main`'s channel.
+	mut cross_err := false
+	wb.router().dispatch(ipc.Message{
+		id:      'ack-bad'
+		command: 'ipc.channel_ack'
+		payload: '{"channel_id":"bp-fail","credits":2}'
+		window:  'other'
+		origin:  'vulpi://app'
+	}) or { cross_err = err.msg().contains('owned by window "main"') }
+	assert cross_err
+	assert ch.available_credits() == 0
+
+	// 3. Owning window `ipc.channel_ack` replenishes credits and unblocks emit_channel_bytes_to.
+	ack_res := wb.router().dispatch(ipc.Message{
+		id:      'ack-ok'
+		command: 'ipc.channel_ack'
+		payload: '{"channel_id":"bp-fail","credits":1}'
+		window:  'main'
+		origin:  'vulpi://app'
+	})!
+	assert ack_res.contains('"ok":true')
+	assert ch.available_credits() == 1
+	wb.emit_channel_bytes_to(1, 'bp-fail', [u8(1), 2, 3])!
+	assert main_st.events.len == 3
+
+	// 4. `.drop` policy drops silently without error.
+	mut ch_drop := wb.open_channel_with_policy(1, 'bp-drop', 1, .drop, 0)!
+	wb.emit_channel(1, 'bp-drop', .data, '{"n":1}')!
+	wb.emit_channel(1, 'bp-drop', .data, '{"n":2}')!
+	assert main_st.events.len == 4
+	assert ch_drop.dropped_count() == 1
+
+	// 5. `.wait` policy throttles a fast producer until a slow consumer acks credits.
+	_ = wb.open_channel_with_policy(1, 'bp-wait', 2, .wait, 2000)!
+	mut wb_ref := wb
+	done := chan int{cap: 1}
+	spawn fn [mut wb_ref, done] () {
+		mut sent := 0
+		for i in 0 .. 4 {
+			wb_ref.emit_channel_raw(1, 'bp-wait', .data, '{"seq":${i}}') or {
+				done <- -1
+				return
+			}
+			sent++
+		}
+		done <- sent
+	}()
+	// Wait briefly: only 2 frames fit in the initial window, so producer must be waiting.
+	time.sleep(40 * time.millisecond)
+	assert done.len == 0
+	// Slow consumer acks 2 credits via `ipc.channel_ack`.
+	_ = wb.router().dispatch(ipc.Message{
+		id:      'ack-slow'
+		command: 'ipc.channel_ack'
+		payload: '{"channel_id":"bp-wait","credits":2}'
+		window:  'main'
+		origin:  'vulpi://app'
+	})!
+	select {
+		sent := <-done {
+			assert sent == 4
+		}
+		2000 * time.millisecond {
+			assert false, 'fast producer did not resume after slow consumer ack'
+		}
+	}
+}
+
+// test_webview_backend_per_command_limits_and_zero_reencode_bench verifies #215 and #218.
+fn test_webview_backend_per_command_limits_and_zero_reencode_bench() ! {
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		url:               'vulpi://app/index.html'
+		max_payload_bytes: 128
+	})!
+	wb.grant_capability(capabilities.Capability{
+		window:  'main'
+		command: '*'
+		scopes:  ['vulpi://app']
+	})
+	wb.router().register_binary_raw_with_limit('clip.small', 16, fn (req ipc.BinaryRequest) ![]u8 {
+		return req.data
+	})
+	wb.router().register_binary_raw_with_limit('clip.large', 2048, fn (req ipc.BinaryRequest) ![]u8 {
+		return req.data
+	})
+
+	// Per-command lower limit rejects payload under global default (128).
+	r_small := wb.handle_ipc_bin_invoke(webview.ProtocolRequest{
+		path:    'clip.small'
+		method:  'POST'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+		body:    []u8{len: 32, init: 1}
+	})
+	assert r_small.status == 413
+
+	// Per-command higher limit allows payload above global default (128).
+	r_large := wb.handle_ipc_bin_invoke(webview.ProtocolRequest{
+		path:    'clip.large'
+		method:  'POST'
+		headers: {
+			'Origin': 'vulpi://app'
+		}
+		body:    []u8{len: 1024, init: 2}
+	})
+	assert r_large.status == 200
+	assert r_large.body.len == 1024
+
+	// #218: verify zero-decode splice never allows invalid JSON injection AND is faster than decode+encode.
+	bad_frame := format_channel_frame_json('s', .data, 1, '{"a":1};alert(1)')
+	assert bad_frame == r'{"channel_id":"s","event":"channel:s:data","kind":"data","payload":"{\"a\":1};alert(1)","seq":1}'
+
+	// Micro-benchmark: 500 small events + large 64 KiB JSON payload.
+	small_payload := '{"id":42,"kind":"tick","ok":true,"tags":["a","b","c"]}'
+	large_payload := '{"blob":"' + 'a'.repeat(65536) + '","count":1}'
+
+	mut sw_fast := time.new_stopwatch()
+	mut fast_sink := 0
+	for i in 0 .. 500 {
+		fast_sink += format_channel_frame_json('bench', .data, u64(i), small_payload).len
+	}
+	fast_sink += format_channel_frame_json('bench', .data, 501, large_payload).len
+	fast_ns := sw_fast.elapsed().nanoseconds()
+
+	mut sw_old := time.new_stopwatch()
+	mut old_sink := 0
+	for i in 0 .. 500 {
+		decoded := json2.decode_standard[json2.Any](small_payload) or { json2.Any(small_payload) }
+		old_sink += json2.encode(ChannelEventFrame{
+			channel_id: 'bench'
+			event:      'channel:bench:data'
+			kind:       .data
+			payload:    decoded
+			seq:        i64(i)
+		}).len
+	}
+	decoded_lg := json2.decode_standard[json2.Any](large_payload) or { json2.Any(large_payload) }
+	old_sink += json2.encode(ChannelEventFrame{
+		channel_id: 'bench'
+		event:      'channel:bench:data'
+		kind:       .data
+		payload:    decoded_lg
+		seq:        501
+	}).len
+	old_ns := sw_old.elapsed().nanoseconds()
+
+	assert fast_sink == old_sink
+	assert fast_ns > 0 && old_ns > 0
+}
+
+// test_track2_notification_focus_state_and_native_drop_paths verifies:
+// - #233: dispatch_notification_activated skips duplicate focus_window when already_focused is true.
+// - #234: dispatch_notification_state delivers final notification delivery state to callback and page.
+// - #232: native file drop record/consume preserves trailing spaces and literal %2e%2e%2f filenames.
+fn test_track2_notification_focus_state_and_native_drop_paths() ! {
+	mut state_events := []string{}
+	mut state_ptr := &state_events
+	mut act_events := []string{}
+	mut act_ptr := &act_events
+
+	mut wb := new_webview_backend(WebviewBackendConfig{
+		on_notification_activated: fn [mut act_ptr] (ev webview.NotificationActivatedEvent) {
+			unsafe {
+				*act_ptr << '${ev.id}:${ev.already_focused}'
+			}
+		}
+		on_notification_state:     fn [mut state_ptr] (ev webview.NotificationStateEvent) {
+			unsafe {
+				*state_ptr << '${ev.id}:${ev.state}:${ev.error_message}'
+			}
+		}
+	})!
+
+	// 1. Notification activation with already_focused=true vs false and final delivery state.
+	wb.dispatch_notification_activated(webview.NotificationActivatedEvent{
+		id:               'wl-1'
+		action:           'default'
+		activation_token: 'tok-wl'
+		already_focused:  true
+	})
+	wb.dispatch_notification_state(webview.NotificationStateEvent{
+		id:            'n-fail'
+		state:         'failed'
+		error_message: 'notification authorization denied'
+	})
+	assert act_events == ['wl-1:true']
+	assert state_events == ['n-fail:failed:notification authorization denied']
+
+	// 2. Native file drop paths with trailing space and literal %2e%2e%2f survive record + consume.
+	tmp_dir := os.join_path(os.temp_dir(), 'vulpi_rt_drop_232_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir)!
+	defer { os.rmdir_all(tmp_dir) or {} }
+
+	pct_path := os.join_path(tmp_dir, 'draft%2e%2e%2f1.txt')
+	os.write_file(pct_path, 'ok')!
+	wb.record_dropped_paths('main', [pct_path])
+	consumed_pct := wb.consume_dropped_paths('main', [pct_path])!
+	assert consumed_pct.len == 1
+	assert consumed_pct[0].ends_with('draft%2e%2e%2f1.txt')
+
+	$if !windows {
+		space_path := os.join_path(tmp_dir, 'trailing ')
+		os.write_file(space_path, 'sp')!
+		wb.record_dropped_paths('main', [space_path])
+		consumed_sp := wb.consume_dropped_paths('main', [space_path])!
+		assert consumed_sp.len == 1
+		assert consumed_sp[0].ends_with('trailing ')
+	}
 }

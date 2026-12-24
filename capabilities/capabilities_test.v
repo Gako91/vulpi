@@ -252,3 +252,133 @@ fn test_clean_path_checks_each_encoded_layer_before_returning_name() {
 		assert rejected, 'expected rejection for ${path}'
 	}
 }
+
+fn test_dev_origins_manifest_gating_and_release_exclusion() ! {
+	raw := '{
+		"id": "dev.vulpi.app",
+		"devUrl": "http://localhost:5173",
+		"allowed_origins": ["vulpi://app"],
+		"dev_origins": ["http://localhost:5173"],
+		"windows": [
+			{
+				"id": "main",
+				"dev_origins": ["http://localhost:4173"],
+				"allow": [
+					{ "command": "window.show", "dev_origins": ["http://localhost:5173"] },
+					{ "command": "window.hide" }
+				]
+			}
+		],
+		"allow": [
+			{ "window": "main", "command": "app.ping", "dev_origins": ["http://localhost:5173"] },
+			{ "window": "main", "command": "app.prod_only", "origins": ["vulpi://app"] }
+		]
+	}'
+	cfg := load_manifest_json(raw)!
+	assert cfg.dev_url == 'http://localhost:5173'
+	assert cfg.dev_origins == ['http://localhost:5173']
+	assert cfg.windows[0].dev_origins == ['http://localhost:4173']
+
+	// Default to_permission_set() excludes dev_origins.
+	default_perms := cfg.to_permission_set()
+	assert default_perms.check('app.prod_only', 'main', 'vulpi://app')
+	assert !default_perms.check('app.ping', 'main', 'http://localhost:5173')
+	assert !default_perms.check('app.ping', 'main', 'vulpi://app')
+	assert !default_perms.check('window.show', 'main', 'http://localhost:5173')
+	assert !default_perms.check('window.hide', 'main', 'http://localhost:5173')
+
+	// Non-release with matching active_dev_origin grants ONLY matching dev origin.
+	dev_perms := cfg.to_permission_set_internal(PermissionSetOptions{
+		include_dev_origins: true
+		active_dev_origin:   'http://localhost:5173'
+	}, false)
+	assert dev_perms.check('app.ping', 'main', 'http://localhost:5173')
+	assert dev_perms.check('window.show', 'main', 'http://localhost:5173')
+	assert dev_perms.check('window.hide', 'main', 'http://localhost:5173')
+	assert !dev_perms.check('window.hide', 'main', 'http://localhost:4173')
+	assert !dev_perms.check('app.prod_only', 'main', 'http://localhost:5173')
+
+	// Public to_permission_set_with_options honors build release mode (-prod / -d vulpi_release).
+	pub_dev_perms := cfg.to_permission_set_with_options(
+		include_dev_origins: true
+		active_dev_origin:   'http://localhost:5173'
+	)
+	$if prod || vulpi_release ? {
+		assert !pub_dev_perms.check('app.ping', 'main', 'http://localhost:5173')
+		assert !pub_dev_perms.check('window.show', 'main', 'http://localhost:5173')
+		assert !pub_dev_perms.check('window.hide', 'main', 'http://localhost:5173')
+	} $else {
+		assert pub_dev_perms.check('app.ping', 'main', 'http://localhost:5173')
+		assert pub_dev_perms.check('window.show', 'main', 'http://localhost:5173')
+		assert pub_dev_perms.check('window.hide', 'main', 'http://localhost:5173')
+	}
+	assert !pub_dev_perms.check('window.hide', 'main', 'http://localhost:4173')
+	assert !pub_dev_perms.check('app.prod_only', 'main', 'http://localhost:5173')
+
+	// Release builds ignore dev_origins completely even if include_dev_origins is true.
+	rel_perms := cfg.to_permission_set_internal(PermissionSetOptions{
+		include_dev_origins: true
+		active_dev_origin:   'http://localhost:5173'
+	}, true)
+	assert rel_perms.check('app.prod_only', 'main', 'vulpi://app')
+	assert !rel_perms.check('app.ping', 'main', 'http://localhost:5173')
+	assert !rel_perms.check('app.ping', 'main', 'vulpi://app')
+	assert !rel_perms.check('window.show', 'main', 'http://localhost:5173')
+	assert !rel_perms.check('window.hide', 'main', 'http://localhost:5173')
+}
+
+fn test_manifest_json_decode_error_omits_secret_snippets() {
+	secret_raw := '{"api_secret":"SUPER_SECRET_VALUE_999", broken_token}'
+	mut err_msg := ''
+	load_manifest_json(secret_raw) or { err_msg = err.msg() }
+	assert err_msg != ''
+	assert !err_msg.contains('SUPER_SECRET_VALUE_999')
+	assert !err_msg.contains('api_secret')
+	assert !err_msg.contains('broken_token')
+}
+
+fn test_window_create_policy_manifest_parsing_and_matching() {
+	raw := '{
+		"id": "dev.vulpi.multi",
+		"windows": [
+			{
+				"id": "main",
+				"url": "vulpi://app/index.html",
+				"allow": [
+					{
+						"command": "window.create",
+						"origins": ["vulpi://app"],
+						"allowed_labels": ["settings", "preview-*"],
+						"allowed_urls": ["vulpi://app/settings", "vulpi://app/preview/"]
+					}
+				]
+			},
+			{
+				"id": "settings",
+				"url": "vulpi://app/settings",
+				"allow": [{ "command": "storage.get", "origins": ["vulpi://app"] }]
+			}
+		]
+	}'
+	cfg := load_manifest_json(raw)!
+	main_pol := cfg.window_create_policy_for('main')
+	assert main_pol.is_label_allowed('settings')
+	assert main_pol.is_label_allowed('preview-1')
+	assert !main_pol.is_label_allowed('admin')
+	assert main_pol.is_url_allowed('vulpi://app/settings')
+	assert main_pol.is_url_allowed('vulpi://app/preview/doc-42')
+	assert !main_pol.is_url_allowed('https://evil.example/')
+	assert !main_pol.is_url_allowed('javascript:alert(1)')
+
+	// Secondary window has no window.create policy (deny by default).
+	settings_pol := cfg.window_create_policy_for('settings')
+	assert !settings_pol.is_label_allowed('settings')
+	assert !settings_pol.is_url_allowed('vulpi://app/settings')
+
+	// Per-window permissions are isolated by label.
+	perms := cfg.to_permission_set()
+	assert perms.check('window.create', 'main', 'vulpi://app')
+	assert !perms.check('window.create', 'settings', 'vulpi://app')
+	assert perms.check('storage.get', 'settings', 'vulpi://app')
+	assert !perms.check('storage.get', 'main', 'vulpi://app')
+}

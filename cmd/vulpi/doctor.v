@@ -139,20 +139,150 @@ pub fn run_doctor() []Check {
 	return run_doctor_for_target('')
 }
 
+// run_doctor_for_project runs doctor checks tailored to `project_dir` and
+// `target`. For desktop-only projects (where `vulpi.config.json` exists with
+// no `mobile` block and `target` is empty), mobile/Android/javac checks are
+// skipped (`CLI-10`).
+pub fn run_doctor_for_project(project_dir string, target string) []Check {
+	mut eff_target := target
+	if eff_target == '' && project_dir != '' {
+		abs_dir := os.abs_path(project_dir)
+		if cfg := load_project_config(abs_dir) {
+			if cfg.has_config_file && !cfg.has_mobile_config {
+				eff_target = 'desktop-only'
+			}
+		}
+	}
+	mut checks := run_doctor_for_target(eff_target)
+	checks << vulpi_module_version_check(project_dir)
+	return checks
+}
+
+// vulpi_module_version_check verifies presence, version, and content hash/commit
+// of the active `vulpi` V module against the CLI build (`#222`, `CLI-3`).
+pub fn vulpi_module_version_check(project_dir string) Check {
+	rep := verify_toolchain_and_module(project_dir,
+		v_version_override: 'V ${tested_v_version} ${tested_v_short_commit}'
+	)
+	if rep.module_missing {
+		return Check{
+			name:     'vulpi_module_version'
+			ok:       false
+			detail:   'missing: no active vulpi module found in VMODULES or ~/.vmodules/vulpi (CLI ${cli_version}; run `v install --git https://github.com/vulpi-apps/vulpi`)'
+			optional: true
+		}
+	}
+	if rep.module_version == '' {
+		return Check{
+			name:     'vulpi_module_version'
+			ok:       false
+			detail:   'active module at ${rep.module_root} has no version field (CLI ${cli_version})'
+			optional: true
+		}
+	}
+	if rep.module_version_mismatch {
+		return Check{
+			name:     'vulpi_module_version'
+			ok:       false
+			detail:   'mismatch: CLI is ${cli_version}, active module at ${rep.module_root} is ${rep.module_version} (run `v install --git https://github.com/vulpi-apps/vulpi`)'
+			optional: true
+		}
+	}
+	if rep.module_fingerprint_mismatch {
+		commit_info := if rep.module_commit != '' {
+			', commit ${short_hash(rep.module_commit)}'
+		} else {
+			''
+		}
+		return Check{
+			name:     'vulpi_module_version'
+			ok:       false
+			detail:   'content hash mismatch at ${rep.module_root} (${rep.module_version}${commit_info}, hash ${short_hash(rep.module_fingerprint)} != CLI ${short_hash(rep.expected_fingerprint)}; reinstall vulpi or pass --allow-version-mismatch)'
+			optional: true
+		}
+	}
+	fp_note := if rep.module_fingerprint != '' {
+		', hash ${short_hash(rep.module_fingerprint)}'
+	} else {
+		''
+	}
+	return Check{
+		name:     'vulpi_module_version'
+		ok:       true
+		detail:   '${rep.module_version} matches CLI (${rep.module_root}${fp_note})'
+		optional: true
+	}
+}
+
+// check_tcc_and_libgc_from_v_exe checks whether V's bundled `tcc` compiler is
+// present (V-5); when absent, non-`-prod` builds require `-d use_bundled_libgc`.
+pub fn check_tcc_and_libgc_from_v_exe(v_exe string) Check {
+	if v_exe != '' {
+		v_real := os.real_path(v_exe)
+		v_root := os.dir(v_real)
+		tcc_name := $if windows { 'tcc.exe' } $else { 'tcc' }
+		tcc_bin := os.join_path(v_root, 'thirdparty', 'tcc', tcc_name)
+		if os.is_file(tcc_bin) {
+			return Check{
+				name:     'v_tcc_libgc'
+				ok:       true
+				detail:   'bundled tcc present (${tcc_bin})'
+				optional: true
+			}
+		}
+	}
+	if tcc_path := os.find_abs_path_of_executable('tcc') {
+		return Check{
+			name:     'v_tcc_libgc'
+			ok:       true
+			detail:   'tcc found on PATH (${tcc_path})'
+			optional: true
+		}
+	}
+	return Check{
+		name:     'v_tcc_libgc'
+		ok:       false
+		detail:   'bundled tcc not found; non-`-prod` builds may require `-d use_bundled_libgc` (V-5)'
+		optional: true
+	}
+}
+
 // run_doctor_for_target runs doctor checks tailored to `target` (`''`,
-// `'desktop'`, `'linux'`, `'macos'`, `'windows'`, `'android'`, `'ios'`, or
-// `'ios-sim'`). When targeting mobile (`android`, `ios`, `ios-sim`), desktop
-// GUI checks (`gtk+-3.0`, `webkit2gtk-4.1`, `display`) are marked `optional: true`
-// so headless mobile CI runners pass cleanly.
+// `'desktop'`, `'desktop-only'`, `'linux'`, `'macos'`, `'windows'`,
+// `'android'`, `'ios'`, or `'ios-sim'`). When targeting mobile (`android`,
+// `ios`, `ios-sim`), desktop GUI checks (`gtk+-3.0`, `webkit2gtk-4.1`, `display`)
+// are marked `optional: true` so headless mobile CI runners pass cleanly.
 pub fn run_doctor_for_target(target string) []Check {
 	is_mobile := target in ['android', 'ios', 'ios-sim']
 	mut checks := []Check{}
 	v_ok, v_detail := run_command(['v', 'version'])
+	v_parsed := parse_v_version_output(v_detail)
+	v_matches := v_version_matches_tested(v_parsed)
 	checks << Check{
 		name:   'v_version'
 		ok:     v_ok
-		detail: v_detail
+		detail: if v_ok && v_matches {
+			'${v_detail} (matches tested V ${tested_v_version} ${tested_v_short_commit})'
+		} else if v_ok {
+			'${v_detail} (tested compiler is V ${tested_v_version} ${tested_v_short_commit})'
+		} else {
+			v_detail
+		}
 	}
+	checks << Check{
+		name:     'v_toolchain_match'
+		ok:       v_ok && v_matches
+		detail:   if v_ok && v_matches {
+			'exact match: V ${tested_v_version} ${tested_v_short_commit}'
+		} else if v_ok {
+			'mismatch: found "${v_detail}", tested is V ${tested_v_version} ${tested_v_short_commit} (use --locked in CI to enforce)'
+		} else {
+			'v compiler not available'
+		}
+		optional: true
+	}
+	v_exe := os.find_abs_path_of_executable('v') or { '' }
+	checks << check_tcc_and_libgc_from_v_exe(v_exe)
 	$if linux {
 		gtk_ok, gtk_detail := run_command(['pkg-config', '--modversion', 'gtk+-3.0'])
 		checks << Check{
@@ -230,6 +360,9 @@ pub fn run_doctor_for_target(target string) []Check {
 // tailored to `target` (`'android'`, `'ios'`, `'ios-sim'`, or all when desktop/empty).
 pub fn mobile_doctor_checks_for_target(target string) []Check {
 	mut out := []Check{}
+	if target == 'desktop-only' {
+		return out
+	}
 	want_android := target in ['', 'desktop', 'android']
 	want_ios := target in ['', 'desktop', 'ios', 'ios-sim']
 	if want_android {

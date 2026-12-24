@@ -1,11 +1,17 @@
 module sidecar
 
+import encoding.utf8
 import os
 import sync
 import time
 import vulpi.capabilities
 import vulpi.ipc
 import vulpi.plugins.confinement
+
+$if linux || macos {
+	fn C.signal(sig i32, handler voidptr) voidptr
+	fn C.pipe(pipefd &i32) i32
+}
 
 $if linux {
 	fn C.pthread_sigmask(how i32, set &C.sigset_t, oldset &C.sigset_t) i32
@@ -27,6 +33,7 @@ const helper_c_src = '
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #endif
 
@@ -298,6 +305,121 @@ int main(int argc, char **argv) {
 #endif
 		return 0;
 #endif
+	}
+	if (strcmp(mode, "life4-sig-check") == 0) {
+#ifdef _WIN32
+		return 0;
+#else
+		struct sigaction sa_int, sa_term;
+		sigaction(SIGINT, NULL, &sa_int);
+		sigaction(SIGTERM, NULL, &sa_term);
+		int int_dfl = (sa_int.sa_handler == SIG_DFL) ? 1 : 0;
+		int term_dfl = (sa_term.sa_handler == SIG_DFL) ? 1 : 0;
+		printf("int_dfl=%d term_dfl=%d\\n", int_dfl, term_dfl);
+		fflush(stdout);
+		if (!int_dfl || !term_dfl) {
+			return 71;
+		}
+		if (argc >= 3 && strcmp(argv[2], "once") == 0) {
+			return 0;
+		}
+		for (int i = 0; i < 300; i++) {
+			usleep(50000);
+		}
+		return 0;
+#endif
+	}
+	if (strcmp(mode, "fd-leak-check") == 0 && argc >= 3) {
+#ifdef _WIN32
+		return 0;
+#else
+		int leak_fd = atoi(argv[2]);
+		if (leak_fd < 3) return 72;
+		if (fcntl(leak_fd, F_GETFD) != -1) {
+			return 73;
+		}
+		return 0;
+#endif
+	}
+	if (strcmp(mode, "conf4-uname") == 0) {
+#ifdef __linux__
+		struct utsname u;
+		if (uname(&u) == 0) {
+			return 74;
+		}
+		if (errno != ENOSYS) {
+			return 75;
+		}
+#endif
+		return 0;
+	}
+	if (strcmp(mode, "utf8-split") == 0) {
+		const unsigned char p1[] = { 0x41, 0xE2 }; /* "A" + start of euro */
+		const unsigned char p2[] = { 0x82, 0xAC, 0xF0, 0x9F }; /* rest of euro + start of emoji */
+		const unsigned char p3[] = { 0x98, 0x80, 0xE6 }; /* rest of emoji + start of kanji */
+		const unsigned char p4[] = { 0x97, 0xA5, 0x5A }; /* rest of kanji + "Z" */
+		const unsigned char bad_tail[] = { 0x45, 0xF0, 0x9F }; /* "E" + truncated emoji */
+		fwrite(p1, 1, sizeof(p1), stdout);
+		fflush(stdout);
+#ifdef _WIN32
+		Sleep(15);
+#else
+		usleep(15000);
+#endif
+		fwrite(p2, 1, sizeof(p2), stdout);
+		fflush(stdout);
+#ifdef _WIN32
+		Sleep(15);
+#else
+		usleep(15000);
+#endif
+		fwrite(p3, 1, sizeof(p3), stdout);
+		fflush(stdout);
+#ifdef _WIN32
+		Sleep(15);
+#else
+		usleep(15000);
+#endif
+		fwrite(p4, 1, sizeof(p4), stdout);
+		fflush(stdout);
+		fwrite(bad_tail, 1, sizeof(bad_tail), stderr);
+		fflush(stderr);
+		return 0;
+	}
+	if (strcmp(mode, "arg-len-check") == 0 && argc >= 3) {
+		size_t n = strlen(argv[2]);
+		size_t nl = 0;
+		for (size_t i = 0; i < n; i++) {
+			if (argv[2][i] == 10) nl++;
+		}
+		printf("len=%zu nl=%zu\\n", n, nl);
+		fflush(stdout);
+		return 0;
+	}
+	if (strcmp(mode, "write-loop") == 0 && argc >= 3) {
+		const char *path = argv[2];
+		char blk[2048];
+		memset(blk, 88, sizeof(blk));
+		for (int i = 0; i < 400; i++) {
+			FILE *f = fopen(path, "ab");
+			if (f) {
+				fwrite("W", 1, 1, f);
+				fclose(f);
+			}
+			fwrite(blk, 1, sizeof(blk), stdout);
+			fflush(stdout);
+#ifdef _WIN32
+			Sleep(5);
+#else
+			usleep(5000);
+#endif
+		}
+		return 0;
+	}
+	if (strcmp(mode, "quick-echo") == 0) {
+		printf("QUICK_OK\\n");
+		fflush(stdout);
+		return 0;
 	}
 	return 3;
 }
@@ -1390,7 +1512,15 @@ fn test_conf_4_through_14_sidecar_lifecycle_and_hardening() {
 		assert elapsed_ms < 2000, 'hold-pipes exceeded timeout: ${elapsed_ms}ms'
 		hp_pid := os.read_file(hp_pid_file)!.trim_space().int()
 		if hp_pid > 0 {
-			assert C.kill(i32(hp_pid), 0) != 0
+			mut hp_dead := false
+			for _ in 0 .. 30 {
+				if C.kill(i32(hp_pid), 0) != 0 {
+					hp_dead = true
+					break
+				}
+				time.sleep(10 * time.millisecond)
+			}
+			assert hp_dead, 'hold-pipes grandchild ${hp_pid} survived timeout kill'
 		}
 
 		// CONF-7: Writing to closed stdin returns clean error instead of killing host with SIGPIPE.
@@ -1546,4 +1676,899 @@ fn test_conf_4_through_14_sidecar_lifecycle_and_hardening() {
 			}
 		}
 	}
+}
+
+fn test_life4_resets_sigint_sigterm_to_dfl() {
+	$if linux || macos {
+		base := os.join_path(os.temp_dir(), 'vulpi_sidecar_life4_${os.getpid()}')
+		os.rmdir_all(base) or {}
+		defer { os.rmdir_all(base) or {} }
+		helper := build_sidecar_test_helper(base, 'life4-probe')!
+
+		// Simulate macOS webview shim setting SIGINT and SIGTERM to SIG_IGN process-wide.
+		prev_int := C.signal(i32(C.SIGINT), voidptr(1))
+		prev_term := C.signal(i32(C.SIGTERM), voidptr(1))
+		defer {
+			C.signal(i32(C.SIGINT), prev_int)
+			C.signal(i32(C.SIGTERM), prev_term)
+		}
+
+		// 1. Registry.run resets SIGINT/SIGTERM to SIG_DFL.
+		mut sync_reg := Registry{}
+		sync_reg.register(Command{
+			name:       'life4-once'
+			executable: helper
+			args:       ['life4-sig-check', 'once']
+		})!
+		assert sync_reg.run('life4-once')! == 0
+
+		// 2. SidecarManager.spawn_streaming resets SIGINT/SIGTERM to SIG_DFL so SIGTERM kills the child.
+		mut reg := Registry{}
+		reg.register_profile(SidecarProfile{
+			name:       'life4-wait'
+			executable: helper
+			fixed_args: ['life4-sig-check']
+		})!
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+
+		col := &StreamCollector{}
+		rid := mgr.spawn_streaming('life4-wait', SidecarRunOptions{}, fn [col] (ev SidecarStreamEvent) {
+			if ev.kind == .stdout {
+				mut c := unsafe { col }
+				c.mu.lock()
+				defer { c.mu.unlock() }
+				c.stdout_buf << ev.chunk
+			}
+		})!
+		mut ready := false
+		for _ in 0 .. 100 {
+			col.mu.lock()
+			txt := col.stdout_buf.bytestr()
+			col.mu.unlock()
+			if txt.contains('int_dfl=1 term_dfl=1') {
+				ready = true
+				break
+			}
+			time.sleep(10 * time.millisecond)
+		}
+		assert ready, 'child did not report SIG_DFL for SIGINT/SIGTERM'
+		runs := mgr.active_runs()
+		assert runs.len == 1
+		assert C.kill(i32(runs[0].pid), i32(C.SIGTERM)) == 0
+		res := mgr.wait_run(rid)!
+		assert res.signal == C.SIGTERM
+		assert res.end_reason == .exited
+	}
+}
+
+fn test_sidecar_v4_cloexec_conf1_conf4_conf6() {
+	// CONF-6: Sidecar Seatbelt args support custom_seatbelt_profile + -D KEY=VAL params.
+	$if linux || macos {
+		custom_sb := '(version 1)\n(allow default)\n(deny file-write* (subpath (param "WORK_DIR")))'
+		sb_args := build_sidecar_sandbox_exec_args(confinement.ConfinementPolicy{
+			custom_seatbelt_profile: custom_sb
+			seatbelt_params:         {
+				'WORK_DIR': '/tmp/work'
+				'BIN_DIR':  '/tmp/bin'
+			}
+		}, '/tmp/tool', ['--ok'])
+		assert sb_args == [
+			'/usr/bin/sandbox-exec',
+			'-D',
+			'BIN_DIR=/tmp/bin',
+			'-D',
+			'WORK_DIR=/tmp/work',
+			'-p',
+			custom_sb,
+			'/tmp/tool',
+			'--ok',
+		]
+	}
+
+	$if linux || macos {
+		base := os.join_path(os.temp_dir(), 'vulpi_sidecar_m5_${os.getpid()}')
+		os.rmdir_all(base) or {}
+		defer { os.rmdir_all(base) or {} }
+		helper := build_sidecar_test_helper(base, 'm5-probe')!
+
+		// V-4 + CONF-3: Leaked non-CLOEXEC pipe FD >= 3 must NOT survive execve in child.
+		mut leak_pipe := [2]i32{}
+		assert C.pipe(&leak_pipe[0]) == 0
+		defer {
+			C.close(leak_pipe[0])
+			C.close(leak_pipe[1])
+		}
+		mut reg := Registry{}
+		reg.register_profile(SidecarProfile{
+			name:               'fd-leak'
+			executable:         helper
+			fixed_args:         ['fd-leak-check']
+			allow_dynamic_args: true
+			arg_rules:          [
+				ArgRule{
+					kind:    .regex
+					pattern: r'^[0-9]+$'
+				},
+			]
+			confinement:        confinement.ConfinementPolicy{
+				mandatory:           false
+				close_inherited_fds: true
+			}
+		})!
+		reg.register(Command{
+			name:       'fd-leak-sync'
+			executable: helper
+			args:       ['fd-leak-check', '${leak_pipe[1]}']
+		})!
+		assert reg.run('fd-leak-sync')! == 0
+
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+		fid := mgr.spawn_streaming('fd-leak', SidecarRunOptions{
+			args: ['${leak_pipe[1]}']
+		}, unsafe { nil })!
+		fres := mgr.wait_run(fid)!
+		assert fres.exit_code == 0, 'V-4 leaked FD was inherited by sidecar child (exit=${fres.exit_code})'
+
+		// CONF-1 + CONF-4: Parent-built PathRule + extra_denied_syscalls in SidecarManager.
+		$if linux {
+			caps := confinement.capabilities()
+			if caps.landlock_fs && caps.seccomp_bpf {
+				mgr.register_profile(SidecarProfile{
+					name:                  'conf4-uname'
+					executable:            helper
+					fixed_args:            ['conf4-uname']
+					mandatory_confinement: true
+					confinement:           confinement.ConfinementPolicy{
+						mandatory:             true
+						path_rules:            [
+							confinement.PathRule{
+								path:     '/dev/urandom'
+								rights:   confinement.LandlockRights{
+									read_file: true
+								}
+								required: true
+							},
+						]
+						extra_denied_syscalls: [
+							confinement.SyscallDenyRule{
+								syscall_nr: int(C.SYS_uname)
+								name:       'uname'
+								err_no:     int(C.ENOSYS)
+							},
+						]
+					}
+				})!
+				uid := mgr.spawn_streaming('conf4-uname', SidecarRunOptions{}, unsafe { nil })!
+				ures := mgr.wait_run(uid)!
+				assert ures.exit_code == 0, 'CONF-4 sidecar uname deny failed (exit=${ures.exit_code})'
+			}
+		}
+	}
+}
+
+@[heap]
+struct Conf7Collector {
+mut:
+	mu           &sync.Mutex = sync.new_mutex()
+	stdout_texts []string
+	stderr_texts []string
+	stdout_bytes []u8
+	stderr_bytes []u8
+	term_events  []SidecarStreamEvent
+}
+
+fn test_conf7_end_reasons_and_utf8_boundary_buffering() {
+	// 1. Direct unit tests for Utf8StreamDecoder across 2/3/4-byte split boundaries and EOF flush.
+	mut dec := Utf8StreamDecoder{}
+	// "A€😀日Z" = [0x41, 0xE2,0x82,0xAC, 0xF0,0x9F,0x98,0x80, 0xE6,0x97,0xA5, 0x5A]
+	full_bytes := 'A€😀日Z'.bytes()
+	mut combined := ''
+	for b in full_bytes {
+		part := dec.decode_chunk([b])
+		assert utf8.validate_str(part)
+		combined += part
+	}
+	assert dec.flush() == ''
+	assert combined == 'A€😀日Z'
+
+	// Incomplete trailing bytes flushed as U+FFFD at EOF.
+	mut trunc_dec := Utf8StreamDecoder{}
+	p_a := trunc_dec.decode_chunk([u8(`E`), 0xf0, 0x9f])
+	assert p_a == 'E'
+	assert trunc_dec.flush() == '\ufffd'
+	assert trunc_dec.flush() == ''
+
+	// Invalid bytes + surrogate/overlong emit U+FFFD cleanly without corrupting following valid UTF-8.
+	mut bad_dec := Utf8StreamDecoder{}
+	p_bad := bad_dec.decode_chunk([u8(0xff), 0xed, 0xa0, 0x80, 0xe2, 0x82, 0xac])
+	assert utf8.validate_str(p_bad)
+	assert p_bad.ends_with('€')
+
+	// 2. End-to-end piped sidecar tests for UTF-8 boundary buffering and all 5 SidecarEndReason values.
+	base := os.join_path(os.temp_dir(), 'vulpi_sidecar_conf7_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	defer { os.rmdir_all(base) or {} }
+	helper := build_sidecar_test_helper(base, 'conf7-probe')!
+
+	mut reg := Registry{}
+	reg.register_profile(SidecarProfile{
+		name:       'utf8-split'
+		executable: helper
+		fixed_args: ['utf8-split']
+	})!
+	reg.register_profile(SidecarProfile{
+		name:       'sleeper'
+		executable: helper
+		fixed_args: ['sleep']
+	})!
+	reg.register_profile(SidecarProfile{
+		name:             'flood'
+		executable:       helper
+		fixed_args:       ['flood']
+		max_output_bytes: 512
+	})!
+
+	mut mgr := new_sidecar_manager(reg)
+	defer { mgr.shutdown() }
+
+	// a) .exited + split UTF-8 across stdout/stderr pipe reads
+	ucol := &Conf7Collector{}
+	uid := mgr.spawn_streaming('utf8-split', SidecarRunOptions{}, fn [ucol] (ev SidecarStreamEvent) {
+		mut c := unsafe { ucol }
+		c.mu.lock()
+		defer { c.mu.unlock() }
+		match ev.kind {
+			.stdout {
+				assert utf8.validate_str(ev.text)
+				c.stdout_texts << ev.text
+				c.stdout_bytes << ev.chunk
+			}
+			.stderr {
+				assert utf8.validate_str(ev.text)
+				c.stderr_texts << ev.text
+				c.stderr_bytes << ev.chunk
+			}
+			.exit, .error {
+				c.term_events << ev
+			}
+		}
+	})!
+	ures := mgr.wait_run(uid)!
+	assert ures.end_reason == .exited
+	assert ures.exit_code == 0
+	assert ucol.stdout_texts.join('') == 'A€😀日Z'
+	assert ucol.stdout_bytes == 'A€😀日Z'.bytes()
+	assert ucol.stderr_texts.join('') == 'E\ufffd'
+	assert ucol.stderr_bytes == [u8(0x45), 0xf0, 0x9f]
+	assert ucol.term_events.len == 1
+	assert ucol.term_events[0].kind == .exit
+	assert ucol.term_events[0].end_reason == .exited
+
+	// b) .timed_out
+	tcol := &Conf7Collector{}
+	tid := mgr.spawn_streaming('sleeper', SidecarRunOptions{
+		timeout_ms: 80
+	}, fn [tcol] (ev SidecarStreamEvent) {
+		if ev.kind == .exit || ev.kind == .error {
+			mut c := unsafe { tcol }
+			c.mu.lock()
+			defer { c.mu.unlock() }
+			c.term_events << ev
+		}
+	})!
+	tres := mgr.wait_run(tid)!
+	assert tres.timed_out
+	assert tres.end_reason == .timed_out
+	assert tcol.term_events.len == 1
+	assert tcol.term_events[0].kind == .error
+	assert tcol.term_events[0].end_reason == .timed_out
+
+	// c) .output_exceeded
+	ocol := &Conf7Collector{}
+	oid := mgr.spawn_streaming('flood', SidecarRunOptions{}, fn [ocol] (ev SidecarStreamEvent) {
+		if ev.kind == .exit || ev.kind == .error {
+			mut c := unsafe { ocol }
+			c.mu.lock()
+			defer { c.mu.unlock() }
+			c.term_events << ev
+		}
+	})!
+	ores := mgr.wait_run(oid)!
+	assert ores.output_exceeded
+	assert ores.end_reason == .output_exceeded
+	assert ocol.term_events.len == 1
+	assert ocol.term_events[0].kind == .error
+	assert ocol.term_events[0].end_reason == .output_exceeded
+
+	// d) .cancelled
+	ccol := &Conf7Collector{}
+	cid := mgr.spawn_streaming('sleeper', SidecarRunOptions{}, fn [ccol] (ev SidecarStreamEvent) {
+		if ev.kind == .exit || ev.kind == .error {
+			mut c := unsafe { ccol }
+			c.mu.lock()
+			defer { c.mu.unlock() }
+			c.term_events << ev
+		}
+	})!
+	time.sleep(30 * time.millisecond)
+	assert mgr.cancel_run(cid)
+	cres := mgr.wait_run(cid)!
+	assert cres.cancelled
+	assert cres.end_reason == .cancelled
+	assert ccol.term_events.len == 1
+	assert ccol.term_events[0].kind == .error
+	assert ccol.term_events[0].end_reason == .cancelled
+
+	// e) .spawn_failed (trigger pre_exec_fn or missing mandatory rule)
+	scol := &Conf7Collector{}
+	mut spawn_err := false
+	mgr.spawn_streaming('sleeper', SidecarRunOptions{
+		working_dir:          ''
+		confinement_override: confinement.ConfinementPolicy{
+			mandatory:  true
+			path_rules: [
+				confinement.PathRule{
+					path:     os.join_path(base, 'does_not_exist_spawn_fail')
+					rights:   confinement.LandlockRights{
+						read_file: true
+					}
+					required: true
+				},
+			]
+		}
+	}, fn [scol] (ev SidecarStreamEvent) {
+		if ev.kind == .exit || ev.kind == .error {
+			mut c := unsafe { scol }
+			c.mu.lock()
+			defer { c.mu.unlock() }
+			c.term_events << ev
+		}
+	}) or { spawn_err = true }
+	$if linux {
+		if confinement.capabilities().landlock_fs {
+			assert spawn_err
+			assert scol.term_events.len == 1
+			assert scol.term_events[0].kind == .error
+			assert scol.term_events[0].end_reason == .spawn_failed
+		}
+	}
+}
+
+fn test_issue_255_configurable_argument_limits() {
+	base := os.join_path(os.temp_dir(), 'vulpi_sidecar_255_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	defer { os.rmdir_all(base) or {} }
+	helper := build_sidecar_test_helper(base, 'arglimits')!
+
+	// 1. Defaults are unchanged (128 args, 8192 bytes, newlines rejected by default).
+	assert max_sidecar_args == 128
+	assert max_sidecar_arg_len == 8192
+	default_prof := SidecarProfile{
+		name:               'def'
+		executable:         helper
+		allow_dynamic_args: true
+		arg_rules:          [
+			ArgRule{
+				kind:       .regex
+				pattern:    r'^[A-Za-z0-9_\s]+$'
+				repeatable: true
+				max_repeat: 200
+			},
+		]
+	}
+	mut too_long_def := false
+	validate_dynamic_args(default_prof, ['a'.repeat(8193)], ArgValidationOptions{}) or {
+		too_long_def = true
+	}
+	assert too_long_def
+	mut nl_denied_def := false
+	validate_dynamic_args(default_prof, ['line1\nline2'], ArgValidationOptions{}) or {
+		nl_denied_def = true
+	}
+	assert nl_denied_def
+	mut too_many_def := false
+	validate_dynamic_args(default_prof, []string{len: 129, init: 'x'}, ArgValidationOptions{}) or {
+		too_many_def = true
+	}
+	assert too_many_def
+
+	// 2. Bounds validation on register_profile.
+	mut reg := Registry{}
+	mut bad_max_args := false
+	reg.register_profile(SidecarProfile{
+		name:       'bad-args'
+		executable: helper
+		max_args:   hard_max_sidecar_args + 1
+	}) or { bad_max_args = true }
+	assert bad_max_args
+	mut bad_max_len := false
+	reg.register_profile(SidecarProfile{
+		name:        'bad-len'
+		executable:  helper
+		max_arg_len: hard_max_sidecar_arg_len + 1
+	}) or { bad_max_len = true }
+	assert bad_max_len
+
+	// 3. Profile allowing a 64 KiB multi-line argument (and >128 args), still forbidding NUL.
+	reg.register_profile(SidecarProfile{
+		name:               'filter-graph'
+		executable:         helper
+		fixed_args:         ['arg-len-check']
+		allow_dynamic_args: true
+		max_args:           256
+		max_arg_len:        65536
+		arg_rules:          [
+			ArgRule{
+				kind:           .regex
+				pattern:        r'^[A-Za-z0-9_=:;\[\]\s]+$'
+				allow_newlines: true
+				required:       true
+			},
+		]
+	})!
+	prof := reg.profile('filter-graph')!
+	mut lines := []string{cap: 1024}
+	for i in 0 .. 1024 {
+		lines << 'filter_${i:04d}=scale=1920:1080;overlay=0:0;pad=1920:1080:0:0:black'
+	}
+	big_graph := lines.join('\n')
+	assert big_graph.len > 60_000 && big_graph.len <= 65536
+
+	// NUL remains strictly forbidden even when allow_newlines is true.
+	mut nul_denied := false
+	validate_dynamic_args(prof, ['ok\n\0bad'], ArgValidationOptions{}) or { nul_denied = true }
+	assert nul_denied
+
+	// Validated 64 KiB multi-line argument succeeds end-to-end (POSIX where argv limit > 64 KiB).
+	validated := validate_dynamic_args(prof, [big_graph], ArgValidationOptions{})!
+	assert validated.len == 2 && validated[1] == big_graph
+
+	$if !windows {
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+		col := &StreamCollector{}
+		rid := mgr.spawn_streaming('filter-graph', SidecarRunOptions{
+			args: [big_graph]
+		}, fn [col] (ev SidecarStreamEvent) {
+			if ev.kind == .stdout {
+				mut c := unsafe { col }
+				c.mu.lock()
+				defer { c.mu.unlock() }
+				c.stdout_buf << ev.chunk
+			}
+		})!
+		res := mgr.wait_run(rid)!
+		assert res.exit_code == 0
+		out_txt := col.stdout_buf.bytestr().trim_space()
+		assert out_txt == 'len=${big_graph.len} nl=1023', 'unexpected child output: ${out_txt}'
+	}
+
+	// 4. Exceeding the Windows CreateProcessW command-line limit gives a clear error.
+	_ = validate_windows_command_line('C:\\app\\ffmpeg.exe', ['-version'])!
+	mut win_limit_err := ''
+	validate_windows_command_line('C:\\app\\ffmpeg.exe', [big_graph]) or {
+		win_limit_err = err.msg()
+	}
+	assert win_limit_err.contains('CreateProcessW') && win_limit_err.contains('32766'), 'expected clear Windows command-line error, got: ${win_limit_err}'
+}
+
+@[heap]
+struct PostTermWatcher {
+mut:
+	mu          &sync.Mutex = sync.new_mutex()
+	term_seen   bool
+	post_events int
+	work_dir    string
+	delete_ok   bool
+	target_file string
+}
+
+fn test_issue_256_lifecycle_races_end_events_reaping_run_ids_pipes_pdeathsig() {
+	base := os.join_path(os.temp_dir(), 'vulpi_sidecar_256_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	defer { os.rmdir_all(base) or {} }
+	os.mkdir_all(base)!
+	helper := build_sidecar_test_helper(base, 'race-probe')!
+
+	mut reg := Registry{}
+	reg.register_profile(SidecarProfile{
+		name:               'write-loop'
+		executable:         helper
+		fixed_args:         ['write-loop']
+		allow_dynamic_args: true
+		arg_rules:          [
+			ArgRule{
+				kind:              .path_arg
+				allow_nonexistent: true
+				required:          true
+			},
+		]
+	})!
+	reg.register_profile(SidecarProfile{
+		name:       'sleeper'
+		executable: helper
+		fixed_args: ['sleep']
+	})!
+	reg.register_profile(SidecarProfile{
+		name:       'quick'
+		executable: helper
+		fixed_args: ['quick-echo']
+	})!
+	reg.register_profile(SidecarProfile{
+		name:               'bg-exit'
+		executable:         helper
+		fixed_args:         ['spawn-bg-exit']
+		allow_dynamic_args: true
+		arg_rules:          [
+			ArgRule{
+				kind:              .path_arg
+				allow_nonexistent: true
+				required:          true
+			},
+		]
+	})!
+
+	// 1. No output events or file writes from child after terminal event (output_exceeded & timed_out).
+	{
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+
+		// 1a) output_exceeded: delete working folder immediately inside terminal event callback.
+		out_dir := os.join_path(base, 'out_cap_work')
+		os.mkdir_all(out_dir)!
+		out_file := os.join_path(out_dir, 'writes.log')
+		w1 := &PostTermWatcher{
+			work_dir:    out_dir
+			target_file: out_file
+		}
+		rid1 := mgr.spawn_streaming('write-loop', SidecarRunOptions{
+			args:             [out_file]
+			max_output_bytes: 2048
+		}, fn [w1] (ev SidecarStreamEvent) {
+			mut w := unsafe { w1 }
+			w.mu.lock()
+			defer { w.mu.unlock() }
+			if w.term_seen {
+				w.post_events++
+				return
+			}
+			if ev.kind == .exit || ev.kind == .error {
+				w.term_seen = true
+				os.rmdir_all(w.work_dir) or {}
+				w.delete_ok = !os.exists(w.work_dir)
+			}
+		})!
+		res1 := mgr.wait_run(rid1)!
+		assert res1.output_exceeded
+		time.sleep(80 * time.millisecond)
+		w1.mu.lock()
+		assert w1.term_seen
+		assert w1.post_events == 0, 'received ${w1.post_events} events after terminal output_exceeded'
+		assert w1.delete_ok
+		w1.mu.unlock()
+		assert !os.exists(out_file), 'child wrote file after output_exceeded terminal event'
+
+		// 1b) timed_out: delete working folder immediately inside terminal event callback.
+		to_dir := os.join_path(base, 'timeout_work')
+		os.mkdir_all(to_dir)!
+		to_file := os.join_path(to_dir, 'writes.log')
+		w2 := &PostTermWatcher{
+			work_dir:    to_dir
+			target_file: to_file
+		}
+		rid2 := mgr.spawn_streaming('write-loop', SidecarRunOptions{
+			args:       [to_file]
+			timeout_ms: 80
+		}, fn [w2] (ev SidecarStreamEvent) {
+			mut w := unsafe { w2 }
+			w.mu.lock()
+			defer { w.mu.unlock() }
+			if w.term_seen {
+				w.post_events++
+				return
+			}
+			if ev.kind == .exit || ev.kind == .error {
+				w.term_seen = true
+				os.rmdir_all(w.work_dir) or {}
+				w.delete_ok = !os.exists(w.work_dir)
+			}
+		})!
+		res2 := mgr.wait_run(rid2)!
+		assert res2.timed_out
+		time.sleep(80 * time.millisecond)
+		w2.mu.lock()
+		assert w2.term_seen
+		assert w2.post_events == 0, 'received ${w2.post_events} events after terminal timed_out'
+		assert w2.delete_ok
+		w2.mu.unlock()
+		assert !os.exists(to_file), 'child wrote file after timed_out terminal event'
+	}
+
+	// 2. Prove the process group is signaled BEFORE the child PID is reaped (POSIX).
+	$if linux || macos {
+		gc_pid_file := os.join_path(base, 'pre_reap_gc.pid')
+		child := platform_spawn_confined(SpawnProcessConfig{
+			executable:  helper
+			args:        ['spawn-bg-exit', gc_pid_file]
+			confinement: confinement.ConfinementPolicy{
+				mandatory:             false
+				isolate_process_group: true
+			}
+		})!
+		mut run := &ActiveRun{
+			run_id: 'pre-reap-probe'
+			child:  child
+		}
+		// waitid(P_PID, pid, WEXITED|WNOWAIT) returns when child exits WITHOUT reaping it.
+		platform_wait_child_nowait(&run.child)!
+		// Child is still an un-reaped zombie so its PID/PGID cannot be recycled yet.
+		assert C.kill(i32(run.child.pid), 0) == 0, 'child PID was already reaped before group signal'
+		gc_pid := os.read_file(gc_pid_file)!.trim_space().int()
+		assert gc_pid > 0
+		assert C.kill(i32(gc_pid), 0) == 0, 'grandchild should still be alive before group signal'
+		// reap_run_child signals the process group BEFORE calling waitpid().
+		outcome := reap_run_child(mut run, true)
+		assert outcome.exit_code == 0
+		assert run.reaped
+		// After reaping, child PID is gone and grandchild is dead; further terminate_run_tree is a no-op.
+		assert C.kill(i32(run.child.pid), 0) != 0
+		mut gc_dead := false
+		for _ in 0 .. 40 {
+			if C.kill(i32(gc_pid), 0) != 0 {
+				gc_dead = true
+				break
+			}
+			time.sleep(10 * time.millisecond)
+		}
+		assert gc_dead, 'grandchild survived pre-reap group kill'
+		terminate_run_tree(mut run)
+		platform_release_child(mut run.child)
+	}
+
+	// 3. 100 concurrent starts with one run_id yield exactly one run.
+	{
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+		results := chan bool{cap: 100}
+		for _ in 0 .. 100 {
+			spawn fn (mut m SidecarManager, out chan bool) {
+				if _ := m.spawn_streaming('sleeper', SidecarRunOptions{
+					run_id: 'shared-id'
+				}, unsafe { nil })
+				{
+					out <- true
+				} else {
+					out <- false
+				}
+			}(mut mgr, results)
+		}
+		mut succeeded := 0
+		for _ in 0 .. 100 {
+			if <-results {
+				succeeded++
+			}
+		}
+		assert succeeded == 1, 'expected exactly 1 run from 100 concurrent starts, got ${succeeded}'
+		assert mgr.active_runs().len == 1
+		assert mgr.cancel_run('shared-id')
+		_ = mgr.wait_run('shared-id')!
+	}
+
+	// 4. Starts are refused once shutdown has begun.
+	{
+		mut mgr := new_sidecar_manager(reg)
+		mgr.shutdown()
+		mut refused := false
+		mgr.spawn_streaming('quick', SidecarRunOptions{}, unsafe { nil }) or { refused = true }
+		assert refused
+	}
+
+	// 5. Parallel spawns do not leak pipes or delay each other's EOF.
+	{
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+		t0 := time.now()
+		mut long_ids := []string{}
+		for i in 0 .. 4 {
+			long_ids << mgr.spawn_streaming('sleeper', SidecarRunOptions{
+				run_id: 'long-${i}'
+			}, unsafe { nil })!
+		}
+		quick_done := chan i64{cap: 16}
+		for i in 0 .. 16 {
+			spawn fn (mut m SidecarManager, idx int, done chan i64) {
+				st := time.now()
+				rid := m.spawn_streaming('quick', SidecarRunOptions{
+					run_id: 'quick-${idx}'
+				}, unsafe { nil }) or {
+					done <- -1
+					return
+				}
+				res := m.wait_run(rid) or {
+					done <- -1
+					return
+				}
+				if res.exit_code != 0 {
+					done <- -1
+					return
+				}
+				done <- (time.now() - st).milliseconds()
+			}(mut mgr, i, quick_done)
+		}
+		for _ in 0 .. 16 {
+			ms := <-quick_done
+			assert ms >= 0 && ms < 3000, 'parallel quick spawn delayed or failed: ${ms}ms'
+		}
+		assert (time.now() - t0).milliseconds() < 5000
+		for lid in long_ids {
+			mgr.cancel_run(lid)
+			_ = mgr.wait_run(lid) or { SidecarExitResult{} }
+		}
+	}
+
+	// 6. A sidecar started with kill_on_parent_exit from a finished worker thread keeps running on Linux.
+	$if linux {
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+		started_ch := chan string{cap: 1}
+		spawn fn (mut m SidecarManager, out chan string) {
+			rid := m.spawn_streaming('sleeper', SidecarRunOptions{
+				run_id:              'pdeath-worker'
+				kill_on_parent_exit: true
+			}, unsafe { nil }) or {
+				out <- ''
+				return
+			}
+			out <- rid
+			// Worker thread exits immediately right here!
+		}(mut mgr, started_ch)
+		rid := <-started_ch
+		assert rid == 'pdeath-worker'
+		// Wait long enough for the spawning worker thread to have fully exited.
+		time.sleep(150 * time.millisecond)
+		runs := mgr.active_runs()
+		assert runs.len == 1 && runs[0].run_id == 'pdeath-worker', 'sidecar died when spawning worker thread exited'
+		assert C.kill(i32(runs[0].pid), 0) == 0, 'sidecar PID died when spawning worker thread exited'
+		assert mgr.cancel_run(rid)
+		res := mgr.wait_run(rid)!
+		assert res.cancelled
+	}
+	$if macos {
+		mut mgr := new_sidecar_manager(reg)
+		defer { mgr.shutdown() }
+		mut macos_rejected := false
+		mgr.spawn_streaming('quick', SidecarRunOptions{
+			kill_on_parent_exit: true
+		}, unsafe { nil }) or { macos_rejected = true }
+		assert macos_rejected
+	}
+}
+
+// test_sidecar_bounded_nonblocking_stdin_writes verifies #257 on POSIX and Windows:
+// FIFO order + graceful EOF on close_stdin, bounded queue limit (StdinQueueFullError),
+// write_stdin_with_timeout (StdinWriteTimeoutError), close_stdin_immediate, cancel_run,
+// and non-blocking concurrent commands while a child never reads stdin.
+fn test_sidecar_bounded_nonblocking_stdin_writes() ! {
+	base := os.join_path(os.temp_dir(), 'vulpi_sidecar_stdin_257_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	defer { os.rmdir_all(base) or {} }
+	helper := build_sidecar_test_helper(base, 'stdin-257-helper')!
+
+	mut reg := Registry{}
+	reg.register_profile(SidecarProfile{
+		name:       'echo'
+		executable: helper
+		fixed_args: ['echo-stdin']
+	})!
+	reg.register_profile(SidecarProfile{
+		name:       'sleeper'
+		executable: helper
+		fixed_args: ['sleep']
+	})!
+	mut mgr := new_sidecar_manager(reg)
+	defer { mgr.shutdown() }
+
+	// 1. Order and EOF are preserved across queued chunks + graceful close_stdin.
+	echo_col := &StreamCollector{}
+	echo_id := mgr.spawn_streaming('echo', SidecarRunOptions{
+		max_stdin_queue_bytes: 65536
+	}, fn [echo_col] (ev SidecarStreamEvent) {
+		if ev.kind == .stdout {
+			mut c := unsafe { echo_col }
+			c.mu.lock()
+			defer { c.mu.unlock() }
+			c.stdout_buf << ev.chunk
+		}
+	})!
+	mut expected := ''
+	for i in 0 .. 12 {
+		piece := 'chunk-${i:02d}|'
+		expected += piece
+		assert mgr.write_stdin(echo_id, piece.bytes())! == piece.len
+	}
+	mgr.close_stdin(echo_id)!
+	// Writes after close_stdin are rejected immediately.
+	mut after_close_err := false
+	mgr.write_stdin(echo_id, 'late'.bytes()) or { after_close_err = true }
+	assert after_close_err
+
+	echo_res := mgr.wait_run(echo_id)!
+	assert echo_res.exit_code == 0
+	assert echo_col.stdout_buf.bytestr() == 'OUT:' + expected
+
+	// 2. Child that never reads stdin hits StdinQueueFullError without blocking,
+	//    timeout fails with StdinWriteTimeoutError, unrelated commands still run,
+	//    and close_stdin_immediate + cancel_run complete promptly.
+	stalled_id := mgr.spawn_streaming('sleeper', SidecarRunOptions{
+		max_stdin_queue_bytes: 32768
+	}, unsafe { nil })!
+
+	// Fill OS pipe buffer + 32 KiB per-run queue until StdinQueueFullError triggers.
+	chunk_16k := []u8{len: 16384, init: u8(`X`)}
+	mut hit_queue_full := false
+	t_fill := time.now()
+	for _ in 0 .. 128 {
+		mgr.write_stdin(stalled_id, chunk_16k) or {
+			if err is StdinQueueFullError {
+				hit_queue_full = true
+				break
+			}
+			assert false, 'unexpected stdin write error: ${err.msg()}'
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	assert hit_queue_full, 'expected StdinQueueFullError when child never reads stdin'
+	assert (time.now() - t_fill).milliseconds() < 3000
+
+	// write_stdin_with_timeout returns StdinWriteTimeoutError after deadline.
+	t_to := time.now()
+	mut hit_timeout := false
+	mgr.write_stdin_with_timeout(stalled_id, chunk_16k, 75) or {
+		if err is StdinWriteTimeoutError {
+			hit_timeout = true
+		}
+	}
+	to_ms := (time.now() - t_to).milliseconds()
+	assert hit_timeout, 'expected StdinWriteTimeoutError on full queue'
+	assert to_ms >= 50 && to_ms < 2000, 'unexpected timeout elapsed: ${to_ms}ms'
+
+	// Unrelated sidecar command executes cleanly while stalled_id has a full stdin queue.
+	other_col := &StreamCollector{}
+	other_id := mgr.spawn_streaming('echo', SidecarRunOptions{}, fn [other_col] (ev SidecarStreamEvent) {
+		if ev.kind == .stdout {
+			mut c := unsafe { other_col }
+			c.mu.lock()
+			defer { c.mu.unlock() }
+			c.stdout_buf << ev.chunk
+		}
+	})!
+	assert mgr.write_stdin(other_id, 'unrelated-ok'.bytes())! == 12
+	mgr.close_stdin(other_id)!
+	other_res := mgr.wait_run(other_id)!
+	assert other_res.exit_code == 0
+	assert other_col.stdout_buf.bytestr() == 'OUT:unrelated-ok'
+
+	// close_stdin_immediate does not block even while writer is stalled on pipe.
+	t_imm := time.now()
+	mgr.close_stdin_immediate(stalled_id)!
+	assert (time.now() - t_imm).milliseconds() < 500
+	assert mgr.cancel_run(stalled_id)
+	stalled_res := mgr.wait_run(stalled_id)!
+	assert stalled_res.cancelled
+
+	// 3. cancel_run cancels a second stalled run with a full queue promptly.
+	stalled2 := mgr.spawn_streaming('sleeper', SidecarRunOptions{
+		max_stdin_queue_bytes: 32768
+	}, unsafe { nil })!
+	for _ in 0 .. 128 {
+		mgr.write_stdin(stalled2, chunk_16k) or { break }
+		time.sleep(2 * time.millisecond)
+	}
+	t_can := time.now()
+	assert mgr.cancel_run(stalled2)
+	assert (time.now() - t_can).milliseconds() < 500
+	stalled2_res := mgr.wait_run(stalled2)!
+	assert stalled2_res.cancelled
 }

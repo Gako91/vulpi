@@ -7,7 +7,14 @@ import x.json2
 // notification_activated_event is the bridge event emitted when a user activates a notification.
 pub const notification_activated_event = 'notification:activated'
 
-$if linux || darwin || windows {
+// notification_closed_event is the bridge event emitted when a desktop notification closes (`DESK-2`).
+pub const notification_closed_event = 'notification:closed'
+
+// notification_state_event is the bridge event emitted once an asynchronous
+// notification reaches its final OS delivery state (`submitted` or `failed`).
+pub const notification_state_event = 'notification:state'
+
+$if linux || darwin || windows || android || ios {
 	fn C.vulpi_notification_set_click_actions(actions_csv &char)
 }
 
@@ -40,17 +47,50 @@ pub:
 	action string
 	// activation_token is the Linux/Wayland `xdg-activation` token when supplied.
 	activation_token string
+	// already_focused is true when the native notification handler already
+	// focused or activated the target window (for example via Wayland
+	// `xdg-activation`), so runtime callers must not issue a second focus call.
+	already_focused bool
 }
 
 // NotificationActivatedCallback receives desktop notification click/activation events.
 pub type NotificationActivatedCallback = fn (ev NotificationActivatedEvent)
 
+// NotificationClosedEvent describes a desktop notification close event (`DESK-2`).
+pub struct NotificationClosedEvent {
+pub:
+	// id is the notification identifier (`NotificationOptions.id` or native ID).
+	id string
+	// reason is the D-Bus close reason (1=expired, 2=dismissed, 3=closed, 4=undefined).
+	reason u32
+}
+
+// NotificationClosedCallback receives desktop notification close events.
+pub type NotificationClosedCallback = fn (ev NotificationClosedEvent)
+
+// NotificationStateEvent reports the final asynchronous delivery outcome
+// (`submitted` or `failed`) for a notification submission.
+pub struct NotificationStateEvent {
+pub:
+	// id is the resolved notification identifier.
+	id string
+	// state is `'submitted'` or `'failed'`.
+	state string
+	// error_message contains the native failure reason when `state == 'failed'`.
+	error_message string
+}
+
+// NotificationStateCallback receives final notification delivery state updates.
+pub type NotificationStateCallback = fn (ev NotificationStateEvent)
+
 @[heap]
 struct NotificationHub {
 mut:
-	mu        &sync.Mutex = sync.new_mutex()
-	callbacks []NotificationActivatedCallback
-	next_id   u64 = 1
+	mu               &sync.Mutex = sync.new_mutex()
+	callbacks        []NotificationActivatedCallback
+	closed_callbacks []NotificationClosedCallback
+	state_callbacks  []NotificationStateCallback
+	next_id          u64 = 1
 }
 
 const g_notif_hub = &NotificationHub{
@@ -102,18 +142,43 @@ pub fn on_notification_activated(cb NotificationActivatedCallback) {
 	hub.callbacks << cb
 }
 
-// clear_notification_callbacks removes all registered activation callbacks.
+// on_notification_closed registers a callback invoked when a notification closes (`DESK-2`).
+pub fn on_notification_closed(cb NotificationClosedCallback) {
+	if cb == unsafe { nil } {
+		return
+	}
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	defer { hub.mu.unlock() }
+	hub.closed_callbacks << cb
+}
+
+// on_notification_state registers a callback invoked once per notification when
+// its asynchronous OS submission reaches a final state (`submitted` or `failed`).
+pub fn on_notification_state(cb NotificationStateCallback) {
+	if cb == unsafe { nil } {
+		return
+	}
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	defer { hub.mu.unlock() }
+	hub.state_callbacks << cb
+}
+
+// clear_notification_callbacks removes all registered activation, close, and state callbacks.
 pub fn clear_notification_callbacks() {
 	mut hub := g_notif_hub
 	hub.mu.lock()
 	defer { hub.mu.unlock() }
 	hub.callbacks.clear()
+	hub.closed_callbacks.clear()
+	hub.state_callbacks.clear()
 }
 
 // set_notification_focus_window registers the native window handle raised on
 // notification activation (used on Wayland with `xdg-activation` startup IDs).
 pub fn set_notification_focus_window(window_handle voidptr) {
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android || ios {
 		native_notification_set_focus_window(window_handle)
 	}
 }
@@ -125,13 +190,13 @@ pub fn set_notification_app_name(name string) {
 	if trimmed.contains('\x00') || trimmed.len > 127 {
 		return
 	}
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android || ios {
 		native_notification_set_app_name(if trimmed != '' { trimmed } else { 'Vulpi' })
 	}
 }
 
 fn notification_app_name() string {
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android || ios {
 		return native_notification_get_app_name()
 	} $else {
 		return 'Vulpi'
@@ -143,10 +208,44 @@ pub fn bridge_notification_activated_script(ev NotificationActivatedEvent) strin
 	return bridge_emit_script(notification_activated_event, json2.encode(ev))
 }
 
+// bridge_notification_closed_script builds a `window.__vulpi__.emit` call for `ev` (`DESK-2`).
+pub fn bridge_notification_closed_script(ev NotificationClosedEvent) string {
+	return bridge_emit_script(notification_closed_event, json2.encode(ev))
+}
+
+// bridge_notification_state_script builds a `window.__vulpi__.emit` call for `ev`.
+pub fn bridge_notification_state_script(ev NotificationStateEvent) string {
+	return bridge_emit_script(notification_state_event, json2.encode(ev))
+}
+
 fn dispatch_notification_activated(ev NotificationActivatedEvent) {
 	mut hub := g_notif_hub
 	hub.mu.lock()
 	cbs := hub.callbacks.clone()
+	hub.mu.unlock()
+	for cb in cbs {
+		if cb != unsafe { nil } {
+			cb(ev)
+		}
+	}
+}
+
+fn dispatch_notification_closed(ev NotificationClosedEvent) {
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	cbs := hub.closed_callbacks.clone()
+	hub.mu.unlock()
+	for cb in cbs {
+		if cb != unsafe { nil } {
+			cb(ev)
+		}
+	}
+}
+
+fn dispatch_notification_state(ev NotificationStateEvent) {
+	mut hub := g_notif_hub
+	hub.mu.lock()
+	cbs := hub.state_callbacks.clone()
 	hub.mu.unlock()
 	for cb in cbs {
 		if cb != unsafe { nil } {
@@ -233,13 +332,14 @@ fn encode_click_actions_csv(actions []string) string {
 	return filtered.join(',')
 }
 
-// show_notification submits a plain-text notification to the desktop.
-// On Linux and macOS it submits asynchronously without blocking the UI loop.
+// show_notification submits a plain-text local notification to the OS.
+// On Linux, macOS, and iOS it submits asynchronously without blocking the UI loop.
+// On Android it creates a notification channel and checks/requests POST_NOTIFICATIONS on API 33+.
 // No page permission is granted by this host API.
 pub fn show_notification(opts NotificationOptions) !NotificationTicket {
 	opts.validate()!
 	norm := opts.normalized()
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android || ios {
 		actions_csv := encode_click_actions_csv(norm.click_actions)
 		C.vulpi_notification_set_click_actions(actions_csv.str)
 		return native_notification_show(norm)
@@ -258,7 +358,7 @@ pub fn (ticket NotificationTicket) state() !NotificationState {
 			message: 'webview: notification ticket is closed'
 		}
 	}
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android || ios {
 		return native_notification_state(ticket.handle)
 	} $else {
 		return UnsupportedError{
@@ -267,14 +367,27 @@ pub fn (ticket NotificationTicket) state() !NotificationState {
 	}
 }
 
+// error_message returns the native submission failure reason if `state()` is
+// `.failed`, or `''` otherwise (`DESK-2`).
+pub fn (ticket NotificationTicket) error_message() string {
+	if ticket.handle == unsafe { nil } {
+		return ''
+	}
+	$if linux || darwin || windows || android || ios {
+		return native_notification_error(ticket.handle)
+	} $else {
+		return ''
+	}
+}
+
 // close releases the ticket. Idempotent. Closing does not retract a
-// previously submitted Linux or macOS notification. Windows removes the
-// temporary notification icon and may dismiss its balloon.
+// previously submitted Linux, macOS, Android, or iOS notification. Windows removes
+// the temporary notification icon and may dismiss its balloon.
 pub fn (mut ticket NotificationTicket) close() {
 	if ticket.handle == unsafe { nil } {
 		return
 	}
-	$if linux || darwin || windows {
+	$if linux || darwin || windows || android || ios {
 		native_notification_close(ticket.handle)
 	}
 	ticket.handle = unsafe { nil }

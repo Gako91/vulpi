@@ -110,11 +110,19 @@ pub fn (mut r Registry) register_profile(profile SidecarProfile) ! {
 		clean_payload_dir = check_payload_config(profile, real_exe)!
 		verify_payload(profile, clean_payload_dir)!
 	}
-	if profile.fixed_args.len > max_sidecar_args {
+	if profile.max_args < 0 || profile.max_args > hard_max_sidecar_args {
+		return error('sidecar: max_args must be between 0 and ${hard_max_sidecar_args}')
+	}
+	if profile.max_arg_len < 0 || profile.max_arg_len > hard_max_sidecar_arg_len {
+		return error('sidecar: max_arg_len must be between 0 and ${hard_max_sidecar_arg_len}')
+	}
+	limit_args := effective_max_args(profile)
+	limit_arg_len := effective_max_arg_len(profile)
+	if profile.fixed_args.len > limit_args {
 		return error('sidecar: too many arguments')
 	}
 	for arg in profile.fixed_args {
-		if arg.contains('\0') || arg.len > max_sidecar_arg_len {
+		if arg.contains('\0') || arg.len > limit_arg_len {
 			return error('sidecar: invalid argument')
 		}
 	}
@@ -236,16 +244,20 @@ pub fn (r Registry) clone() Registry {
 // A nonzero process exit code is returned as data, not a launch error.
 pub fn (r Registry) run(name string) !int {
 	cmd := r.commands[name] or { return error('sidecar: command not registered') }
-	mut proc := os.new_process(cmd.executable)
-	defer { proc.close() }
-	proc.set_args(cmd.args.clone())
-	proc.run()
-	if proc.err != '' || proc.pid <= 0 {
-		return error('sidecar: process launch failed')
+	$if linux || macos {
+		return platform_run_inherit_nix(cmd.executable, cmd.args)
+	} $else {
+		mut proc := os.new_process(cmd.executable)
+		defer { proc.close() }
+		proc.set_args(cmd.args.clone())
+		proc.run()
+		if proc.err != '' || proc.pid <= 0 {
+			return error('sidecar: process launch failed')
+		}
+		proc.wait()
+		if proc.err != '' {
+			return error('sidecar: process wait failed')
+		}
+		return proc.code
 	}
-	proc.wait()
-	if proc.err != '' {
-		return error('sidecar: process wait failed')
-	}
-	return proc.code
 }

@@ -12,6 +12,19 @@ import encoding.xml
 import os
 import semver
 
+// DmgFileEntry declares an additional file or folder staged into a macOS DMG image.
+pub struct DmgFileEntry {
+pub:
+	// src is the relative source file or directory path inside the project.
+	src string
+	// dst is the optional relative destination path inside the DMG root.
+	dst string
+	// x is the optional Finder/DS_Store X coordinate inside the DMG window.
+	x int
+	// y is the optional Finder/DS_Store Y coordinate inside the DMG window.
+	y int
+}
+
 // PackageConfig describes an application package to bundle.
 pub struct PackageConfig {
 pub:
@@ -125,9 +138,30 @@ pub:
 	minimum_system_version string
 	// copyright sets `NSHumanReadableCopyright` in macOS `Info.plist`.
 	copyright string
-	// adhoc_sign enables ad-hoc macOS code signing (`codesign --force --deep --sign -`)
+	// adhoc_sign enables ad-hoc macOS code signing (`codesign --force --sign - --options runtime`)
 	// when `codesign_identity` is empty.
 	adhoc_sign bool
+	// external_bin_entitlements maps external_bins entries (or canonical binary names)
+	// to dedicated macOS entitlements plist paths.
+	external_bin_entitlements map[string]string
+	// build_version sets macOS `CFBundleVersion` (defaults to `version`).
+	build_version string
+	// display_name sets macOS `CFBundleDisplayName` (defaults to capitalized `name`).
+	display_name string
+	// dmg_files lists extra files/folders staged into the macOS `.dmg` root.
+	dmg_files []DmgFileEntry
+	// icon_composer_path sets a relative `.icon` document compiled via `xcrun actool`.
+	icon_composer_path string
+	// appimage_full_bundle enables full self-contained AppImage mode (linuxdeploy GTK/GStreamer + WebKit helpers).
+	appimage_full_bundle bool
+	// appimagetool_path sets an explicit path to a pinned `appimagetool` binary.
+	appimagetool_path string
+	// appimage_runtime_file sets an explicit path to a pinned AppImage runtime file (`--runtime-file`).
+	appimage_runtime_file string
+	// appimagetool_sha256 verifies SHA-256 of `appimagetool_path` when set.
+	appimagetool_sha256 string
+	// appimage_runtime_sha256 verifies SHA-256 of `appimage_runtime_file` when set.
+	appimage_runtime_sha256 string
 	// mobile_min_sdk sets Android minSdkVersion (default 24).
 	mobile_min_sdk int = 24
 	// mobile_target_sdk sets Android targetSdkVersion (default 34).
@@ -167,6 +201,43 @@ pub:
 	mobile_status_bar_visible bool = true
 	// mobile_usage_descriptions overrides iOS `NS*UsageDescription` strings.
 	mobile_usage_descriptions map[string]string
+	// android_keystore_path sets the path to the Android release keystore.
+	android_keystore_path string
+	// android_keystore_env sets the env var name holding the Android release keystore path.
+	android_keystore_env string
+	// android_key_alias sets the signing key alias inside the Android release keystore.
+	android_key_alias string
+	// android_play_app_signing enables Google Play App Signing upload-key mode.
+	android_play_app_signing bool
+	// android_reproducible_foss enables F-Droid reproducible FOSS builds (no proprietary SDK hooks, normalized ZIP timestamps).
+	android_reproducible_foss bool
+	// ios_signing_identity sets the Apple Distribution/Development signing identity for iOS builds.
+	ios_signing_identity string
+	// ios_provisioning_profile sets the relative path to an iOS `.mobileprovision` profile.
+	ios_provisioning_profile string
+	// ios_export_method sets the iOS IPA export method (`ad-hoc`, `development`, or `app-store`).
+	ios_export_method string
+	// ios_upload_testflight enables TestFlight / App Store Connect upload planning.
+	ios_upload_testflight bool
+	// ios_notarize enables Apple notarization helper planning.
+	ios_notarize bool
+	// deb holds Debian `.deb` package relationships, metadata, extra files, and maintainer scripts.
+	deb DebConfig
+	// rpm holds RPM `.rpm` package relationships, metadata, extra files, and scripts.
+	rpm RpmConfig
+	// windows_sign holds Windows Authenticode signing options (custom sign_command, digest, timestamp).
+	windows_sign WindowsSignConfig
+	// windows_nsis customizes generated Windows NSIS (`.nsi`) installers.
+	windows_nsis WindowsNsisConfig
+	// windows_wix customizes generated Windows WiX v3/v4 (`.wxs`) MSI installers.
+	windows_wix WindowsWixConfig
+	// webview2_install_mode selects Windows WebView2 runtime delivery (`skip`,
+	// `downloadBootstrapper`, `embedBootstrapper`, `offlineInstaller`, `fixedRuntime`).
+	webview2_install_mode WebView2InstallModeConfig
+	// file_associations declares cross-platform document/file associations emitted
+	// across Linux (`.desktop` + shared-mime-info), macOS (`CFBundleDocumentTypes`),
+	// Windows (ProgID + `OpenWithProgids`), and Android (`AndroidManifest.xml`).
+	file_associations []FileAssociation
 }
 
 // validate reports whether the package configuration is well formed.
@@ -256,6 +327,71 @@ pub fn (c PackageConfig) validate() ! {
 	if c.info_plist_merge != '' {
 		validate_relative_path('info_plist_merge', c.info_plist_merge)!
 	}
+	for eb_key, eb_ent in c.external_bin_entitlements {
+		if eb_key.trim_space() == '' || eb_key.contains('\n') || eb_key.contains('\r') {
+			return error('package external_bin_entitlements key "${eb_key}" is invalid')
+		}
+		validate_relative_path('external_bin_entitlements', eb_ent)!
+	}
+	if c.build_version.contains('\n') || c.build_version.contains('\r') {
+		return error('package build_version must be a single line')
+	}
+	if c.display_name.contains('\n') || c.display_name.contains('\r') {
+		return error('package display_name must be a single line')
+	}
+	for df in c.dmg_files {
+		validate_relative_path('dmg_files.src', df.src)!
+		if df.dst != '' {
+			validate_relative_path('dmg_files.dst', df.dst)!
+		}
+	}
+	if c.icon_composer_path != '' {
+		validate_relative_path('icon_composer_path', c.icon_composer_path)!
+		if !c.icon_composer_path.to_lower().ends_with('.icon') {
+			return error('package icon_composer_path "${c.icon_composer_path}" must end in .icon')
+		}
+	}
+	for label, tool_path in {
+		'appimagetool_path':     c.appimagetool_path
+		'appimage_runtime_file': c.appimage_runtime_file
+	} {
+		if tool_path != '' {
+			if tool_path.contains('\n') || tool_path.contains('\r') || tool_path.contains('\0')
+				|| tool_path.split('/').any(it == '..') || tool_path.split('\\').any(it == '..') {
+				return error('package ${label} "${tool_path}" contains unsafe characters or traversal')
+			}
+		}
+	}
+	for label, digest in {
+		'appimagetool_sha256':     c.appimagetool_sha256
+		'appimage_runtime_sha256': c.appimage_runtime_sha256
+	} {
+		if digest != '' && !is_valid_sha256_hex(digest) {
+			return error('package ${label} "${digest}" must be a 64-character hex SHA-256 digest')
+		}
+	}
+	if c.ios_provisioning_profile != '' {
+		validate_relative_path('ios_provisioning_profile', c.ios_provisioning_profile)!
+		if !c.ios_provisioning_profile.to_lower().ends_with('.mobileprovision') {
+			return error('package ios_provisioning_profile "${c.ios_provisioning_profile}" must end in .mobileprovision')
+		}
+	}
+	if c.ios_export_method != '' {
+		em := c.ios_export_method.trim_space().to_lower()
+		if em !in ['ad-hoc', 'development', 'app-store'] {
+			return error('package ios_export_method "${c.ios_export_method}" must be ad-hoc, development, or app-store')
+		}
+	}
+	if c.android_keystore_env != '' {
+		ke := c.android_keystore_env.trim_space()
+		for i, ch in ke {
+			is_alpha := (ch >= `A` && ch <= `Z`) || (ch >= `a` && ch <= `z`) || ch == `_`
+			is_digit := ch >= `0` && ch <= `9`
+			if (i == 0 && !is_alpha) || (i > 0 && !is_alpha && !is_digit) {
+				return error('package android_keystore_env "${c.android_keystore_env}" must be a valid environment variable name')
+			}
+		}
+	}
 	for k, _ in c.info_plist_extra {
 		if k.trim_space() == '' || k.contains('\n') || k.contains('\r') || k.contains('<')
 			|| k.contains('>') {
@@ -326,6 +462,9 @@ pub fn (c PackageConfig) validate() ! {
 			return error('package mobile_status_bar_background "${bg}" must be #RGB, #RRGGBB, or #AARRGGBB')
 		}
 	}
+	c.validate_linux_and_windows_pkg_configs()!
+	c.validate_windows_installer_configs()!
+	validate_file_associations(c.file_associations)!
 }
 
 // desktop_entry returns the text of a valid Linux `.desktop` file
@@ -346,7 +485,9 @@ pub fn (c PackageConfig) desktop_entry() !string {
 	if c.description.trim_space() != '' {
 		lines << 'Comment=${c.description}'
 	}
-	if c.url_schemes.len > 0 {
+	if c.file_associations.len > 0 {
+		lines << 'Exec=${base_name(c.binary)} %U'
+	} else if c.url_schemes.len > 0 {
 		lines << 'Exec=${base_name(c.binary)} %u'
 	} else {
 		lines << 'Exec=${base_name(c.binary)}'
@@ -357,6 +498,11 @@ pub fn (c PackageConfig) desktop_entry() !string {
 	lines << 'Terminal=false'
 	lines << 'Categories=${cat};'
 	mut mimes := c.mime_types.clone()
+	for mt in c.file_association_mime_types() {
+		if mt !in mimes {
+			mimes << mt
+		}
+	}
 	for scheme in c.url_schemes {
 		handler := 'x-scheme-handler/${scheme}'
 		if handler !in mimes {
@@ -473,6 +619,9 @@ pub fn (c PackageConfig) bundle_plan() ![]string {
 		plan << 'bin/${canonical_external_bin_name(eb, 'linux')}'
 	}
 	plan << 'share/applications/${c.name}.desktop'
+	if c.has_xdg_mime_package() {
+		plan << 'share/mime/packages/${c.name}.xml'
+	}
 	if c.icon != '' {
 		plan << 'share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
 	}
@@ -501,6 +650,10 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 		resolve_resources(source_dir, res_entries, 'linux', c.architecture)!
 	}
 	entry := c.desktop_entry()!
+	mut mime_xml := ''
+	if c.has_xdg_mime_package() {
+		mime_xml = c.xdg_mime_package_xml()!
+	}
 	mut written := []string{}
 	for rel in plan {
 		dest := os.join_path(out_dir, rel)
@@ -521,6 +674,8 @@ pub fn (c PackageConfig) materialize_bundle(source_dir string, out_dir string) !
 			}
 		} else if rel.ends_with('.desktop') {
 			os.write_file(dest, entry)!
+		} else if rel == 'share/mime/packages/${c.name}.xml' {
+			os.write_file(dest, mime_xml)!
 		} else {
 			os.cp(icon_src, dest)!
 		}
@@ -540,22 +695,80 @@ pub fn (c PackageConfig) deb_package_name() string {
 }
 
 // deb_control returns the text of a Debian `DEBIAN/control`
-// file for the package. It renders `Package`, `Version`,
-// `Architecture`, `Maintainer`, and `Description` in that
-// order. `Architecture` is the configured architecture, or
-// `amd64` when none is configured. `Maintainer` is rendered
-// only when a maintainer is configured. The configuration is
-// validated first, so an invalid configuration never produces
-// a control file.
+// file for the package, including default WebKitGTK/GTK runtime
+// dependencies (`libwebkit2gtk-4.1-0`, `libgtk-3-0`), `Section`,
+// `Priority`, optional `Maintainer`/`Homepage`, and any configured
+// `deb` relationships. The configuration is validated first, so an
+// invalid configuration never produces a control file.
 pub fn (c PackageConfig) deb_control() !string {
+	return c.deb_control_with_metadata(0, []string{})
+}
+
+// deb_control_with_metadata renders `DEBIAN/control` including optional
+// computed `Installed-Size` (in KiB) and auto-detected shared-library
+// dependencies merged with defaults and `c.deb` relationships.
+pub fn (c PackageConfig) deb_control_with_metadata(installed_size_kb i64, detected_depends []string) !string {
 	c.validate()!
 	arch := if c.architecture != '' { c.architecture } else { 'amd64' }
+	section := if c.deb.section.trim_space() != '' {
+		c.deb.section.trim_space()
+	} else {
+		'utils'
+	}
+	priority := if c.deb.priority.trim_space() != '' {
+		c.deb.priority.trim_space()
+	} else {
+		'optional'
+	}
+	mut deps := []string{}
+	if !c.deb.disable_default_depends {
+		for d in default_deb_depends {
+			if d !in deps {
+				deps << d
+			}
+		}
+	}
+	for d in detected_depends {
+		t := d.trim_space()
+		if t != '' && t !in deps {
+			deps << t
+		}
+	}
+	for d in c.deb.depends {
+		t := d.trim_space()
+		if t != '' && t !in deps {
+			deps << t
+		}
+	}
 	mut lines := []string{}
 	lines << 'Package: ${c.deb_package_name()}'
 	lines << 'Version: ${c.version}'
+	lines << 'Section: ${section}'
+	lines << 'Priority: ${priority}'
 	lines << 'Architecture: ${arch}'
 	if c.maintainer != '' {
 		lines << 'Maintainer: ${c.maintainer}'
+	}
+	if c.homepage.trim_space() != '' {
+		lines << 'Homepage: ${c.homepage.trim_space()}'
+	}
+	if installed_size_kb > 0 {
+		lines << 'Installed-Size: ${installed_size_kb}'
+	}
+	if deps.len > 0 {
+		lines << 'Depends: ${deps.join(', ')}'
+	}
+	if c.deb.recommends.len > 0 {
+		lines << 'Recommends: ${c.deb.recommends.join(', ')}'
+	}
+	if c.deb.provides.len > 0 {
+		lines << 'Provides: ${c.deb.provides.join(', ')}'
+	}
+	if c.deb.conflicts.len > 0 {
+		lines << 'Conflicts: ${c.deb.conflicts.join(', ')}'
+	}
+	if c.deb.replaces.len > 0 {
+		lines << 'Replaces: ${c.deb.replaces.join(', ')}'
 	}
 	desc := if c.description.trim_space() != '' {
 		c.description
@@ -583,6 +796,9 @@ pub fn (c PackageConfig) deb_stage_plan() ![]string {
 		plan << 'usr/bin/${canonical_external_bin_name(eb, 'linux')}'
 	}
 	plan << 'usr/share/applications/${c.name}.desktop'
+	if c.has_xdg_mime_package() {
+		plan << 'usr/share/mime/packages/${c.name}.xml'
+	}
 	if c.icon != '' {
 		plan << 'usr/share/icons/hicolor/256x256/apps/${base_name(c.icon)}'
 	}
@@ -621,6 +837,10 @@ pub fn (c PackageConfig) materialize_deb_staging(source_dir string, out_dir stri
 	}
 	entry := c.desktop_entry()!
 	control := c.deb_control()!
+	mut mime_xml := ''
+	if c.has_xdg_mime_package() {
+		mime_xml = c.xdg_mime_package_xml()!
+	}
 	mut written := []string{}
 	for rel in plan {
 		dest := os.join_path(out_dir, rel)
@@ -629,6 +849,8 @@ pub fn (c PackageConfig) materialize_deb_staging(source_dir string, out_dir stri
 			os.write_file(dest, control)!
 		} else if rel.ends_with('.desktop') {
 			os.write_file(dest, entry)!
+		} else if rel == 'usr/share/mime/packages/${c.name}.xml' {
+			os.write_file(dest, mime_xml)!
 		} else if rel == 'usr/bin/${c.name}' {
 			os.cp(bin_src, dest)!
 			os.chmod(dest, 0o755)!
@@ -711,6 +933,15 @@ pub fn (c PackageConfig) build_deb_package(source_dir string, staging_root strin
 	}
 	c.materialize_deb_staging(source_dir, staging_root)!
 	c.write_deb_extras(source_dir, staging_root)!
+	detected_deps := detect_deb_shlibdeps(staging_root, os.join_path(staging_root, 'usr', 'bin',
+		c.name))
+	installed_kb := compute_dir_size_kb(staging_root)
+	final_control := c.deb_control_with_metadata(installed_kb, detected_deps)!
+	control_path := os.join_path(staging_root, 'DEBIAN', 'control')
+	os.write_file(control_path, final_control)!
+	$if !windows {
+		os.chmod(control_path, 0o644) or {}
+	}
 	file_name := c.deb_package_file_name()!
 	parent := os.dir(staging_root.trim_right('/'))
 	os.mkdir_all(parent)!
@@ -756,8 +987,10 @@ pub fn (c PackageConfig) windows_bundle_plan() ![]string {
 	if c.webview2_loader != '' {
 		plan << 'WebView2Loader.dll'
 	}
-	if c.webview2_bootstrapper != '' {
-		plan << base_name(c.webview2_bootstrapper)
+	wv_mode := c.effective_webview2_mode()
+	wv_payload := c.effective_webview2_payload_path()
+	if wv_mode in ['embedBootstrapper', 'offlineInstaller'] && wv_payload != '' {
+		plan << base_name(wv_payload)
 	}
 	if c.ico != '' {
 		plan << base_name(c.ico)
@@ -784,10 +1017,13 @@ pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir s
 	if c.webview2_loader != '' {
 		loader_src = resolve_bundle_source(source_dir, 'webview2_loader', c.webview2_loader)!
 	}
+	wv_mode := c.effective_webview2_mode()
+	wv_payload := c.effective_webview2_payload_path()
 	mut bootstrapper_src := ''
-	if c.webview2_bootstrapper != '' {
-		bootstrapper_src = resolve_bundle_source(source_dir, 'webview2_bootstrapper',
-			c.webview2_bootstrapper)!
+	mut bootstrapper_base := ''
+	if wv_mode in ['embedBootstrapper', 'offlineInstaller'] && wv_payload != '' {
+		bootstrapper_src = resolve_bundle_source(source_dir, 'webview2_installer', wv_payload)!
+		bootstrapper_base = base_name(wv_payload)
 	}
 	mut ico_src := ''
 	if c.ico != '' {
@@ -809,7 +1045,7 @@ pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir s
 		os.mkdir_all(os.dir(dest))!
 		if rel == 'WebView2Loader.dll' {
 			os.cp(loader_src, dest)!
-		} else if c.webview2_bootstrapper != '' && rel == base_name(c.webview2_bootstrapper) {
+		} else if bootstrapper_base != '' && rel == bootstrapper_base {
 			os.cp(bootstrapper_src, dest)!
 		} else if rel.ends_with('.ico') {
 			os.cp(ico_src, dest)!
@@ -832,6 +1068,9 @@ pub fn (c PackageConfig) materialize_windows_bundle(source_dir string, out_dir s
 			}
 		}
 		written << rel
+	}
+	if wv_mode == 'fixedRuntime' && wv_payload != '' {
+		written << stage_fixed_webview2_runtime(source_dir, wv_payload, out_dir)!
 	}
 	if c.resources_dir != '' {
 		written << copy_resources_tree(source_dir, c.resources_dir, os.join_path(out_dir,
@@ -897,6 +1136,16 @@ pub fn (c PackageConfig) info_plist() !string {
 	} else {
 		''
 	}
+	disp_name := if c.display_name.trim_space() != '' {
+		c.display_name.trim_space()
+	} else {
+		macos_display_name(c.name)
+	}
+	build_ver := if c.build_version.trim_space() != '' {
+		c.build_version.trim_space()
+	} else {
+		c.version
+	}
 	mut lines := []string{}
 	lines << '<?xml version="1.0" encoding="UTF-8"?>'
 	lines << '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
@@ -904,10 +1153,14 @@ pub fn (c PackageConfig) info_plist() !string {
 	lines << '<dict>'
 	lines << '\t<key>CFBundleName</key>'
 	lines << '\t<string>${xml_escape(macos_display_name(c.name))}</string>'
+	lines << '\t<key>CFBundleDisplayName</key>'
+	lines << '\t<string>${xml_escape(disp_name)}</string>'
 	lines << '\t<key>CFBundleExecutable</key>'
 	lines << '\t<string>${xml_escape(c.name)}</string>'
 	lines << '\t<key>CFBundleIdentifier</key>'
 	lines << '\t<string>${xml_escape(c.effective_bundle_id())}</string>'
+	lines << '\t<key>CFBundleVersion</key>'
+	lines << '\t<string>${xml_escape(build_ver)}</string>'
 	lines << '\t<key>CFBundleShortVersionString</key>'
 	lines << '\t<string>${xml_escape(c.version)}</string>'
 	lines << '\t<key>CFBundlePackageType</key>'
@@ -929,6 +1182,15 @@ pub fn (c PackageConfig) info_plist() !string {
 	if c.url_schemes.len > 0 {
 		lines << '\t<key>CFBundleURLTypes</key>'
 		lines << '\t${c.macos_url_types_plist()}'
+	}
+	if c.file_associations.len > 0 {
+		lines << '\t<key>CFBundleDocumentTypes</key>'
+		lines << '\t${c.macos_document_types_plist()}'
+		exported_xml := c.macos_exported_types_plist()
+		if exported_xml != '' {
+			lines << '\t<key>UTExportedTypeDeclarations</key>'
+			lines << '\t${exported_xml}'
+		}
 	}
 	lines << '</dict>'
 	lines << '</plist>'
@@ -975,7 +1237,16 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 		if rel.ends_with('/Info.plist') {
 			os.write_file(dest, plist)!
 		} else if rel.contains('/Contents/MacOS/${c.name}') && rel.ends_with('/${c.name}') {
-			os.cp(bin_src, dest)!
+			if c.universal_binary != '' {
+				sec_src := resolve_bundle_source(source_dir, 'universal_binary', c.universal_binary)!
+				$if macos {
+					build_macos_universal_binary(bin_src, sec_src, dest)!
+				} $else {
+					os.cp(bin_src, dest)!
+				}
+			} else {
+				os.cp(bin_src, dest)!
+			}
 			$if !windows {
 				os.chmod(dest, 0o755)!
 			}
@@ -983,7 +1254,19 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 			eb_name := base_name(rel)
 			for rb in resolved_bins {
 				if rb.canonical_name == eb_name {
-					os.cp(rb.src_abs, dest)!
+					if c.architecture == 'universal' || c.universal_binary != '' {
+						$if macos {
+							merged := try_merge_macos_universal_sidecar(source_dir, rb.declared,
+								dest)!
+							if !merged {
+								os.cp(rb.src_abs, dest)!
+							}
+						} $else {
+							os.cp(rb.src_abs, dest)!
+						}
+					} else {
+						os.cp(rb.src_abs, dest)!
+					}
 					$if !windows {
 						os.chmod(dest, 0o755)!
 					}
@@ -1006,7 +1289,23 @@ pub fn (c PackageConfig) materialize_macos_bundle(source_dir string, out_dir str
 		written << stage_resources(source_dir, res_entries, os.join_path(out_dir, app, 'Contents',
 			'Resources'), '${app}/Contents/Resources', 'macos', c.architecture)!
 	}
+	if c.icon_composer_path != '' {
+		written << c.compile_macos_icon_composer(source_dir, os.join_path(out_dir, app,
+			'Contents', 'Resources'), '${app}/Contents/Resources')!
+	}
 	return written
+}
+
+fn is_valid_sha256_hex(s string) bool {
+	if s.len != 64 {
+		return false
+	}
+	for ch in s {
+		if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`) || (ch >= `A` && ch <= `F`)) {
+			return false
+		}
+	}
+	return true
 }
 
 // effective_resources merges `c.resources` and `c.resource_dirs` into a unified

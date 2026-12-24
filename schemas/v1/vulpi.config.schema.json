@@ -133,10 +133,88 @@
           "type": "string"
         },
         "beforeBuildCommand": {
-          "type": "string"
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "description": "Shell command or command array executed before native V compilation."
         },
         "beforeDevCommand": {
-          "type": "string"
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "description": "Shell command or command array spawned for the frontend dev server during vulpi dev."
+        },
+        "devStopTimeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3000,
+          "description": "Graceful stop timeout in milliseconds before SIGKILL during vulpi dev restarts."
+        },
+        "dev_stop_timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3000,
+          "description": "SnakeCase alias for devStopTimeoutMs."
+        },
+        "watchPaths": {
+          "type": "array",
+          "default": [],
+          "description": "Additional relative file or directory paths watched by vulpi dev.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "watch_paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "watchIgnore": {
+          "type": "array",
+          "default": [],
+          "description": "Relative path prefixes or patterns ignored by vulpi dev file watching.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "watch_ignore": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "vFlags": {
+          "$ref": "#/$defs/vFlagsConfig"
+        },
+        "v_flags": {
+          "$ref": "#/$defs/vFlagsConfig"
         },
         "profile": {
           "type": "string",
@@ -145,7 +223,23 @@
         },
         "target": {
           "type": "string",
-          "enum": ["linux", "macos", "windows", "android", "ios", "ios-sim"]
+          "enum": [
+            "linux",
+            "macos",
+            "windows",
+            "linux-x86_64",
+            "linux-arm64",
+            "darwin-x86_64",
+            "darwin-arm64",
+            "macos-universal",
+            "darwin-universal",
+            "universal-apple-darwin",
+            "windows-x86_64",
+            "windows-arm64",
+            "android",
+            "ios",
+            "ios-sim"
+          ]
         }
       }
     },
@@ -196,6 +290,15 @@
         "origins": {
           "type": "array",
           "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "dev_origins": {
+          "type": "array",
+          "default": [],
+          "description": "Development-only origins allowed only in non-release builds when matching devUrl.",
           "items": {
             "type": "string",
             "minLength": 1
@@ -276,6 +379,16 @@
           "type": "boolean",
           "default": false,
           "description": "Disable speculative `<link rel=\"preconnect\">` network hints where supported."
+        },
+        "devtoolsShortcut": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Ctrl+Shift+I / Cmd+Option+I developer tools shortcut when devtools are permitted."
+        },
+        "devtools_shortcut_enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "SnakeCase alias for devtoolsShortcut."
         }
       }
     },
@@ -316,9 +429,53 @@
         "$ref": "#/$defs/permissionRuleOrCommand"
       }
     },
+    "platforms": {
+      "type": "array",
+      "default": [],
+      "description": "Optional OS platform filter for top-level capabilities (`linux`, `macos`, `windows`, `android`, `ios`, `desktop`, `mobile`).",
+      "items": {
+        "$ref": "#/$defs/platformToken"
+      }
+    },
+    "permission_sets": {
+      "description": "Named reusable permission set definitions (map) or top-level referenced set names (array).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/namedPermissionSet"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "sets": {
+      "type": "array",
+      "default": [],
+      "description": "Top-level named or plugin permission sets applied globally (e.g. `fs:default`, `dialog:allow-open`).",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "allowed_origins": {
       "type": "array",
       "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "dev_origins": {
+      "type": "array",
+      "default": [],
+      "description": "Development-only origins allowed only in non-release builds when matching devUrl.",
       "items": {
         "type": "string",
         "minLength": 1
@@ -406,7 +563,8 @@
               "notification",
               "menu",
               "secure_storage",
-              "window_state"
+              "window_state",
+              "push"
             ]
           },
           {
@@ -562,6 +720,45 @@
         },
         "remote": {
           "$ref": "#/$defs/remotePolicy"
+        },
+        "headers": {
+          "type": "object",
+          "description": "Custom HTTP response headers emitted on `vulpi://app/` responses (e.g. `Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-Policy`).",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "response_headers": {
+          "type": "object",
+          "description": "Alias for `security.headers`.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "freeze_prototype": {
+          "type": "boolean",
+          "default": false,
+          "description": "Freeze core JavaScript built-in prototypes (`Object.prototype`, `Array.prototype`, etc.) at document start."
+        },
+        "freezePrototype": {
+          "type": "boolean",
+          "default": false,
+          "description": "CamelCase alias for `freeze_prototype`."
+        },
+        "csp_nonces": {
+          "type": "boolean",
+          "default": false,
+          "description": "Stamp fresh per-response cryptographic CSP nonces onto `vulpi://app/` HTML responses."
+        },
+        "cspNonces": {
+          "type": "boolean",
+          "default": false,
+          "description": "CamelCase alias for `csp_nonces`."
+        },
+        "auto_csp_hashes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compute build-time SHA-256 CSP hashes for bundled HTML inline scripts and styles without `'unsafe-inline'`."
         }
       }
     },
@@ -642,6 +839,30 @@
               "additionalProperties": {
                 "type": "string"
               }
+            },
+            "signing_identity": {
+              "type": "string",
+              "description": "Apple code-signing identity for iOS release builds (e.g. `Apple Distribution`, `Apple Development`)."
+            },
+            "provisioning_profile": {
+              "type": "string",
+              "description": "Path to a `.mobileprovision` file embedded as `embedded.mobileprovision`."
+            },
+            "export_method": {
+              "type": "string",
+              "enum": ["ad-hoc", "development", "app-store"],
+              "default": "ad-hoc",
+              "description": "iOS IPA distribution export method."
+            },
+            "upload_testflight": {
+              "type": "boolean",
+              "default": false,
+              "description": "Enable TestFlight / App Store Connect upload validation and dry-run planning."
+            },
+            "notarize": {
+              "type": "boolean",
+              "default": false,
+              "description": "Enable Apple notarization helper validation and dry-run planning."
             }
           }
         },
@@ -679,6 +900,29 @@
                 "type": "string",
                 "minLength": 1
               }
+            },
+            "keystore_path": {
+              "type": "string",
+              "description": "Path to a release Android keystore (JKS or PKCS12)."
+            },
+            "keystore_env": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "Environment variable name holding the Android release keystore path (defaults to `VULPI_ANDROID_KEYSTORE`)."
+            },
+            "key_alias": {
+              "type": "string",
+              "description": "Signing key alias inside the Android release keystore."
+            },
+            "play_app_signing": {
+              "type": "boolean",
+              "default": false,
+              "description": "Configure Android release builds for Google Play App Signing (upload key + AAB target)."
+            },
+            "reproducible_foss": {
+              "type": "boolean",
+              "default": false,
+              "description": "Enable F-Droid / FOSS reproducible build mode (strips proprietary SDK hooks and normalizes ZIP timestamps)."
             }
           }
         }
@@ -1154,9 +1398,497 @@
         "adhoc_sign": {
           "type": "boolean",
           "default": false,
-          "description": "Enable ad-hoc macOS code signing (`codesign --force --deep --sign -`) when `codesign_identity` is unset."
+          "description": "Enable ad-hoc macOS code signing (`codesign --force --sign - --options runtime`) when `codesign_identity` is unset."
+        },
+        "build_version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "macOS CFBundleVersion override (defaults to package version)."
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "macOS CFBundleDisplayName override (defaults to capitalized package name)."
+        },
+        "external_bin_entitlements": {
+          "type": "object",
+          "description": "Map of external_bin name or path to its dedicated macOS entitlements plist path.",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "icon_composer_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative path to an Xcode 26 .icon document compiled with xcrun actool."
+        },
+        "appimage_full_bundle": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable full self-contained AppImage mode (linuxdeploy GTK/GStreamer plugins and WebKitGTK helper binaries)."
+        },
+        "appimagetool_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Explicit path to pinned appimagetool binary."
+        },
+        "appimage_runtime_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Explicit path to pinned AppImage runtime file passed via --runtime-file."
+        },
+        "appimagetool_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "Expected SHA-256 hex digest of appimagetool_path."
+        },
+        "appimage_runtime_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "Expected SHA-256 hex digest of appimage_runtime_file."
+        },
+        "appimage": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "AppImage bundler options (full bundle mode and pinned tool/runtime verification).",
+          "properties": {
+            "full_bundle": {
+              "type": "boolean",
+              "default": false
+            },
+            "self_contained": {
+              "type": "boolean",
+              "default": false
+            },
+            "appimagetool_path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "appimage_runtime_file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "appimagetool_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            },
+            "appimage_runtime_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          }
+        },
+        "deb": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Debian `.deb` package relationships, metadata, extra files, and maintainer scripts.",
+          "properties": {
+            "depends": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "recommends": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "provides": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "conflicts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "replaces": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "files": {
+              "type": "object",
+              "description": "Map of package destination paths to relative project source paths.",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "section": {
+              "type": "string",
+              "default": "utils"
+            },
+            "priority": {
+              "type": "string",
+              "default": "optional"
+            },
+            "changelog": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pre_install_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "post_install_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pre_remove_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "post_remove_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "disable_default_depends": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        },
+        "rpm": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "RPM `.rpm` package relationships, metadata, extra files, and scriptlet hooks.",
+          "properties": {
+            "depends": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "recommends": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "provides": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "conflicts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "replaces": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "files": {
+              "type": "object",
+              "description": "Map of package destination paths to relative project source paths.",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "release": {
+              "type": "string",
+              "default": "1"
+            },
+            "pre_install_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "post_install_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pre_remove_script": {
+              "type": "string",
+              "minLength": 1
+            },
+            "post_remove_script": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Windows Authenticode signing, NSIS/WiX installer customization, and WebView2 runtime delivery options.",
+          "properties": {
+            "sign_command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "signCommand": {
+              "type": "string",
+              "minLength": 1
+            },
+            "digest_algorithm": {
+              "type": "string",
+              "enum": ["SHA256", "SHA384", "SHA512"],
+              "default": "SHA256"
+            },
+            "digestAlgorithm": {
+              "type": "string",
+              "enum": ["SHA256", "SHA384", "SHA512"],
+              "default": "SHA256"
+            },
+            "timestamp_url": {
+              "type": "string",
+              "format": "uri"
+            },
+            "timestampUrl": {
+              "type": "string",
+              "format": "uri"
+            },
+            "tsp": {
+              "type": "boolean",
+              "default": true
+            },
+            "certificate_thumbprint": {
+              "type": "string",
+              "minLength": 1
+            },
+            "certificateThumbprint": {
+              "type": "string",
+              "minLength": 1
+            },
+            "allow_downgrades": {
+              "type": "boolean",
+              "default": false
+            },
+            "allowDowngrades": {
+              "type": "boolean",
+              "default": false
+            },
+            "webview_install_mode": {
+              "$ref": "#/$defs/webview2InstallMode"
+            },
+            "webviewInstallMode": {
+              "$ref": "#/$defs/webview2InstallMode"
+            },
+            "nsis": {
+              "$ref": "#/$defs/windowsNsisConfig"
+            },
+            "wix": {
+              "$ref": "#/$defs/windowsWixConfig"
+            }
+          }
+        },
+        "file_associations": {
+          "type": "array",
+          "default": [],
+          "description": "Cross-platform file associations emitted for Linux (.desktop + shared-mime-info), macOS (CFBundleDocumentTypes), Windows (NSIS/WiX), and Android.",
+          "items": {
+            "$ref": "#/$defs/fileAssociation"
+          }
+        },
+        "fileAssociations": {
+          "type": "array",
+          "default": [],
+          "description": "CamelCase alias for `file_associations`.",
+          "items": {
+            "$ref": "#/$defs/fileAssociation"
+          }
+        },
+        "universal_binary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional relative path to secondary macOS architecture slice merged via `lipo`."
+        },
+        "url_schemes": {
+          "type": "array",
+          "default": [],
+          "description": "Custom application URL schemes registered with the OS.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9+.-]{1,63}$"
+          }
+        },
+        "dmg": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "macOS DMG staging files, background image, and headless layout configuration.",
+          "properties": {
+            "background": {
+              "type": "string",
+              "minLength": 1
+            },
+            "window_size": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["width", "height"],
+                  "properties": {
+                    "width": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "height": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                },
+                {
+                  "type": "array",
+                  "minItems": 2,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              ]
+            },
+            "window_width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "window_height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "icon_size": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "app_x": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "app_y": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "applications_x": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "applications_y": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "files": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["src"],
+                    "properties": {
+                      "src": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "dst": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "dest": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "x": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "y": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
         }
       }
+    },
+    "vFlagListOrString": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "vFlagsConfig": {
+      "description": "Extra V compiler flags passed during vulpi build/dev, as a string, array, or per-profile map.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "$ref": "#/$defs/vFlagListOrString"
+            },
+            "dev": {
+              "$ref": "#/$defs/vFlagListOrString"
+            },
+            "debug": {
+              "$ref": "#/$defs/vFlagListOrString"
+            },
+            "release": {
+              "$ref": "#/$defs/vFlagListOrString"
+            }
+          }
+        }
+      ]
     },
     "resourceEntry": {
       "type": "object",
@@ -1254,6 +1986,14 @@
             "minLength": 1
           }
         },
+        "dev_origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "expires": {
           "type": "integer",
           "minimum": 0,
@@ -1263,6 +2003,21 @@
           "type": "string",
           "enum": ["allow", "deny"],
           "default": "allow"
+        },
+        "platforms": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/platformToken"
+          }
+        },
+        "set": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permission_set": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "anyOf": [
@@ -1271,8 +2026,506 @@
         },
         {
           "required": ["commands"]
+        },
+        {
+          "required": ["set"]
+        },
+        {
+          "required": ["permission_set"]
         }
       ]
+    },
+    "platformToken": {
+      "type": "string",
+      "enum": ["linux", "macos", "darwin", "windows", "win32", "android", "ios", "desktop", "mobile"]
+    },
+    "namedPermissionSet": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "platforms": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/platformToken"
+              }
+            },
+            "commands": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "allow": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/permissionRuleOrCommand"
+              }
+            },
+            "deny": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/permissionRuleOrCommand"
+              }
+            },
+            "permissions": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/permissionRuleOrCommand"
+              }
+            },
+            "sets": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "permission_sets": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "webview2InstallMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "skip",
+            "downloadBootstrapper",
+            "embedBootstrapper",
+            "offlineInstaller",
+            "fixedRuntime"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "skip",
+                "downloadBootstrapper",
+                "embedBootstrapper",
+                "offlineInstaller",
+                "fixedRuntime"
+              ]
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "skip",
+                "downloadBootstrapper",
+                "embedBootstrapper",
+                "offlineInstaller",
+                "fixedRuntime"
+              ]
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "silent": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
+      ]
+    },
+    "windowsNsisConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "install_mode": {
+          "type": "string",
+          "enum": ["currentUser", "perMachine", "both"],
+          "default": "currentUser"
+        },
+        "installMode": {
+          "type": "string",
+          "enum": ["currentUser", "perMachine", "both"],
+          "default": "currentUser"
+        },
+        "languages": {
+          "type": "array",
+          "default": ["English"],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "display_language_selector": {
+          "type": "boolean",
+          "default": false
+        },
+        "displayLanguageSelector": {
+          "type": "boolean",
+          "default": false
+        },
+        "license_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "licenseFile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "header_image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "headerImage": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sidebar_image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sidebarImage": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installer_icon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installerIcon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uninstall_icon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uninstallIcon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installer_hooks": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installerHooks": {
+          "type": "string",
+          "minLength": 1
+        },
+        "template": {
+          "type": "string",
+          "minLength": 1
+        },
+        "compression": {
+          "type": "string",
+          "enum": ["zlib", "bzip2", "lzma", "none"]
+        },
+        "start_menu_folder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "startMenuFolder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allow_downgrades": {
+          "type": "boolean",
+          "default": false
+        },
+        "allowDowngrades": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "windowsWixConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "install_mode": {
+          "type": "string",
+          "enum": ["currentUser", "perMachine", "both"],
+          "default": "currentUser"
+        },
+        "installMode": {
+          "type": "string",
+          "enum": ["currentUser", "perMachine", "both"],
+          "default": "currentUser"
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "license_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "licenseFile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "banner_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bannerPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dialog_image_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dialogImagePath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "template": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fragment_paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "fragmentPaths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "component_group_refs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "componentGroupRefs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "component_refs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "componentRefs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "feature_group_refs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "featureGroupRefs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "start_menu_folder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "startMenuFolder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allow_downgrades": {
+          "type": "boolean",
+          "default": false
+        },
+        "allowDowngrades": {
+          "type": "boolean",
+          "default": false
+        },
+        "upgrade_code": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "upgradeCode": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        }
+      }
+    },
+    "fileAssociation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ext": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "content_types": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "contentTypes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Editor", "Viewer", "Shell", "QLGenerator", "None"],
+          "default": "Editor"
+        },
+        "rank": {
+          "type": "string",
+          "enum": ["Owner", "Default", "Alternate", "None"],
+          "default": "Default"
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exported_type": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "identifier": {
+              "$ref": "#/$defs/appId"
+            },
+            "conforms_to": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "conformsTo": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "description": {
+              "type": "string"
+            }
+          }
+        },
+        "exportedType": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "identifier": {
+              "$ref": "#/$defs/appId"
+            },
+            "conforms_to": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "conformsTo": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "description": {
+              "type": "string"
+            }
+          }
+        }
+      }
     },
     "windowManifest": {
       "type": "object",
@@ -1329,6 +2582,14 @@
             "minLength": 1
           }
         },
+        "dev_origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "allow": {
           "type": "array",
           "default": [],
@@ -1348,6 +2609,29 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/permissionRuleOrCommand"
+          }
+        },
+        "platforms": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/platformToken"
+          }
+        },
+        "permission_sets": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "sets": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
           }
         }
       },
@@ -1462,6 +2746,16 @@
           "type": "boolean",
           "default": false,
           "description": "Disable speculative `<link rel=\"preconnect\">` network hints where supported."
+        },
+        "devtoolsShortcut": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Ctrl+Shift+I / Cmd+Option+I developer tools shortcut when devtools are permitted."
+        },
+        "devtools_shortcut_enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "SnakeCase alias for devtoolsShortcut."
         }
       }
     },
@@ -1499,6 +2793,14 @@
           }
         },
         "origins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "dev_origins": {
           "type": "array",
           "default": [],
           "items": {
@@ -1546,6 +2848,46 @@
         },
         "remote_content": {
           "$ref": "#/$defs/remotePolicy"
+        },
+        "platforms": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/platformToken"
+          }
+        },
+        "permission_sets": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/namedPermissionSet"
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "sets": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "use_permission_sets": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     }

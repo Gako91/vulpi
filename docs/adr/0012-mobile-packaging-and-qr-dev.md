@@ -40,8 +40,12 @@ orchestrates standard Android SDK/NDK tools:
   (single `@JavascriptInterface public void postMessage(String)`), layout resources, and
   launcher icons.
 - **Native Shared Library (`lib/<abi>/libvulpi_app.so`):**
-  1. Emits C via `v -os android [-prod] -o <stage>/vulpi_android.c <entry>`.
-  2. Compiles `vulpi_android.c`, `webview/webview_android_jni.c`, and V's runtime C sources
+  1. For each ABI, emits C via
+     `v -os android -arch <arch> [-prod] -o <stage>/vulpi_android_<abi>.c <entry>`,
+     where `<arch>` is `arm64`, `arm32`, `amd64` or `i386`.
+     `-arch` is required: V resolves architecture-specific code (closure
+     trampolines) at code generation time, and otherwise picks the host CPU.
+  2. Compiles `vulpi_android_<abi>.c`, `webview/webview_android_jni.c`, and V's runtime C sources
      (`thirdparty/libgc/gc.c`, `vlib/builtin/gc_boehm_helpers.c`,
      `vlib/builtin/android_print.c`, `vlib/builtin/segfault_handler_nix.c`,
      `vlib/os/execute_capture_nix.c`, `vlib/os/posix_spawn_nix.c`,

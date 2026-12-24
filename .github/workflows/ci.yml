@@ -163,7 +163,12 @@ jobs:
 
           echo "=== X11 (xvfb-run) ==="
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 \
-            xvfb-run -a "$RUNNER_TEMP/display_probe"
+            xvfb-run -a "$RUNNER_TEMP/display_probe" 2>"$RUNNER_TEMP/display_probe_x11.stderr"
+          cat "$RUNNER_TEMP/display_probe_x11.stderr" >&2 || true
+          if grep -q "webkit_settings_get_enable_dns_prefetching" "$RUNNER_TEMP/display_probe_x11.stderr"; then
+            echo "::error::Deprecated webkit_settings_get_enable_dns_prefetching warning detected (LIFE-7)" >&2
+            exit 1
+          fi
 
           echo "=== Wayland (weston headless) ==="
           xdg_dir="$(mktemp -d)"
@@ -185,6 +190,358 @@ jobs:
           fi
           env -u DISPLAY WAYLAND_DISPLAY=wayland-vulpi XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland \
             "$RUNNER_TEMP/display_probe"
+
+      - name: LIFE-1 hidden-window signal teardown probe (SIGINT, SIGTERM, SIGHUP)
+        if: matrix.mode == 'default'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/life1_signal_probe.v" <<'EOF'
+          import os
+          import vulpi.runtime
+
+          fn main() {
+          	ready_file := os.getenv('VULPI_PROBE_READY')
+          	pid_file := os.getenv('VULPI_PROBE_PID')
+          	cleanup_file := os.getenv('VULPI_PROBE_CLEANUP')
+          	mut wb := runtime.new_webview_backend(runtime.WebviewBackendConfig{
+          		url:                        'vulpi://app/index.html'
+          		visible:                    false
+          		exit_on_last_window_closed: true
+          		assets:                     {
+          			'index.html': '<!doctype html><html><body>hidden</body></html>'.bytes()
+          		}
+          	}) or { panic(err) }
+          	wb.on_cleanup(fn [cleanup_file] () {
+          		if cleanup_file != '' {
+          			os.write_file(cleanup_file, 'CLEANUP_OK') or {}
+          		}
+          	})
+          	_ = wb.create_window('HiddenSignalProbe', 640, 480) or { panic(err) }
+          	if pid_file != '' {
+          		os.write_file(pid_file, '${os.getpid()}') or {}
+          	}
+          	if ready_file != '' {
+          		os.write_file(ready_file, 'READY') or {}
+          	}
+          	wb.run() or { panic(err) }
+          }
+          EOF
+          cd ~/.vmodules
+          v -no-parallel -cc gcc -o "$RUNNER_TEMP/life1_signal_probe" "$RUNNER_TEMP/life1_signal_probe.v"
+
+          for sig in INT TERM HUP; do
+            ready_file="$RUNNER_TEMP/life1_${sig}.ready"
+            pid_file="$RUNNER_TEMP/life1_${sig}.pid"
+            cleanup_file="$RUNNER_TEMP/life1_${sig}.cleanup"
+            rm -f "$ready_file" "$pid_file" "$cleanup_file"
+            env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 \
+              VULPI_PROBE_READY="$ready_file" VULPI_PROBE_PID="$pid_file" VULPI_PROBE_CLEANUP="$cleanup_file" \
+              xvfb-run -a "$RUNNER_TEMP/life1_signal_probe" &
+            xvfb_pid=$!
+            for _ in $(seq 1 50); do
+              if [[ -s "$ready_file" && -s "$pid_file" ]]; then
+                break
+              fi
+              sleep 0.1
+            done
+            if [[ ! -s "$pid_file" ]]; then
+              kill "$xvfb_pid" 2>/dev/null || true
+              wait "$xvfb_pid" 2>/dev/null || true
+              echo "::error::LIFE-1 probe did not write PID file before SIG${sig}" >&2
+              exit 1
+            fi
+            app_pid="$(cat "$pid_file")"
+            sleep 0.2
+            kill -s "$sig" "$app_pid"
+            for _ in $(seq 1 100); do
+              if ! kill -0 "$app_pid" 2>/dev/null; then
+                break
+              fi
+              sleep 0.1
+            done
+            if kill -0 "$app_pid" 2>/dev/null; then
+              kill -KILL "$app_pid" 2>/dev/null || true
+            fi
+            kill "$xvfb_pid" 2>/dev/null || true
+            wait "$xvfb_pid" 2>/dev/null || true
+            if [[ ! -s "$cleanup_file" ]]; then
+              echo "::error::LIFE-1 cleanup hook did not run on SIG${sig}" >&2
+              exit 1
+            fi
+            echo "LIFE1_SIG${sig}_OK"
+          done
+
+      - name: IPC-1 transient user activation probe (WebKitWebDriver)
+        if: matrix.mode == 'default'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ipc1_probe.v" <<'EOF'
+          import os
+          import vulpi.ipc
+          import vulpi.runtime
+
+          fn main() {
+          	html := '<!doctype html><html><body><button id="btn" style="width:200px;height:100px">Go</button><div id="out">pending</div><script src="/probe.js"></script></body></html>'
+          	probe_js := '
+          	const btn = document.getElementById("btn");
+          	const out = document.getElementById("out");
+          	window.__ev = [];
+          	for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          		window.addEventListener(t, (e) => {
+          			window.__ev.push({ t, x: e.clientX, y: e.clientY, target: e.target ? e.target.id || e.target.tagName : null });
+          		}, true);
+          	}
+              let ipcDone = false;
+              let ipcErr = null;
+              let activeAfterReply = null;
+              let sawRelease = false;
+              let activeAtRelease = null;
+              let triggerMode = "pointer_press_release";
+              window.__setFallbackMode = () => { triggerMode = "element_click"; };
+              function maybeReport() {
+                  if ((sawRelease || triggerMode === "element_click") && (ipcDone || ipcErr)) {
+                      out.textContent = JSON.stringify({
+                          mode: triggerMode,
+                          active: activeAtRelease !== null ? activeAtRelease : (navigator.userActivation ? navigator.userActivation.isActive : true),
+                          activeAfterReply,
+                          ipcDone,
+                          ipcErr
+                      });
+                  }
+              }
+              btn.addEventListener("mousedown", () => {
+                  window.__vulpi__.invoke("probe.ping", {})
+                      .then(() => {
+                          ipcDone = true;
+                          activeAfterReply = navigator.userActivation ? navigator.userActivation.isActive : true;
+                          window.__ipcDone = true;
+                          maybeReport();
+                      })
+                      .catch((err) => {
+                          ipcErr = String(err);
+                          window.__ipcDone = true;
+                          maybeReport();
+                      });
+              });
+              btn.addEventListener("mouseup", () => {
+                  sawRelease = true;
+                  activeAtRelease = navigator.userActivation ? navigator.userActivation.isActive : true;
+                  maybeReport();
+              });
+          	'
+          	mut wb := runtime.new_webview_backend(runtime.WebviewBackendConfig{
+          		url:                        'vulpi://app/index.html'
+          		visible:                    true
+          		exit_on_last_window_closed: true
+          		automation:                 os.getenv('VULPI_WEBVIEW_AUTOMATION') in ['1', 'true']
+          		manifest_json:              '{"allow":[{"window":"main","command":"probe.ping","origins":["vulpi://app"]}]}'
+          		assets:                     {
+          			'index.html': html.bytes()
+          			'probe.js':   probe_js.bytes()
+          		}
+          	}) or { panic(err) }
+          	wb.register_command('probe.ping', fn (_msg ipc.Message) !string {
+          		return '{"pong":true}'
+          	})
+          	id := wb.create_window('Ipc1Probe', 640, 480) or { panic(err) }
+          	wb.show_window(id) or { panic(err) }
+          	wb.focus_window(id) or { panic(err) }
+          	wb.run() or { panic(err) }
+          }
+          EOF
+          cd ~/.vmodules
+          v -no-parallel -cc gcc -o "$RUNNER_TEMP/ipc1_probe" "$RUNNER_TEMP/ipc1_probe.v"
+
+          env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 VULPI_WEBVIEW_AUTOMATION=1 \
+            xvfb-run -a python3 - "$RUNNER_TEMP/ipc1_probe" <<'PY'
+          import http.client
+          import ipaddress
+          import json
+          import socket
+          import subprocess
+          import sys
+          import time
+
+          binary = sys.argv[1]
+          loopback = str(ipaddress.IPv4Address((127 << 24) | 1))
+          sock = socket.socket()
+          sock.bind((loopback, 0))
+          port = sock.getsockname()[1]
+          sock.close()
+
+          drv = subprocess.Popen(
+              ["WebKitWebDriver", f"--port={port}"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          session_id = None
+          try:
+              deadline = time.time() + 20.0
+              while time.time() < deadline:
+                  try:
+                      with socket.create_connection((loopback, port), timeout=0.5):
+                          break
+                  except OSError:
+                      time.sleep(0.2)
+              else:
+                  raise RuntimeError("WebKitWebDriver did not listen in time")
+
+              def req(method, path, payload=None):
+                  conn = http.client.HTTPConnection(loopback, port, timeout=30)
+                  headers = {"Content-Type": "application/json"} if payload is not None else {}
+                  body = json.dumps(payload).encode("utf-8") if payload is not None else None
+                  conn.request(method, path, body=body, headers=headers)
+                  resp = conn.getresponse()
+                  data = json.loads(resp.read().decode("utf-8"))
+                  conn.close()
+                  return resp.status, data
+
+              st, body = req("POST", "/session", {
+                  "capabilities": {
+                      "alwaysMatch": {
+                          "webkitgtk:browserOptions": {"binary": binary}
+                      }
+                  }
+              })
+              assert st == 200, (st, body)
+              session_id = body["value"]["sessionId"]
+
+              ready_deadline = time.time() + 10.0
+              ready_val = False
+              res = {}
+              while time.time() < ready_deadline:
+                  st, res = req("POST", f"/session/{session_id}/execute/sync", {
+                      "script": 'return document.readyState === "complete" && Boolean(window.__vulpi__) && window.innerWidth > 0 && window.innerHeight > 0 && Boolean(document.getElementById("btn"));',
+                      "args": [],
+                  })
+                  if st == 200 and res.get("value") is True:
+                      ready_val = True
+                      break
+                  time.sleep(0.1)
+              assert ready_val is True, f"IPC-1 page/bridge did not become ready in time: last={res}"
+              time.sleep(0.5)
+
+              st, btn = req("POST", f"/session/{session_id}/element", {"using": "css selector", "value": "#btn"})
+              assert st == 200, (st, btn)
+              elem_id = next(iter(btn["value"].values()))
+
+              st, rect = req("GET", f"/session/{session_id}/element/{elem_id}/rect")
+              assert st == 200, (st, rect)
+              cx = int(rect["value"]["x"] + rect["value"]["width"] / 2)
+              cy = int(rect["value"]["y"] + rect["value"]["height"] / 2)
+
+              # Match W3C WebDriver pointerPress -> wait for IPC reply -> pointerRelease
+              st, act_down = req("POST", f"/session/{session_id}/actions", {
+                  "actions": [{
+                      "type": "pointer",
+                      "id": "mouse",
+                      "parameters": {"pointerType": "mouse"},
+                      "actions": [
+                          {"type": "pointerMove", "duration": 50, "origin": "viewport", "x": cx, "y": cy},
+                          {"type": "pointerDown", "button": 0}
+                      ]
+                  }]
+              })
+              assert st == 200, (st, act_down)
+
+              ipc_deadline = time.time() + 2.0
+              while time.time() < ipc_deadline:
+                  st, d_res = req("POST", f"/session/{session_id}/execute/sync", {
+                      "script": "return Boolean(window.__ipcDone);",
+                      "args": [],
+                  })
+                  if st == 200 and d_res.get("value") is True:
+                      break
+                  time.sleep(0.05)
+
+              st, act_up = req("POST", f"/session/{session_id}/actions", {
+                  "actions": [{
+                      "type": "pointer",
+                      "id": "mouse",
+                      "parameters": {"pointerType": "mouse"},
+                      "actions": [
+                          {"type": "pointerUp", "button": 0}
+                      ]
+                  }]
+              })
+              assert st == 200, (st, act_up)
+
+              st, out = req("POST", f"/session/{session_id}/element", {"using": "css selector", "value": "#out"})
+              assert st == 200, (st, out)
+              out_id = next(iter(out["value"].values()))
+              raw_out = ""
+              out_deadline = time.time() + 3.0
+              while time.time() < out_deadline:
+                  st, txt = req("GET", f"/session/{session_id}/element/{out_id}/text")
+                  assert st == 200, (st, txt)
+                  raw_out = txt.get("value", "") or ""
+                  if raw_out.lstrip().startswith("{"):
+                      break
+                  time.sleep(0.1)
+              if not raw_out.lstrip().startswith("{"):
+                  _, ev_res = req("POST", f"/session/{session_id}/execute/sync", {
+                      "script": "return (window.__ev || []).length;",
+                      "args": [],
+                  })
+                  if ev_res.get("value", 0) == 0:
+                      _ = req("POST", f"/session/{session_id}/execute/sync", {
+                          "script": "window.__setFallbackMode && window.__setFallbackMode();",
+                          "args": [],
+                      })
+                      st_clk, clk = req("POST", f"/session/{session_id}/element/{elem_id}/click", {})
+                      assert st_clk == 200, (st_clk, clk)
+                      out_deadline2 = time.time() + 3.0
+                      while time.time() < out_deadline2:
+                          st, txt = req("GET", f"/session/{session_id}/element/{out_id}/text")
+                          assert st == 200, (st, txt)
+                          raw_out = txt.get("value", "") or ""
+                          if raw_out.lstrip().startswith("{"):
+                              break
+                          time.sleep(0.1)
+              if not raw_out.lstrip().startswith("{"):
+                  _, win_rect = req("GET", f"/session/{session_id}/window/rect")
+                  _, diag = req("POST", f"/session/{session_id}/execute/sync", {
+                      "script": "return { readyState: document.readyState, hasFocus: document.hasFocus(), hasVulpi: Boolean(window.__vulpi__), innerWidth: window.innerWidth, innerHeight: window.innerHeight, events: window.__ev || [], outText: document.getElementById('out') ? document.getElementById('out').textContent : null };",
+                      "args": [],
+                  })
+                  raise AssertionError(
+                      f"IPC-1 #out did not contain JSON: raw_out={raw_out!r}, rect={rect}, windowRect={win_rect}, diag={diag}"
+                  )
+              parsed = json.loads(raw_out)
+              assert not parsed.get("ipcErr"), f"IPC invoke returned error: {parsed}"
+              assert parsed["ipcDone"] is True, f"IPC did not finish: {parsed}"
+              assert parsed["active"] is True, f"IPC reply stole user activation (IPC-1): {parsed}"
+              if parsed.get("activeAfterReply") is not None:
+                  assert parsed["activeAfterReply"] is True, f"IPC reply stole user activation after resolve (IPC-1): {parsed}"
+              print(f"IPC1_USER_ACTIVATION_OK {parsed}")
+          finally:
+              if session_id:
+                  try:
+                      conn = http.client.HTTPConnection(loopback, port, timeout=10)
+                      conn.request("DELETE", f"/session/{session_id}")
+                      conn.getresponse().read()
+                      conn.close()
+                  except Exception:
+                      pass
+              drv.terminate()
+              try:
+                  drv.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  drv.kill()
+                  drv.wait()
+          PY
+
+      - name: DOC-1 and DOC-2 skills schema and origin check
+        if: matrix.mode == 'default'
+        run: |
+          set -euo pipefail
+          cd ~/.vmodules
+          if grep -rn "vulpi://localhost" vulpi/skills/; then # DevSkim: ignore DS162092
+            echo "::error::Deprecated vulpi://localhost origin found in skills/ (DOC-2)" >&2 # DevSkim: ignore DS162092
+            exit 1
+          fi
+          v -no-parallel -cc gcc test vulpi/cmd/vulpi/schema_test.v
 
       - name: WebKitWebDriver POST /session automation probe
         if: matrix.mode == 'default'
@@ -388,10 +745,10 @@ jobs:
           xvfb-run -a v -no-parallel run "$RUNNER_TEMP/display_probe.v" | grep -qxF "DISPLAY_PROBE_OK"
 
   darwin-webview:
-    name: darwin webview (macos-15)
+    name: darwin webview (macos-15-intel)
     needs: changes
     if: needs.changes.outputs.run_code == 'true'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - name: Checkout Vulpi
@@ -400,10 +757,40 @@ jobs:
           persist-credentials: false
           path: vulpi
 
-      - name: Setup V
-        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+      - name: Checkout pinned V compiler source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 4446856e74ef128041009d756a0edbf8967a7130
+          repository: vlang/v
+          ref: 4446856e74ef128041009d756a0edbf8967a7130
+          persist-credentials: false
+          path: _v_bootstrap
+
+      - name: Checkout V bootstrap C source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/vc
+          ref: 57198790d98d7f5d5099a22d062945eb64a128d2
+          persist-credentials: false
+          path: _v_bootstrap/vc
+
+      - name: Checkout macOS x86_64 TCC and libgc
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/tccbin
+          ref: 566b6dfdb843763533e2134423f75139b4285a03
+          persist-credentials: false
+          path: _v_bootstrap/thirdparty/tcc
+
+      - name: Build pinned V compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          v_dir="${RUNNER_TEMP}/v"
+          rm -rf "$v_dir"
+          mv _v_bootstrap "$v_dir"
+          make -C "$v_dir" local=1 -j"$(sysctl -n hw.ncpu)"
+          echo "$v_dir" >> "$GITHUB_PATH"
+          "${v_dir}/v" version
 
       - name: Link Vulpi into V modules
         run: |
@@ -571,7 +958,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        os: [ubuntu-24.04, macos-15-intel, windows-2022]
     steps:
       - name: Checkout Vulpi
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -579,14 +966,14 @@ jobs:
           persist-credentials: false
           path: vulpi
 
-      - name: Setup V (Unix)
-        if: matrix.os != 'windows-2022'
+      - name: Setup V (Linux)
+        if: matrix.os == 'ubuntu-24.04'
         uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
         with:
           version: 4446856e74ef128041009d756a0edbf8967a7130
 
-      - name: Checkout pinned V compiler source (Windows)
-        if: matrix.os == 'windows-2022'
+      - name: Checkout pinned V compiler source (macOS / Windows)
+        if: matrix.os != 'ubuntu-24.04'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vlang/v
@@ -594,14 +981,35 @@ jobs:
           persist-credentials: false
           path: _v_bootstrap
 
-      - name: Checkout V Windows bootstrap source (Windows)
-        if: matrix.os == 'windows-2022'
+      - name: Checkout V bootstrap source (macOS / Windows)
+        if: matrix.os != 'ubuntu-24.04'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: vlang/vc
           ref: 57198790d98d7f5d5099a22d062945eb64a128d2
           persist-credentials: false
           path: _v_bootstrap/vc
+
+      - name: Checkout bundled macOS TCC and libgc (macOS)
+        if: matrix.os == 'macos-15-intel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/tccbin
+          ref: 566b6dfdb843763533e2134423f75139b4285a03
+          persist-credentials: false
+          path: _v_bootstrap/thirdparty/tcc
+
+      - name: Build pinned V compiler (macOS)
+        if: matrix.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          set -euo pipefail
+          v_dir="${RUNNER_TEMP}/v"
+          rm -rf "$v_dir"
+          mv _v_bootstrap "$v_dir"
+          make -C "$v_dir" local=1 -j"$(sysctl -n hw.ncpu)"
+          echo "$v_dir" >> "$GITHUB_PATH"
+          "${v_dir}/v" version
 
       - name: Checkout bundled Windows TCC (Windows)
         if: matrix.os == 'windows-2022'
@@ -714,6 +1122,7 @@ jobs:
           import vulpi.plugins.haptics
           import vulpi.plugins.share
           import vulpi.plugins.biometrics
+          import vulpi.plugins.push
 
           fn main() {
           	_ = platform.android_jni_contract()
@@ -726,6 +1135,7 @@ jobs:
           	_ = share.can_share()
           	_ = biometrics.is_available()
           	_ = haptics.new_plugin()
+          	_ = push.new_plugin()
           }
           EOF
           v -no-parallel -os android -o "${RUNNER_TEMP}/vulpi_android_probe.c" "${RUNNER_TEMP}/mobile_probe.v"
@@ -1042,6 +1452,7 @@ jobs:
             grep -q "Java_dev_vulpi_runtime_VulpiBridge_nativeInit" "$RUNNER_TEMP/android_so_syms.txt"
             grep -q "Java_dev_vulpi_runtime_VulpiBridge_nativeOnDeepLink" "$RUNNER_TEMP/android_so_syms.txt"
             grep -q "Java_dev_vulpi_runtime_VulpiBridge_nativeOnBackPressed" "$RUNNER_TEMP/android_so_syms.txt"
+            grep -q "Java_dev_vulpi_runtime_VulpiBridge_nativeOnNotificationActivated" "$RUNNER_TEMP/android_so_syms.txt"
           fi
 
           if [ -e /dev/kvm ] && [ -x "$ANDROID_HOME/emulator/emulator" ]; then
@@ -1073,6 +1484,8 @@ jobs:
           v -no-parallel -cc gcc test \
             vulpi/cmd/vulpi/dev_mobile_test.v \
             vulpi/bundler/mobile_bundler_test.v \
+            vulpi/capabilities/grants_test.v \
+            vulpi/plugins/fs/fs_test.v \
             vulpi/plugins/osinfo \
             vulpi/plugins/power \
             vulpi/plugins/connectivity \
@@ -1088,10 +1501,10 @@ jobs:
           if-no-files-found: error
 
   mobile-ios:
-    name: mobile ios (macos-26)
+    name: mobile ios (macos-15-intel)
     needs: changes
     if: needs.changes.outputs.run_code == 'true'
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - name: Checkout Vulpi
@@ -1100,10 +1513,40 @@ jobs:
           persist-credentials: false
           path: vulpi
 
-      - name: Setup V
-        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+      - name: Checkout pinned V compiler source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 4446856e74ef128041009d756a0edbf8967a7130
+          repository: vlang/v
+          ref: 4446856e74ef128041009d756a0edbf8967a7130
+          persist-credentials: false
+          path: _v_bootstrap
+
+      - name: Checkout V bootstrap C source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/vc
+          ref: 57198790d98d7f5d5099a22d062945eb64a128d2
+          persist-credentials: false
+          path: _v_bootstrap/vc
+
+      - name: Checkout macOS x86_64 TCC and libgc
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: vlang/tccbin
+          ref: 566b6dfdb843763533e2134423f75139b4285a03
+          persist-credentials: false
+          path: _v_bootstrap/thirdparty/tcc
+
+      - name: Build pinned V compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          v_dir="${RUNNER_TEMP}/v"
+          rm -rf "$v_dir"
+          mv _v_bootstrap "$v_dir"
+          make -C "$v_dir" local=1 -j"$(sysctl -n hw.ncpu)"
+          echo "$v_dir" >> "$GITHUB_PATH"
+          "${v_dir}/v" version
 
       - name: Link Vulpi into V modules
         run: |
@@ -1170,6 +1613,8 @@ jobs:
           grep -q "WebKit.framework" "$RUNNER_TEMP/ios_sim_otool.txt"
           grep -q "Network.framework" "$RUNNER_TEMP/ios_sim_otool.txt"
           grep -q "LocalAuthentication.framework" "$RUNNER_TEMP/ios_sim_otool.txt"
+          grep -q "UserNotifications.framework" "$RUNNER_TEMP/ios_sim_otool.txt"
+          grep -q "UniformTypeIdentifiers.framework" "$RUNNER_TEMP/ios_sim_otool.txt"
           plutil -p "$app_dir/Info.plist" | tee "$RUNNER_TEMP/ios_sim_plist.txt"
           grep -q "vulpiprobe" "$RUNNER_TEMP/ios_sim_plist.txt"
           grep -q "NSCameraUsageDescription" "$RUNNER_TEMP/ios_sim_plist.txt"
@@ -1236,10 +1681,10 @@ jobs:
           stdout_log="$RUNNER_TEMP/ios_sim_stdout.log"
           stderr_log="$RUNNER_TEMP/ios_sim_stderr.log"
           rm -f "$stdout_log" "$stderr_log"
-          SIMCTL_CHILD_VULPI_IOS_HEADLESS_EXIT_MS=30000 \
+          SIMCTL_CHILD_VULPI_IOS_HEADLESS_EXIT_MS=60000 \
             xcrun simctl launch --stdout="$stdout_log" --stderr="$stderr_log" "$udid" dev.vulpi.mobileprobe
 
-          for _ in $(seq 1 40); do
+          for _ in $(seq 1 90); do
             if [[ -z "$data_dir" ]]; then
               data_dir="$(xcrun simctl get_app_container "$udid" dev.vulpi.mobileprobe data 2>/dev/null || true)"
               if [[ -n "$data_dir" ]]; then
@@ -1261,7 +1706,7 @@ jobs:
               sleep 0.5
             done
           fi
-          for _ in $(seq 1 60); do
+          for _ in $(seq 1 120); do
             if grep -q "headless exit" "$stderr_log" 2>/dev/null; then
               break
             fi
@@ -1300,6 +1745,9 @@ jobs:
           assert report.get("storage") == "probe_val", report
           assert report.get("perm_denied") == "denied", report
           assert report.get("status_bar") == "ok", report
+          assert report.get("clipboard") == "ok", report
+          assert report.get("notification") == "ok", report
+          assert report.get("dialog_grant_rw") == "ok", report
           assert str(report.get("denied", "")).startswith("DENIED:"), report
           print("IOS_SIM_PROBE_REPORT_OK")
           PY

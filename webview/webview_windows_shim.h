@@ -7,6 +7,7 @@
 #define VULPI_WEBVIEW_WINDOWS_SHIM_H
 
 #include "menu_native.h"
+#include "window_options_native.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,14 +27,24 @@ typedef void (*VulpiWv2HeaderCallback)(void *ctx, const char *name, const char *
 // VulpiWv2OversizeCallback notifies V of an oversized WebMessage envelope prefix.
 typedef void (*VulpiWv2OversizeCallback)(void *ctx, const char *prefix);
 
+// VulpiWv2BodyLimitCallback returns a per-command request body limit in bytes (<= 0 = default).
+typedef int (*VulpiWv2BodyLimitCallback)(void *ctx, const char *uri);
+
 // VulpiWv2PageLoadCallback notifies V of main-frame navigation phases (0=started, 1=committed, 2=finished).
 typedef void (*VulpiWv2PageLoadCallback)(void *ctx, int phase, const char *url);
+
+// VulpiWv2LoadFailedCallback notifies V when navigation completes with a non-cancelled error.
+typedef void (*VulpiWv2LoadFailedCallback)(void *ctx, const char *url, const char *err_msg, int err_code);
+
+// VulpiWv2ProcessTermCallback notifies V when the WebView2 browser/renderer process fails.
+typedef void (*VulpiWv2ProcessTermCallback)(void *ctx, int kind_code);
 
 // VulpiWv2CloseCallback returns 1 to veto closing the window, 0 to allow close.
 typedef int (*VulpiWv2CloseCallback)(void *ctx);
 
 // VulpiWv2NavCallback returns 1 to allow navigation/popup, 0 to cancel.
-typedef int (*VulpiWv2NavCallback)(void *ctx, const char *url, int is_popup, int is_main_frame);
+// phase: 0=request, 1=new_window(popup); is_main_frame: 1=main, 0=subframe.
+typedef int (*VulpiWv2NavCallback)(void *ctx, int phase, const char *url, int is_main_frame);
 
 // VulpiWv2RuleCallback returns 1 to block a subresource request under content rules.
 typedef int (*VulpiWv2RuleCallback)(void *ctx, const char *url, const char *resource_type);
@@ -60,8 +71,14 @@ void vulpi_wv2_init_dispatcher(void);
 // vulpi_wv2_scheme_request_headers iterates incoming HTTP request headers.
 void vulpi_wv2_scheme_request_headers(void *req_ctx, VulpiWv2HeaderCallback cb, void *ctx);
 
+// vulpi_wv2_scheme_request_frame_info extracts frame kind and Origin header.
+void vulpi_wv2_scheme_request_frame_info(void *req_ctx, int *out_frame_kind, char *origin_buf, int origin_cap);
+
 // vulpi_wv2_scheme_request_body copies incoming HTTP request body bytes (`vulpi_wv2_free_bytes`).
 void *vulpi_wv2_scheme_request_body(void *req_ctx, int *out_len);
+
+// vulpi_wv2_scheme_request_body_status reports body overflow or stream read errors.
+void vulpi_wv2_scheme_request_body_status(void *req_ctx, int *out_too_large, int *out_read_error);
 
 // vulpi_wv2_scheme_reply completes a WebResourceRequested callback (sync or async).
 void vulpi_wv2_scheme_reply(void *req_ctx, int status, const char *reason,
@@ -81,6 +98,21 @@ void *vulpi_wv2_create(const char *title, int width, int height,
     VulpiWv2GeometryCallback geo_cb, VulpiWv2DndCallback dnd_cb,
     void *ctx, int timeout_ms, long *out_hresult);
 
+// vulpi_wv2_create_with_options builds the Win32 window and WebView2 controller with full window options.
+void *vulpi_wv2_create_with_options(const char *title, int width, int height,
+    const char *adapter_and_bridge_script, const char *user_data_folder,
+    const char *app_id, const char *custom_schemes_csv,
+    const VulpiWindowOptions *opts, int drag_drop_enabled, int debug,
+    int allow_devtools_release, int visible, int exit_on_last, int automation,
+    int disable_preconnect, int disable_webrtc, int has_content_rules,
+    int graceful_signal_quit, int max_payload_bytes,
+    VulpiWv2MessageCallback callback, VulpiWv2OversizeCallback oversize_cb,
+    VulpiWv2SchemeCallback scheme_cb, VulpiWv2NavCallback nav_cb,
+    VulpiWv2PageLoadCallback page_load_cb, VulpiWv2CloseCallback close_cb,
+    VulpiWv2RuleCallback rule_cb, VulpiWv2GeometryCallback geo_cb,
+    VulpiWv2DndCallback dnd_cb, int *harden_mask_out, void *ctx,
+    int timeout_ms, long *out_hresult);
+
 // vulpi_wv2_create_ex builds the Win32 window and WebView2 controller with extended lifecycle hooks.
 void *vulpi_wv2_create_ex(const char *title, int width, int height,
     const char *adapter_and_bridge_script, const char *user_data_folder,
@@ -98,6 +130,18 @@ void *vulpi_wv2_create_ex(const char *title, int width, int height,
 
 // vulpi_wv2_set_content_rules_active toggles WebView2 WebResourceRequested rule filtering.
 void vulpi_wv2_set_content_rules_active(void *handle, int active);
+
+// vulpi_wv2_set_lifecycle_callbacks registers navigation failure and process failed callbacks.
+void vulpi_wv2_set_lifecycle_callbacks(void *handle, VulpiWv2LoadFailedCallback load_failed_cb, VulpiWv2ProcessTermCallback process_term_cb);
+
+// vulpi_wv2_set_payload_limit_hooks updates the max payload ceiling and per-command URI body limit callback.
+void vulpi_wv2_set_payload_limit_hooks(void *handle, int max_payload_bytes, VulpiWv2BodyLimitCallback body_limit_cb);
+
+// vulpi_wv2_set_devtools_shortcut toggles Ctrl+Shift+I devtools shortcut in non-release builds.
+void vulpi_wv2_set_devtools_shortcut(void *handle, int enabled);
+
+// vulpi_wv2_schedule_show_fallback schedules auto-show of a hidden window after `timeout_ms`.
+void vulpi_wv2_schedule_show_fallback(void *handle, int timeout_ms);
 
 // vulpi_wv2_destroy closes the controller/window and quits only on the last window.
 void vulpi_wv2_destroy(void *handle);
@@ -148,6 +192,9 @@ void vulpi_wv2_unmaximize(void *handle);
 // vulpi_wv2_minimize minimizes the Win32 window.
 void vulpi_wv2_minimize(void *handle);
 
+// vulpi_wv2_unminimize restores a minimized Win32 window.
+void vulpi_wv2_unminimize(void *handle);
+
 // vulpi_wv2_is_maximized reports whether the Win32 window is zoomed (1/0).
 int vulpi_wv2_is_maximized(void *handle);
 
@@ -159,6 +206,36 @@ int vulpi_wv2_is_fullscreen(void *handle);
 
 // vulpi_wv2_set_fullscreen toggles borderless monitor fullscreen on Win32.
 void vulpi_wv2_set_fullscreen(void *handle, int enabled);
+
+// vulpi_wv2_set_decorations toggles Win32 window chrome borders and caption.
+void vulpi_wv2_set_decorations(void *handle, int enabled);
+
+// vulpi_wv2_set_always_on_top pins or unpins the Win32 window above normal windows.
+void vulpi_wv2_set_always_on_top(void *handle, int enabled);
+
+// vulpi_wv2_set_always_on_bottom pins or unpins the Win32 window below normal windows.
+void vulpi_wv2_set_always_on_bottom(void *handle, int enabled);
+
+// vulpi_wv2_set_resizable toggles WS_THICKFRAME resizability on Win32.
+void vulpi_wv2_set_resizable(void *handle, int enabled);
+
+// vulpi_wv2_set_closable toggles SC_CLOSE and user close veto on Win32.
+void vulpi_wv2_set_closable(void *handle, int enabled);
+
+// vulpi_wv2_set_minimizable toggles WS_MINIMIZEBOX on Win32.
+void vulpi_wv2_set_minimizable(void *handle, int enabled);
+
+// vulpi_wv2_set_maximizable toggles WS_MAXIMIZEBOX on Win32.
+void vulpi_wv2_set_maximizable(void *handle, int enabled);
+
+// vulpi_wv2_set_min_size updates WM_GETMINMAXINFO minimum dimensions (0 clears an axis).
+void vulpi_wv2_set_min_size(void *handle, int w, int h);
+
+// vulpi_wv2_set_max_size updates WM_GETMINMAXINFO maximum dimensions (0 clears an axis).
+void vulpi_wv2_set_max_size(void *handle, int w, int h);
+
+// vulpi_wv2_center centers the Win32 window on its current monitor work area.
+void vulpi_wv2_center(void *handle);
 
 // vulpi_wv2_get_geometry reads client size, frame size, position, and scale factor.
 void vulpi_wv2_get_geometry(void *handle, int *inner_w, int *inner_h,
@@ -188,6 +265,7 @@ int vulpi_wv2_is_visible(void *handle);
 int vulpi_wv2_set_window_icon_file(void *handle, const char *path);
 int vulpi_wv2_set_window_icon_rgba(void *handle, const unsigned char *rgba, int w, int h);
 void vulpi_wv2_set_menu_hooks(void *handle, VulpiMenuCheckToggleFn check_fn, void *check_ctx, const char *closed_script);
+void vulpi_wv2_menu_set_action_cb(void *cb);
 
 // vulpi_wv2_is_closed reports the handle closed flag (1/0).
 int vulpi_wv2_is_closed(void *handle);
@@ -197,6 +275,19 @@ void vulpi_wv2_run(void *handle);
 
 // Install a window menu bar or clear it when count is zero.
 int vulpi_wv2_menu_set(void *handle, const VulpiMenuEntry *entries, int count);
+
+// Update native Win32 menu item enabled state in-place without rebuilding HMENU.
+int vulpi_wv2_menu_update_item_enabled(void *handle, const char *id, int enabled);
+
+// Update native Win32 menu item check state in-place without rebuilding HMENU.
+int vulpi_wv2_menu_update_item_checked(void *handle, const char *id, int checked);
+
+// Update a single Win32 menu item accelerator and label in-place.
+int vulpi_wv2_menu_update_item_accelerator(void *handle, const char *id, const char *accel);
+
+// Atomically update multiple Win32 menu item accelerators and HACCEL in-place.
+int vulpi_wv2_menu_update_accelerators(void *handle, const char * const *ids,
+    const char * const *accels, int count);
 
 // Queue a native popup at the pointer; it is tracked by the message loop.
 int vulpi_wv2_menu_popup(void *handle, const VulpiMenuEntry *entries, int count);

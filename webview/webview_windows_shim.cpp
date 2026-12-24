@@ -479,9 +479,12 @@ struct VulpiWv2Handle {
     ICoreWebView2 *webview = nullptr;
     VulpiWv2MessageCallback callback = nullptr;
     VulpiWv2OversizeCallback oversize_cb = nullptr;
+    VulpiWv2BodyLimitCallback body_limit_cb = nullptr;
     VulpiWv2SchemeCallback scheme_cb = nullptr;
     VulpiWv2NavCallback nav_cb = nullptr;
     VulpiWv2PageLoadCallback page_load_cb = nullptr;
+    VulpiWv2LoadFailedCallback load_failed_cb = nullptr;
+    VulpiWv2ProcessTermCallback process_term_cb = nullptr;
     VulpiWv2CloseCallback close_cb = nullptr;
     VulpiWv2RuleCallback rule_cb = nullptr;
     VulpiWv2GeometryCallback geo_cb = nullptr;
@@ -494,14 +497,23 @@ struct VulpiWv2Handle {
     std::vector<std::string> custom_schemes;
     std::vector<std::string> menu_scripts;
     std::vector<int> menu_roles;
+    std::vector<int> menu_emit_event_only;
     std::vector<std::string> menu_about;
     std::vector<std::string> menu_ids;
     std::vector<int> menu_is_check;
     std::vector<int> menu_checked;
+    std::vector<int> menu_kinds;
+    std::vector<int> menu_enabled;
+    std::vector<std::string> menu_labels;
+    std::vector<std::string> menu_accels;
+    std::vector<int> menu_accel_modes;
+    std::vector<HMENU> menu_parents;
+    std::vector<UINT> menu_positions;
     HACCEL menu_accel = nullptr;
     HMENU pending_popup = nullptr;
     std::vector<std::string> popup_scripts;
     std::vector<int> popup_roles;
+    std::vector<int> popup_emit_event_only;
     std::vector<std::string> popup_about;
     std::vector<std::string> popup_ids;
     std::vector<int> popup_is_check;
@@ -517,10 +529,24 @@ struct VulpiWv2Handle {
     HICON icon_small = nullptr;
     int min_width = 0;
     int min_height = 0;
+    int max_width = 0;
+    int max_height = 0;
     int resizable = 1;
+    int decorations = 1;
+    int custom_titlebar = 0;
+    int transparent = 0;
+    int always_on_top = 0;
+    int always_on_bottom = 0;
+    int closable = 1;
+    int minimizable = 1;
+    int maximizable = 1;
     int drag_drop_enabled = 1;
+    int autoplay = 0;
+    int element_fullscreen = 1;
     int debug_flag = 0;
     int allow_devtools_release = 0;
+    int devtools_shortcut_enabled = 0;
+    int show_fallback_timeout_ms = 0;
     int visible_flag = 1;
     int exit_on_last = 1;
     int automation_flag = 0;
@@ -531,6 +557,7 @@ struct VulpiWv2Handle {
     bool counted_closed = false;
     bool create_done = false;
     bool is_fullscreen = false;
+    bool element_fullscreen_active = false;
     LONG_PTR saved_style = 0;
     WINDOWPLACEMENT saved_placement{};
     HRESULT create_hr = S_OK;
@@ -546,6 +573,9 @@ struct VulpiWv2SchemeRequestCtx {
     ICoreWebView2WebResourceRequestedEventArgs *args = nullptr;
     ICoreWebView2Deferral *deferral = nullptr;
     DWORD ui_tid = 0;
+    int resource_ctx = 0;
+    bool body_too_large = false;
+    bool body_read_error = false;
     std::vector<std::pair<std::string, std::string>> headers;
     std::vector<unsigned char> body;
 };
@@ -741,20 +771,55 @@ std::string build_about_text(const VulpiMenuEntry &entry) {
     return out.empty() ? std::string("About") : out;
 }
 
+static VulpiMenuActionFn g_vulpi_wv2_menu_action_cb = nullptr;
+
+extern "C" void vulpi_wv2_menu_set_action_cb(void *cb) {
+    g_vulpi_wv2_menu_action_cb = reinterpret_cast<VulpiMenuActionFn>(cb);
+}
+
+static const char *default_win32_role_accel(int role) {
+    switch (role) {
+        case 3: return "Ctrl+X";
+        case 4: return "Ctrl+C";
+        case 5: return "Ctrl+V";
+        case 6: return "Ctrl+A";
+        case 11: return "Alt+F4";
+        case 14: return "Ctrl+Z";
+        case 15: return "Ctrl+Y";
+        default: return nullptr;
+    }
+}
+
 HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
     bool application, std::vector<std::string> &scripts,
-    std::vector<int> &roles, std::vector<std::string> &about_texts,
+    std::vector<int> &roles, std::vector<int> &emit_events,
+    std::vector<std::string> &about_texts,
     std::vector<std::string> &ids, std::vector<int> &is_checks,
-    std::vector<int> &checkeds, std::vector<ACCEL> &accels) {
+    std::vector<int> &checkeds, std::vector<ACCEL> &accels,
+    std::vector<int> *out_kinds = nullptr,
+    std::vector<int> *out_enabled = nullptr,
+    std::vector<std::string> *out_labels = nullptr,
+    std::vector<std::string> *out_accels = nullptr,
+    std::vector<HMENU> *out_parents = nullptr,
+    std::vector<UINT> *out_positions = nullptr,
+    std::vector<int> *out_accel_modes = nullptr) {
     HMENU root = application ? CreateMenu() : CreatePopupMenu();
     if (root == nullptr) return nullptr;
     std::vector<HMENU> parents(static_cast<size_t>(count), nullptr);
     scripts.resize(static_cast<size_t>(count));
     roles.assign(static_cast<size_t>(count), 0);
+    emit_events.assign(static_cast<size_t>(count), 0);
     about_texts.resize(static_cast<size_t>(count));
     ids.resize(static_cast<size_t>(count));
     is_checks.assign(static_cast<size_t>(count), 0);
     checkeds.assign(static_cast<size_t>(count), 0);
+    if (out_kinds) out_kinds->assign(static_cast<size_t>(count), 0);
+    if (out_enabled) out_enabled->assign(static_cast<size_t>(count), 0);
+    if (out_labels) out_labels->resize(static_cast<size_t>(count));
+    if (out_accels) out_accels->resize(static_cast<size_t>(count));
+    if (out_parents) out_parents->assign(static_cast<size_t>(count), nullptr);
+    if (out_positions) out_positions->assign(static_cast<size_t>(count), 0);
+    if (out_accel_modes) out_accel_modes->assign(static_cast<size_t>(count), 0);
     for (int i = 0; i < count; ++i) {
         const VulpiMenuEntry &entry = entries[i];
         HMENU parent = entry.parent < 0 ? root : parents[entry.parent];
@@ -764,30 +829,57 @@ HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
         UINT flags = entry.enabled ? MF_ENABLED : MF_GRAYED;
         if (entry.is_check && entry.checked) flags |= MF_CHECKED;
         BOOL ok = FALSE;
+        int pos_before = GetMenuItemCount(parent);
         if (entry.kind == 2 || entry.role == 1) {
             ok = AppendMenuW(parent, MF_SEPARATOR, 0, nullptr);
         } else {
-            std::wstring label = literal_menu_label(entry.label, entry.kind == 0 ? entry.accelerator : nullptr);
+            const char *display_accel = nullptr;
+            if (entry.kind == 0 && entry.accelerator_mode != 1) {
+                if (entry.accelerator != nullptr && entry.accelerator[0] != '\0') {
+                    display_accel = entry.accelerator;
+                } else if (entry.accelerator_mode == 2 && application) {
+                    display_accel = default_win32_role_accel(entry.role);
+                }
+            }
+            std::wstring label = literal_menu_label(entry.label, display_accel);
             if (entry.kind == 1) {
                 HMENU child = CreatePopupMenu();
                 if (child != nullptr) {
                     ok = AppendMenuW(parent, flags | MF_POPUP,
                         reinterpret_cast<UINT_PTR>(child), label.c_str());
-                    if (ok) parents[i] = child;
-                    else DestroyMenu(child);
+                    if (ok) {
+                        parents[i] = child;
+                        if (entry.id != nullptr) ids[i] = entry.id;
+                        if (out_kinds) (*out_kinds)[i] = entry.kind;
+                        if (out_enabled) (*out_enabled)[i] = entry.enabled ? 1 : 0;
+                        if (out_labels && entry.label != nullptr) (*out_labels)[i] = entry.label;
+                        if (out_parents) (*out_parents)[i] = parent;
+                        if (out_positions && pos_before >= 0) (*out_positions)[i] = static_cast<UINT>(pos_before);
+                    } else {
+                        DestroyMenu(child);
+                    }
                 }
             } else {
                 ok = AppendMenuW(parent, flags | MF_STRING,
                     static_cast<UINT_PTR>(i + 1), label.c_str());
-                if (ok && entry.enabled) {
+                if (ok) {
                     if (entry.script != nullptr) scripts[i] = entry.script;
                     if (entry.id != nullptr) ids[i] = entry.id;
                     roles[i] = entry.role;
+                    emit_events[i] = entry.emit_event_only;
                     is_checks[i] = entry.is_check;
                     checkeds[i] = entry.checked;
                     if (entry.role == 2) about_texts[i] = build_about_text(entry);
+                    if (out_kinds) (*out_kinds)[i] = entry.kind;
+                    if (out_enabled) (*out_enabled)[i] = entry.enabled ? 1 : 0;
+                    if (out_labels && entry.label != nullptr) (*out_labels)[i] = entry.label;
+                    if (out_accels && display_accel != nullptr) (*out_accels)[i] = display_accel;
+                    if (out_parents) (*out_parents)[i] = parent;
+                    if (out_positions && pos_before >= 0) (*out_positions)[i] = static_cast<UINT>(pos_before);
+                    if (out_accel_modes) (*out_accel_modes)[i] = entry.accelerator_mode;
                     ACCEL ac{};
-                    if (parse_win32_accel(entry.accelerator, static_cast<UINT>(i + 1), &ac)) {
+                    if (entry.accelerator_mode == 0 && entry.enabled &&
+                        parse_win32_accel(entry.accelerator, static_cast<UINT>(i + 1), &ac)) {
                         accels.push_back(ac);
                     }
                 }
@@ -804,6 +896,7 @@ HMENU build_native_menu(const VulpiMenuEntry *entries, int count,
 void dispatch_menu_action(VulpiWv2Handle *handle,
     const std::vector<std::string> &scripts,
     const std::vector<int> &roles,
+    const std::vector<int> &emit_events,
     const std::vector<std::string> &about_texts,
     const std::vector<std::string> &ids,
     const std::vector<int> &is_checks,
@@ -812,6 +905,7 @@ void dispatch_menu_action(VulpiWv2Handle *handle,
     if (handle == nullptr || handle->closed || id == 0 || id > scripts.size()) return;
     size_t idx = id - 1;
     int role = idx < roles.size() ? roles[idx] : 0;
+    int emit_only = idx < emit_events.size() ? emit_events[idx] : 0;
     if (idx < is_checks.size() && is_checks[idx] != 0) {
         int next_checked = (idx < checkeds.size() && checkeds[idx] != 0) ? 0 : 1;
         if (idx < checkeds.size()) checkeds[idx] = next_checked;
@@ -825,6 +919,13 @@ void dispatch_menu_action(VulpiWv2Handle *handle,
     if (role == 2) {
         std::wstring msg = utf8_to_utf16(idx < about_texts.size() ? about_texts[idx].c_str() : "About");
         MessageBoxW(handle->hwnd, msg.c_str(), L"About", MB_OK | MB_ICONINFORMATION);
+    } else if (emit_only != 0) {
+        if (g_vulpi_wv2_menu_action_cb != nullptr && idx < ids.size() && !ids[idx].empty()) {
+            g_vulpi_wv2_menu_action_cb(handle->check_toggle_ctx, ids[idx].c_str());
+        }
+        if (!scripts[idx].empty()) {
+            vulpi_wv2_eval(handle, scripts[idx].c_str());
+        }
     } else if (role == 3) {
         vulpi_wv2_eval(handle, "document.execCommand('cut');");
     } else if (role == 4) {
@@ -844,7 +945,12 @@ void dispatch_menu_action(VulpiWv2Handle *handle,
     } else if (role == 15) {
         vulpi_wv2_eval(handle, "document.execCommand('redo');");
     }
-    if (role == 0 && !scripts[idx].empty()) vulpi_wv2_eval(handle, scripts[idx].c_str());
+    if (emit_only == 0 && role == 0) {
+        if (g_vulpi_wv2_menu_action_cb != nullptr && idx < ids.size() && !ids[idx].empty()) {
+            g_vulpi_wv2_menu_action_cb(handle->check_toggle_ctx, ids[idx].c_str());
+        }
+        if (!scripts[idx].empty()) vulpi_wv2_eval(handle, scripts[idx].c_str());
+    }
 }
 
 void clear_pending_popup(VulpiWv2Handle *handle) {
@@ -852,6 +958,7 @@ void clear_pending_popup(VulpiWv2Handle *handle) {
     handle->pending_popup = nullptr;
     handle->popup_scripts.clear();
     handle->popup_roles.clear();
+    handle->popup_emit_event_only.clear();
     handle->popup_about.clear();
     handle->popup_ids.clear();
     handle->popup_is_check.clear();
@@ -860,6 +967,7 @@ void clear_pending_popup(VulpiWv2Handle *handle) {
 
 constexpr UINT kTrayMessage = WM_APP + 31;
 constexpr UINT_PTR kTrayTimer = 0x5654;
+constexpr UINT_PTR kShowFallbackTimer = 0x5655;
 
 void tray_show(VulpiWv2Handle *handle) {
     if (!handle || !handle->hwnd || handle->closed) return;
@@ -989,7 +1097,8 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
     }
     switch (msg) {
         case WM_GETMINMAXINFO:
-            if (handle != nullptr && (handle->min_width > 0 || handle->min_height > 0)) {
+            if (handle != nullptr && (handle->min_width > 0 || handle->min_height > 0 ||
+                handle->max_width > 0 || handle->max_height > 0)) {
                 auto *mmi = reinterpret_cast<MINMAXINFO *>(lparam);
                 UINT dpi = get_hwnd_dpi(hwnd);
                 double sf = static_cast<double>(dpi) / 96.0;
@@ -999,14 +1108,33 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
                 if (handle->min_height > 0) {
                     mmi->ptMinTrackSize.y = static_cast<LONG>(static_cast<double>(handle->min_height) * sf);
                 }
+                if (handle->max_width > 0) {
+                    mmi->ptMaxTrackSize.x = static_cast<LONG>(static_cast<double>(handle->max_width) * sf);
+                }
+                if (handle->max_height > 0) {
+                    mmi->ptMaxTrackSize.y = static_cast<LONG>(static_cast<double>(handle->max_height) * sf);
+                }
                 return 0;
+            }
+            break;
+        case WM_ERASEBKGND:
+            if (handle != nullptr && handle->transparent) {
+                return 1;
+            }
+            break;
+        case WM_WINDOWPOSCHANGING:
+            if (handle != nullptr && handle->always_on_bottom && !handle->always_on_top) {
+                auto *wp = reinterpret_cast<WINDOWPOS *>(lparam);
+                if (wp != nullptr && (wp->flags & SWP_NOZORDER) == 0) {
+                    wp->hwndInsertAfter = HWND_BOTTOM;
+                }
             }
             break;
         case WM_COMMAND:
             if (handle != nullptr && (HIWORD(wparam) == 0 || HIWORD(wparam) == 1) && lparam == 0) {
                 dispatch_menu_action(handle, handle->menu_scripts, handle->menu_roles,
-                    handle->menu_about, handle->menu_ids, handle->menu_is_check,
-                    handle->menu_checked, GetMenu(hwnd), LOWORD(wparam));
+                    handle->menu_emit_event_only, handle->menu_about, handle->menu_ids,
+                    handle->menu_is_check, handle->menu_checked, GetMenu(hwnd), LOWORD(wparam));
                 return 0;
             }
             break;
@@ -1016,6 +1144,7 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
                 handle->pending_popup = nullptr;
                 auto scripts = std::move(handle->popup_scripts);
                 auto roles = std::move(handle->popup_roles);
+                auto emit_events = std::move(handle->popup_emit_event_only);
                 auto abouts = std::move(handle->popup_about);
                 auto ids = std::move(handle->popup_ids);
                 auto is_checks = std::move(handle->popup_is_check);
@@ -1049,7 +1178,8 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
                 DestroyMenu(menu);
                 if (IsWindow(hwnd)) {
                     VulpiWv2Handle *cur = handle_from_hwnd(hwnd);
-                    dispatch_menu_action(cur, scripts, roles, abouts, ids, is_checks, checkeds, nullptr, chosen);
+                    dispatch_menu_action(cur, scripts, roles, emit_events, abouts, ids,
+                        is_checks, checkeds, nullptr, chosen);
                     if (cur != nullptr && !cur->closed) {
                         const std::string &cs = !closed_script.empty() ? closed_script : cur->menu_closed_script;
                         if (!cs.empty()) {
@@ -1069,6 +1199,16 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             }
             return 0;
         case WM_TIMER:
+            if (handle && wparam == kShowFallbackTimer) {
+                KillTimer(hwnd, kShowFallbackTimer);
+                if (!handle->closed && !IsWindowVisible(hwnd)) {
+                    fprintf(stderr, // DevSkim: ignore DS154189 (static format string to stderr)
+                        "vulpi.webview: show_fallback_timeout_ms (%dms) elapsed while window hidden; showing window\n",
+                        handle->show_fallback_timeout_ms);
+                    vulpi_wv2_show(handle);
+                }
+                return 0;
+            }
             if (handle && handle->tray_mode && wparam == handle->tray_timer) {
                 if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
                     handle->tray_active = false;
@@ -1100,6 +1240,9 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             }
             return 0;
         case WM_CLOSE:
+            if (handle != nullptr && !handle->closable) {
+                return 0;
+            }
             if (handle != nullptr && handle->close_cb != nullptr) {
                 if (handle->close_cb(handle->ctx)) {
                     return 0;
@@ -1114,6 +1257,7 @@ LRESULT CALLBACK vulpi_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            KillTimer(hwnd, kShowFallbackTimer);
             if (handle != nullptr) {
                 {
                     std::lock_guard<std::mutex> lk(g_wv2_handles_mu);
@@ -1268,22 +1412,42 @@ struct WebResourceHandler final : ICoreWebView2WebResourceRequestedEventHandler 
             hdrs->Release();
         }
         std::vector<unsigned char> req_body;
+        bool too_large = false;
+        bool read_error = false;
+        size_t max_body = owner->max_payload_bytes > 0
+            ? static_cast<size_t>(owner->max_payload_bytes)
+            : (16U * 1024U * 1024U);
+        if (owner->body_limit_cb != nullptr && !uri_utf8.empty()) {
+            int per_cmd = owner->body_limit_cb(owner->ctx, uri_utf8.c_str());
+            if (per_cmd > 0) {
+                max_body = static_cast<size_t>(per_cmd);
+            }
+        }
         IStream *content_stream = nullptr;
         if (SUCCEEDED(req->get_Content(&content_stream)) && content_stream != nullptr) {
             unsigned char tmp[8192];
-            const size_t max_body = 16U * 1024U * 1024U;
-            while (req_body.size() < max_body) {
+            while (req_body.size() <= max_body) {
                 ULONG n_read = 0;
-                ULONG cap = static_cast<ULONG>(std::min<size_t>(sizeof(tmp), max_body - req_body.size()));
+                ULONG cap = static_cast<ULONG>(std::min<size_t>(sizeof(tmp), (max_body + 1U) - req_body.size()));
                 HRESULT rhr = content_stream->Read(tmp, cap, &n_read);
-                if (FAILED(rhr) || n_read == 0) break;
+                if (FAILED(rhr)) {
+                    read_error = true;
+                    break;
+                }
+                if (n_read == 0) break;
                 req_body.insert(req_body.end(), tmp, tmp + n_read);
+                if (req_body.size() > max_body) {
+                    too_large = true;
+                    break;
+                }
             }
             content_stream->Release();
         }
         req->Release();
         if (uri_utf8.empty()) return S_OK;
 
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT res_ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+        args->get_ResourceContext(&res_ctx);
         if (is_registered_custom_scheme(owner, uri_utf8)) {
             if (owner->scheme_cb != nullptr) {
                 auto *req_ctx = new VulpiWv2SchemeRequestCtx();
@@ -1292,8 +1456,13 @@ struct WebResourceHandler final : ICoreWebView2WebResourceRequestedEventHandler 
                 args->AddRef();
                 req_ctx->args = args;
                 req_ctx->ui_tid = owner->ui_tid;
+                req_ctx->resource_ctx = static_cast<int>(res_ctx);
+                req_ctx->body_too_large = too_large;
+                req_ctx->body_read_error = read_error;
                 req_ctx->headers = std::move(all_headers);
-                req_ctx->body = std::move(req_body);
+                if (!too_large && !read_error) {
+                    req_ctx->body = std::move(req_body);
+                }
                 args->GetDeferral(&req_ctx->deferral);
                 owner->scheme_cb(owner->ctx, req_ctx, uri_utf8.c_str(),
                     method_utf8.c_str(), range_utf8.c_str());
@@ -1301,8 +1470,6 @@ struct WebResourceHandler final : ICoreWebView2WebResourceRequestedEventHandler 
             return S_OK;
         }
         if (owner->rules_active && owner->rule_cb != nullptr) {
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT res_ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-            args->get_ResourceContext(&res_ctx);
             if (owner->rule_cb(owner->ctx, uri_utf8.c_str(), resource_ctx_name(res_ctx)) != 0) {
                 finish_wv2_scheme_sync(owner->env, args, 403, "Forbidden", "text/plain; charset=utf-8",
                     "X-Content-Type-Options: nosniff\r\nCache-Control: no-store", nullptr, 0, 0, 0,
@@ -1379,7 +1546,7 @@ struct NavigationStartingHandler final : ICoreWebView2NavigationStartingEventHan
             uri_utf8 = utf16_to_utf8(uri_wide);
             CoTaskMemFree(uri_wide);
         }
-        if (owner->nav_cb != nullptr && owner->nav_cb(owner->ctx, uri_utf8.c_str(), 0, is_main_frame ? 1 : 0) == 0) {
+        if (owner->nav_cb != nullptr && owner->nav_cb(owner->ctx, 0, uri_utf8.c_str(), is_main_frame ? 1 : 0) == 0) {
             args->put_Cancel(TRUE);
             return S_OK;
         }
@@ -1448,18 +1615,115 @@ struct NavigationCompletedHandler final : ICoreWebView2NavigationCompletedEventH
         return static_cast<ULONG>(n);
     }
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *sender, ICoreWebView2NavigationCompletedEventArgs *args) override {
-        (void)args;
-        if (owner != nullptr && owner->page_load_cb != nullptr) {
-            std::string uri_utf8;
-            if (sender != nullptr) {
-                LPWSTR src = nullptr;
-                if (SUCCEEDED(sender->get_Source(&src)) && src != nullptr) {
-                    uri_utf8 = utf16_to_utf8(src);
-                    CoTaskMemFree(src);
-                }
+        if (owner == nullptr) return S_OK;
+        std::string uri_utf8;
+        if (sender != nullptr) {
+            LPWSTR src = nullptr;
+            if (SUCCEEDED(sender->get_Source(&src)) && src != nullptr) {
+                uri_utf8 = utf16_to_utf8(src);
+                CoTaskMemFree(src);
             }
+        }
+        BOOL is_success = TRUE;
+        COREWEBVIEW2_WEB_ERROR_STATUS err_status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        if (args != nullptr) {
+            args->get_IsSuccess(&is_success);
+            args->get_WebErrorStatus(&err_status);
+        }
+        if (!is_success) {
+            if (err_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                return S_OK;
+            }
+            char err_buf[64];
+            snprintf(err_buf, sizeof(err_buf), "WebView2 error status %d", static_cast<int>(err_status));
+            fprintf(stderr, "vulpi: windows load failed (%s): %s\n", uri_utf8.c_str(), err_buf); // DevSkim: ignore DS154189 (static format string to stderr)
+            if (owner->load_failed_cb != nullptr) {
+                owner->load_failed_cb(owner->ctx, uri_utf8.c_str(), err_buf, static_cast<int>(err_status));
+            }
+            return S_OK;
+        }
+        if (owner->page_load_cb != nullptr) {
             owner->page_load_cb(owner->ctx, 2, uri_utf8.c_str());
         }
+        return S_OK;
+    }
+};
+
+struct ProcessFailedHandler final : ICoreWebView2ProcessFailedEventHandler {
+    std::atomic<long> ref{1};
+    VulpiWv2Handle *owner = nullptr;
+    explicit ProcessFailedHandler(VulpiWv2Handle *o) : owner(o) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_ICoreWebView2ProcessFailedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2ProcessFailedEventHandler *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        long n = --ref;
+        if (n == 0) delete this;
+        return static_cast<ULONG>(n);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *sender, ICoreWebView2ProcessFailedEventArgs *args) override {
+        (void)sender;
+        COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        if (args != nullptr) args->get_ProcessFailedKind(&kind);
+        fprintf(stderr, "vulpi: windows WebView2 process failed (kind=%d)\n", static_cast<int>(kind)); // DevSkim: ignore DS154189 (static format string to stderr)
+        if (owner != nullptr && owner->process_term_cb != nullptr) {
+            owner->process_term_cb(owner->ctx, static_cast<int>(kind));
+        }
+        return S_OK;
+    }
+};
+
+struct AcceleratorKeyHandler final : ICoreWebView2AcceleratorKeyPressedEventHandler {
+    std::atomic<long> ref{1};
+    VulpiWv2Handle *owner = nullptr;
+    explicit AcceleratorKeyHandler(VulpiWv2Handle *o) : owner(o) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_ICoreWebView2AcceleratorKeyPressedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2AcceleratorKeyPressedEventHandler *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        long n = --ref;
+        if (n == 0) delete this;
+        return static_cast<ULONG>(n);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2Controller *sender, ICoreWebView2AcceleratorKeyPressedEventArgs *args) override {
+        (void)sender;
+#ifndef VULPI_RELEASE
+        if (owner != nullptr && !owner->closed && owner->devtools_shortcut_enabled && args != nullptr) {
+            COREWEBVIEW2_KEY_EVENT_KIND kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+            UINT vk = 0;
+            args->get_KeyEventKind(&kind);
+            args->get_VirtualKey(&vk);
+            if ((kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
+                 kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) &&
+                vk == 'I') {
+                BOOL ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                BOOL shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                BOOL alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                if (ctrl && shift && !alt) {
+                    args->put_Handled(TRUE);
+                    vulpi_wv2_open_devtools_ex(owner, 0);
+                }
+            }
+        }
+#else
+        (void)args;
+#endif
         return S_OK;
     }
 };
@@ -1494,7 +1758,7 @@ struct NewWindowHandler final : ICoreWebView2NewWindowRequestedEventHandler {
             CoTaskMemFree(uri_wide);
         }
         int allowed = (owner != nullptr && owner->nav_cb != nullptr)
-            ? owner->nav_cb(owner->ctx, uri_utf8.c_str(), 1, 1)
+            ? owner->nav_cb(owner->ctx, 1, uri_utf8.c_str(), 1)
             : 0;
         args->put_Handled(TRUE);
         if (allowed != 0 && owner != nullptr && owner->webview != nullptr && !uri_utf8.empty()) {
@@ -1706,6 +1970,54 @@ void attach_wv2_drop_target(VulpiWv2Handle *h) {
     }
 }
 
+struct ContainsFullScreenElementHandler final
+    : ICoreWebView2ContainsFullScreenElementChangedEventHandler {
+    std::atomic<long> ref{1};
+    VulpiWv2Handle *owner = nullptr;
+    explicit ContainsFullScreenElementHandler(VulpiWv2Handle *o) : owner(o) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualGUID(riid, IID_IUnknown) ||
+            IsEqualGUID(riid, IID_ICoreWebView2ContainsFullScreenElementChangedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2ContainsFullScreenElementChangedEventHandler *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        long n = --ref;
+        if (n == 0) delete this;
+        return static_cast<ULONG>(n);
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *sender, IUnknown *args) override {
+        (void)args;
+        if (owner == nullptr || owner->closed || sender == nullptr) return S_OK;
+        BOOL contains = FALSE;
+        if (FAILED(sender->get_ContainsFullScreenElement(&contains))) return S_OK;
+        if (!owner->element_fullscreen) {
+            if (contains) {
+                sender->ExecuteScript(
+                    L"if(document.fullscreenElement){document.exitFullscreen().catch(function(){});}",
+                    nullptr);
+            }
+            return S_OK;
+        }
+        if (contains) {
+            if (!owner->is_fullscreen) {
+                owner->element_fullscreen_active = true;
+                vulpi_wv2_set_fullscreen(owner, 1);
+            }
+        } else if (owner->element_fullscreen_active) {
+            owner->element_fullscreen_active = false;
+            vulpi_wv2_set_fullscreen(owner, 0);
+        }
+        return S_OK;
+    }
+};
+
 struct ControllerHandler final : ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
     std::atomic<long> ref{1};
     VulpiWv2Handle *owner = nullptr;
@@ -1744,14 +2056,10 @@ struct ControllerHandler final : ICoreWebView2CreateCoreWebView2ControllerComple
             return S_OK;
         }
         h->webview = webview;
-        if (!h->drag_drop_enabled) {
-            ICoreWebView2Controller4 *ctrl4 = nullptr;
-            if (SUCCEEDED(controller->QueryInterface(IID_ICoreWebView2Controller4,
-                    reinterpret_cast<void **>(&ctrl4))) && ctrl4 != nullptr) {
-                ctrl4->put_AllowExternalDrop(FALSE);
-                ctrl4->Release();
-            }
-        }
+        // Leave WebView2's default AllowExternalDrop = TRUE intact when
+        // `drag_drop_enabled` is false so standard HTML5 dragover/drop events
+        // with files reach the page (#228). Native OS file-drop interception is
+        // controlled solely by `attach_wv2_drop_target`.
         ICoreWebView2Settings *settings = nullptr;
         if (SUCCEEDED(webview->get_Settings(&settings)) && settings != nullptr) {
             BOOL enable_dev = (h->debug_flag || h->automation_flag) ? TRUE : FALSE;
@@ -1814,18 +2122,41 @@ struct ControllerHandler final : ICoreWebView2CreateCoreWebView2ControllerComple
             EventRegistrationToken cl_token{};
             webview->add_ContentLoading(cl_handler, &cl_token);
             cl_handler->Release();
-
-            auto *nc_handler = new NavigationCompletedHandler(h);
-            EventRegistrationToken nc_token{};
-            webview->add_NavigationCompleted(nc_handler, &nc_token);
-            nc_handler->Release();
         }
+        auto *nc_handler = new NavigationCompletedHandler(h);
+        EventRegistrationToken nc_token{};
+        webview->add_NavigationCompleted(nc_handler, &nc_token);
+        nc_handler->Release();
+
+        auto *pf_handler = new ProcessFailedHandler(h);
+        EventRegistrationToken pf_token{};
+        webview->add_ProcessFailed(pf_handler, &pf_token);
+        pf_handler->Release();
+
+        auto *fs_handler = new ContainsFullScreenElementHandler(h);
+        EventRegistrationToken fs_token{};
+        webview->add_ContainsFullScreenElementChanged(fs_handler, &fs_token);
+        fs_handler->Release();
+
+        auto *ak_handler = new AcceleratorKeyHandler(h);
+        EventRegistrationToken ak_token{};
+        controller->add_AcceleratorKeyPressed(ak_handler, &ak_token);
+        ak_handler->Release();
         if (!h->bridge_script.empty()) {
             hr = webview->AddScriptToExecuteOnDocumentCreated(h->bridge_script.c_str(), nullptr);
             if (FAILED(hr)) {
                 h->create_hr = hr;
                 h->create_done = true;
                 return S_OK;
+            }
+        }
+        if (h->transparent) {
+            ICoreWebView2Controller2 *ctrl2 = nullptr;
+            if (SUCCEEDED(controller->QueryInterface(IID_ICoreWebView2Controller2,
+                reinterpret_cast<void **>(&ctrl2))) && ctrl2 != nullptr) {
+                COREWEBVIEW2_COLOR clear_bg{0, 0, 0, 0};
+                ctrl2->put_DefaultBackgroundColor(clear_bg);
+                ctrl2->Release();
             }
         }
         controller->put_IsVisible(h->visible_flag ? TRUE : FALSE);
@@ -1982,7 +2313,7 @@ extern "C" int vulpi_wv2_runtime_version(char *buf, int buf_len) {
     std::string utf8 = utf16_to_utf8(ver);
     CoTaskMemFree(ver);
     if (utf8.empty() || static_cast<int>(utf8.size()) >= buf_len) return 4;
-    memcpy(buf, utf8.c_str(), utf8.size() + 1);
+    memcpy(buf, utf8.c_str(), utf8.size() + 1); // DevSkim: ignore DS121708 (bounds checked against buf_len above)
     return 0;
 }
 
@@ -2013,15 +2344,73 @@ extern "C" void vulpi_wv2_scheme_request_headers(void *req_ctx_ptr, VulpiWv2Head
     }
 }
 
+extern "C" void vulpi_wv2_scheme_request_frame_info(void *req_ctx_ptr, int *out_frame_kind,
+    char *origin_buf, int origin_cap) {
+    if (out_frame_kind != nullptr) *out_frame_kind = 0;
+    if (origin_buf != nullptr && origin_cap > 0) origin_buf[0] = '\0';
+    auto *req_ctx = static_cast<VulpiWv2SchemeRequestCtx *>(req_ctx_ptr);
+    if (req_ctx == nullptr) return;
+    auto eq_ci = [](const std::string &a, const char *b) -> bool {
+        size_t blen = strlen(b); // DevSkim: ignore DS140021 (compile-time NUL-terminated string literal)
+        if (a.size() != blen) return false;
+        for (size_t i = 0; i < blen; ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (out_frame_kind != nullptr) {
+        std::string dest;
+        for (const auto &kv : req_ctx->headers) {
+            if (eq_ci(kv.first, "Sec-Fetch-Dest")) {
+                dest = kv.second;
+                break;
+            }
+        }
+        if (eq_ci(dest, "document")) {
+            *out_frame_kind = 1;
+        } else if (eq_ci(dest, "iframe") || eq_ci(dest, "frame")) {
+            *out_frame_kind = 2;
+        } else if (req_ctx->resource_ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) {
+            *out_frame_kind = 1;
+        }
+    }
+    if (origin_buf != nullptr && origin_cap > 1) {
+        for (const auto &kv : req_ctx->headers) {
+            if (eq_ci(kv.first, "Origin") && !kv.second.empty()) {
+                size_t len = kv.second.size();
+                size_t copy_len = len < static_cast<size_t>(origin_cap - 1)
+                    ? len
+                    : static_cast<size_t>(origin_cap - 1);
+                memcpy(origin_buf, kv.second.data(), copy_len); // DevSkim: ignore DS121708 (copy_len < origin_cap)
+                origin_buf[copy_len] = '\0';
+                break;
+            }
+        }
+    }
+}
+
 extern "C" void *vulpi_wv2_scheme_request_body(void *req_ctx_ptr, int *out_len) {
     if (out_len != nullptr) *out_len = 0;
     auto *req_ctx = static_cast<VulpiWv2SchemeRequestCtx *>(req_ctx_ptr);
     if (req_ctx == nullptr || out_len == nullptr || req_ctx->body.empty()) return nullptr;
-    void *buf = malloc(req_ctx->body.size());
+    void *buf = malloc(req_ctx->body.size()); // DevSkim: ignore DS161085 (bounded by req_ctx->body.size())
     if (buf == nullptr) return nullptr;
-    memcpy(buf, req_ctx->body.data(), req_ctx->body.size());
+    memcpy(buf, req_ctx->body.data(), req_ctx->body.size()); // DevSkim: ignore DS121708 (exact body.size() copy)
     *out_len = static_cast<int>(req_ctx->body.size());
     return buf;
+}
+
+extern "C" void vulpi_wv2_scheme_request_body_status(void *req_ctx_ptr, int *out_too_large,
+    int *out_read_error) {
+    if (out_too_large != nullptr) *out_too_large = 0;
+    if (out_read_error != nullptr) *out_read_error = 0;
+    auto *req_ctx = static_cast<VulpiWv2SchemeRequestCtx *>(req_ctx_ptr);
+    if (req_ctx == nullptr) return;
+    if (out_too_large != nullptr) *out_too_large = req_ctx->body_too_large ? 1 : 0;
+    if (out_read_error != nullptr) *out_read_error = req_ctx->body_read_error ? 1 : 0;
 }
 
 extern "C" void vulpi_wv2_scheme_reply(void *req_ctx_ptr, int status, const char *reason,
@@ -2082,10 +2471,53 @@ static BOOL WINAPI vulpi_win_console_ctrl(DWORD ctrl_type) {
     }
 }
 
-extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
+static DWORD vulpi_win_compute_style(int decorations, int custom_titlebar, int resizable,
+    int minimizable, int maximizable) {
+    if (!decorations || custom_titlebar) {
+        DWORD style = WS_POPUP;
+        if (minimizable) style |= WS_MINIMIZEBOX;
+        if (maximizable) style |= WS_MAXIMIZEBOX;
+        return style;
+    }
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    if (resizable) style |= WS_THICKFRAME;
+    if (minimizable) style |= WS_MINIMIZEBOX;
+    if (maximizable) style |= WS_MAXIMIZEBOX;
+    return style;
+}
+
+static void vulpi_win_apply_closable(HWND hwnd, int closable) {
+    if (hwnd == nullptr) return;
+    HMENU sys = GetSystemMenu(hwnd, FALSE);
+    if (sys != nullptr) {
+        EnableMenuItem(sys, SC_CLOSE,
+            MF_BYCOMMAND | (closable ? MF_ENABLED : (MF_DISABLED | MF_GRAYED)));
+    }
+}
+
+static void vulpi_win_enable_transparency(HWND hwnd) {
+    if (hwnd == nullptr) return;
+    struct VulpiDwmMargins {
+        int left;
+        int right;
+        int top;
+        int bottom;
+    };
+    using DwmExtendFn = HRESULT(WINAPI *)(HWND, const VulpiDwmMargins *);
+    static HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");
+    static auto fn = dwmapi != nullptr
+        ? reinterpret_cast<DwmExtendFn>(GetProcAddress(dwmapi, "DwmExtendFrameIntoClientArea"))
+        : nullptr;
+    if (fn != nullptr) {
+        VulpiDwmMargins margins{-1, -1, -1, -1};
+        fn(hwnd, &margins);
+    }
+}
+
+extern "C" void *vulpi_wv2_create_with_options(const char *title, int width, int height,
     const char *adapter_and_bridge_script, const char *user_data_folder,
-    const char *app_id, const char *custom_schemes_csv, int min_width,
-    int min_height, int resizable, int drag_drop_enabled, int debug,
+    const char *app_id, const char *custom_schemes_csv,
+    const VulpiWindowOptions *opts_in, int drag_drop_enabled, int debug,
     int allow_devtools_release, int visible, int exit_on_last, int automation,
     int disable_preconnect, int disable_webrtc, int has_content_rules,
     int graceful_signal_quit, int max_payload_bytes,
@@ -2095,6 +2527,18 @@ extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
     VulpiWv2RuleCallback rule_cb, VulpiWv2GeometryCallback geo_cb,
     VulpiWv2DndCallback dnd_cb, int *harden_mask_out, void *ctx,
     int timeout_ms, long *out_hresult) {
+    VulpiWindowOptions opts{};
+    if (opts_in != nullptr) {
+        opts = *opts_in;
+    } else {
+        opts.resizable = 1;
+        opts.decorations = 1;
+        opts.focused = 1;
+        opts.closable = 1;
+        opts.minimizable = 1;
+        opts.maximizable = 1;
+        opts.element_fullscreen = 1;
+    }
     if (out_hresult != nullptr) *out_hresult = S_OK;
     if (graceful_signal_quit) {
         static std::atomic<bool> ctrl_installed{false};
@@ -2134,10 +2578,22 @@ extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
     handle->dnd_cb = dnd_cb;
     handle->ctx = ctx;
     handle->ui_tid = GetCurrentThreadId();
-    handle->min_width = min_width;
-    handle->min_height = min_height;
-    handle->resizable = resizable;
+    handle->min_width = opts.min_width;
+    handle->min_height = opts.min_height;
+    handle->max_width = opts.max_width;
+    handle->max_height = opts.max_height;
+    handle->resizable = opts.resizable ? 1 : 0;
+    handle->decorations = opts.decorations ? 1 : 0;
+    handle->custom_titlebar = opts.custom_titlebar ? 1 : 0;
+    handle->transparent = opts.transparent ? 1 : 0;
+    handle->always_on_top = opts.always_on_top ? 1 : 0;
+    handle->always_on_bottom = opts.always_on_bottom ? 1 : 0;
+    handle->closable = opts.closable ? 1 : 0;
+    handle->minimizable = opts.minimizable ? 1 : 0;
+    handle->maximizable = opts.maximizable ? 1 : 0;
     handle->drag_drop_enabled = drag_drop_enabled;
+    handle->autoplay = opts.autoplay ? 1 : 0;
+    handle->element_fullscreen = opts.element_fullscreen ? 1 : 0;
     handle->debug_flag = debug;
     handle->allow_devtools_release = allow_devtools_release;
     handle->visible_flag = visible;
@@ -2149,15 +2605,17 @@ extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
     handle->bridge_script = utf8_to_utf16(adapter_and_bridge_script);
     handle->custom_schemes = split_csv_lower(custom_schemes_csv);
 
-    DWORD style = WS_OVERLAPPEDWINDOW;
-    if (!resizable) {
-        style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
-    }
+    DWORD style = vulpi_win_compute_style(handle->decorations, handle->custom_titlebar,
+        handle->resizable, handle->minimizable, handle->maximizable);
+    DWORD ex_style = handle->always_on_top ? WS_EX_TOPMOST : 0;
+    int pos_x = opts.has_position ? opts.x : CW_USEDEFAULT;
+    int pos_y = opts.has_position ? opts.y : CW_USEDEFAULT;
+    HWND parent_hwnd = static_cast<HWND>(opts.parent_window);
     std::wstring wtitle = utf8_to_utf16(title != nullptr ? title : "Vulpi");
-    HWND hwnd = CreateWindowExW(0, kWindowClass, wtitle.c_str(),
-        style, CW_USEDEFAULT, CW_USEDEFAULT,
+    HWND hwnd = CreateWindowExW(ex_style, kWindowClass, wtitle.c_str(),
+        style, pos_x, pos_y,
         width > 0 ? width : 1024, height > 0 ? height : 768,
-        nullptr, nullptr, instance, nullptr);
+        parent_hwnd, nullptr, instance, nullptr);
     if (hwnd == nullptr) {
         if (out_hresult != nullptr) *out_hresult = static_cast<long>(HRESULT_FROM_WIN32(GetLastError()));
         delete handle;
@@ -2165,12 +2623,35 @@ extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
     }
     handle->hwnd = hwnd;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(handle));
+    vulpi_win_apply_closable(hwnd, handle->closable);
+    if (handle->transparent) {
+        vulpi_win_enable_transparency(hwnd);
+    }
+    if (opts.center && !opts.has_position) {
+        vulpi_wv2_center(handle);
+    }
+    if (handle->always_on_top) {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else if (handle->always_on_bottom) {
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     {
         std::lock_guard<std::mutex> lk(g_wv2_handles_mu);
         g_wv2_live_handles.push_back(handle);
     }
-    ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
-    if (visible) UpdateWindow(hwnd);
+    if (visible) {
+        if (opts.maximized) {
+            ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        } else {
+            ShowWindow(hwnd, opts.focused ? SW_SHOW : SW_SHOWNOACTIVATE);
+        }
+        UpdateWindow(hwnd);
+    } else {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    if (opts.fullscreen) {
+        vulpi_wv2_set_fullscreen(handle, 1);
+    }
     g_wv2_open_windows.fetch_add(1);
 
     HRESULT load_hr = S_OK;
@@ -2198,6 +2679,9 @@ extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
     }
     if (automation) {
         browser_args += L"--enable-automation ";
+    }
+    if (handle->autoplay) {
+        browser_args += L"--autoplay-policy=no-user-gesture-required ";
     }
     HRESULT arg_hr = S_OK;
     if (!browser_args.empty()) {
@@ -2253,6 +2737,37 @@ extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
     return handle;
 }
 
+extern "C" void *vulpi_wv2_create_ex(const char *title, int width, int height,
+    const char *adapter_and_bridge_script, const char *user_data_folder,
+    const char *app_id, const char *custom_schemes_csv, int min_width,
+    int min_height, int resizable, int drag_drop_enabled, int debug,
+    int allow_devtools_release, int visible, int exit_on_last, int automation,
+    int disable_preconnect, int disable_webrtc, int has_content_rules,
+    int graceful_signal_quit, int max_payload_bytes,
+    VulpiWv2MessageCallback callback, VulpiWv2OversizeCallback oversize_cb,
+    VulpiWv2SchemeCallback scheme_cb, VulpiWv2NavCallback nav_cb,
+    VulpiWv2PageLoadCallback page_load_cb, VulpiWv2CloseCallback close_cb,
+    VulpiWv2RuleCallback rule_cb, VulpiWv2GeometryCallback geo_cb,
+    VulpiWv2DndCallback dnd_cb, int *harden_mask_out, void *ctx,
+    int timeout_ms, long *out_hresult) {
+    VulpiWindowOptions opts{};
+    opts.min_width = min_width;
+    opts.min_height = min_height;
+    opts.resizable = resizable;
+    opts.decorations = 1;
+    opts.focused = 1;
+    opts.closable = 1;
+    opts.minimizable = 1;
+    opts.maximizable = 1;
+    opts.element_fullscreen = 1;
+    return vulpi_wv2_create_with_options(title, width, height, adapter_and_bridge_script,
+        user_data_folder, app_id, custom_schemes_csv, &opts, drag_drop_enabled, debug,
+        allow_devtools_release, visible, exit_on_last, automation, disable_preconnect,
+        disable_webrtc, has_content_rules, graceful_signal_quit, max_payload_bytes,
+        callback, oversize_cb, scheme_cb, nav_cb, page_load_cb, close_cb, rule_cb,
+        geo_cb, dnd_cb, harden_mask_out, ctx, timeout_ms, out_hresult);
+}
+
 extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
     const char *adapter_and_bridge_script, const char *user_data_folder,
     const char *app_id, const char *custom_schemes_csv, int min_width,
@@ -2269,6 +2784,39 @@ extern "C" void *vulpi_wv2_create(const char *title, int width, int height,
         disable_preconnect, disable_webrtc, has_content_rules, 1, max_payload_bytes,
         callback, nullptr, scheme_cb, nav_cb, nullptr, nullptr, rule_cb, geo_cb,
         dnd_cb, nullptr, ctx, timeout_ms, out_hresult);
+}
+
+extern "C" void vulpi_wv2_set_lifecycle_callbacks(void *handle_ptr,
+    VulpiWv2LoadFailedCallback load_failed_cb,
+    VulpiWv2ProcessTermCallback process_term_cb) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed) return;
+    handle->load_failed_cb = load_failed_cb;
+    handle->process_term_cb = process_term_cb;
+}
+
+extern "C" void vulpi_wv2_set_payload_limit_hooks(void *handle_ptr, int max_payload_bytes,
+    VulpiWv2BodyLimitCallback body_limit_cb) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed) return;
+    if (max_payload_bytes > 0) {
+        handle->max_payload_bytes = max_payload_bytes;
+    }
+    handle->body_limit_cb = body_limit_cb;
+}
+
+extern "C" void vulpi_wv2_set_devtools_shortcut(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed) return;
+    handle->devtools_shortcut_enabled = enabled ? 1 : 0;
+}
+
+extern "C" void vulpi_wv2_schedule_show_fallback(void *handle_ptr, int timeout_ms) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || handle->hwnd == nullptr || timeout_ms <= 0) return;
+    if (IsWindowVisible(handle->hwnd)) return;
+    handle->show_fallback_timeout_ms = timeout_ms;
+    SetTimer(handle->hwnd, kShowFallbackTimer, static_cast<UINT>(timeout_ms), nullptr);
 }
 
 extern "C" void vulpi_wv2_set_content_rules_active(void *handle_ptr, int active) {
@@ -2379,7 +2927,10 @@ extern "C" void vulpi_wv2_load_html(void *handle_ptr, const char *html) {
 extern "C" void vulpi_wv2_eval(void *handle_ptr, const char *script) {
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr || handle->webview == nullptr || script == nullptr) return;
-    handle->webview->ExecuteScript(utf8_to_utf16(script).c_str(), nullptr);
+    HRESULT hr = handle->webview->ExecuteScript(utf8_to_utf16(script).c_str(), nullptr);
+    if (FAILED(hr)) {
+        fprintf(stderr, "vulpi: windows eval failed (0x%08lx)\n", static_cast<unsigned long>(hr)); // DevSkim: ignore DS154189 (static format string to stderr)
+    }
 }
 
 extern "C" void vulpi_wv2_eval_result(void *handle_ptr, const char *script,
@@ -2473,6 +3024,13 @@ extern "C" void vulpi_wv2_minimize(void *handle_ptr) {
     if (handle != nullptr && handle->hwnd != nullptr) ShowWindow(handle->hwnd, SW_MINIMIZE);
 }
 
+extern "C" void vulpi_wv2_unminimize(void *handle_ptr) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle != nullptr && handle->hwnd != nullptr && IsIconic(handle->hwnd)) {
+        ShowWindow(handle->hwnd, SW_RESTORE);
+    }
+}
+
 extern "C" int vulpi_wv2_is_maximized(void *handle_ptr) {
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr || handle->hwnd == nullptr) return 0;
@@ -2522,6 +3080,121 @@ extern "C" void vulpi_wv2_set_fullscreen(void *handle_ptr, int enabled) {
         handle->is_fullscreen = false;
         update_bounds(handle);
     }
+}
+
+extern "C" void vulpi_wv2_set_decorations(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->decorations = enabled ? 1 : 0;
+    DWORD style = vulpi_win_compute_style(handle->decorations, handle->custom_titlebar,
+        handle->resizable, handle->minimizable, handle->maximizable);
+    if (IsWindowVisible(handle->hwnd)) style |= WS_VISIBLE;
+    SetWindowLongPtrW(handle->hwnd, GWL_STYLE, static_cast<LONG_PTR>(style));
+    SetWindowPos(handle->hwnd, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    update_bounds(handle);
+}
+
+extern "C" void vulpi_wv2_set_always_on_top(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->always_on_top = enabled ? 1 : 0;
+    if (enabled) handle->always_on_bottom = 0;
+    SetWindowPos(handle->hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+extern "C" void vulpi_wv2_set_always_on_bottom(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->always_on_bottom = enabled ? 1 : 0;
+    if (enabled) {
+        handle->always_on_top = 0;
+        SetWindowPos(handle->hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(handle->hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(handle->hwnd, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+extern "C" void vulpi_wv2_set_resizable(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->resizable = enabled ? 1 : 0;
+    LONG_PTR style = GetWindowLongPtrW(handle->hwnd, GWL_STYLE);
+    if (enabled && handle->decorations && !handle->custom_titlebar) {
+        style |= static_cast<LONG_PTR>(WS_THICKFRAME);
+    } else {
+        style &= ~static_cast<LONG_PTR>(WS_THICKFRAME);
+    }
+    SetWindowLongPtrW(handle->hwnd, GWL_STYLE, style);
+    SetWindowPos(handle->hwnd, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+extern "C" void vulpi_wv2_set_closable(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->closable = enabled ? 1 : 0;
+    vulpi_win_apply_closable(handle->hwnd, handle->closable);
+}
+
+extern "C" void vulpi_wv2_set_minimizable(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->minimizable = enabled ? 1 : 0;
+    LONG_PTR style = GetWindowLongPtrW(handle->hwnd, GWL_STYLE);
+    if (enabled) style |= static_cast<LONG_PTR>(WS_MINIMIZEBOX);
+    else style &= ~static_cast<LONG_PTR>(WS_MINIMIZEBOX);
+    SetWindowLongPtrW(handle->hwnd, GWL_STYLE, style);
+    SetWindowPos(handle->hwnd, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+extern "C" void vulpi_wv2_set_maximizable(void *handle_ptr, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    handle->maximizable = enabled ? 1 : 0;
+    LONG_PTR style = GetWindowLongPtrW(handle->hwnd, GWL_STYLE);
+    if (enabled) style |= static_cast<LONG_PTR>(WS_MAXIMIZEBOX);
+    else style &= ~static_cast<LONG_PTR>(WS_MAXIMIZEBOX);
+    SetWindowLongPtrW(handle->hwnd, GWL_STYLE, style);
+    SetWindowPos(handle->hwnd, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+extern "C" void vulpi_wv2_set_min_size(void *handle_ptr, int w, int h) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr) return;
+    handle->min_width = w > 0 ? w : 0;
+    handle->min_height = h > 0 ? h : 0;
+}
+
+extern "C" void vulpi_wv2_set_max_size(void *handle_ptr, int w, int h) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr) return;
+    handle->max_width = w > 0 ? w : 0;
+    handle->max_height = h > 0 ? h : 0;
+}
+
+extern "C" void vulpi_wv2_center(void *handle_ptr) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->hwnd == nullptr) return;
+    HMONITOR mon = MonitorFromWindow(handle->hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    RECT wr{};
+    if (!GetWindowRect(handle->hwnd, &wr)) return;
+    int ww = static_cast<int>(wr.right - wr.left);
+    int wh = static_cast<int>(wr.bottom - wr.top);
+    int cx = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - ww) / 2;
+    int cy = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2;
+    SetWindowPos(handle->hwnd, nullptr, cx, cy, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 extern "C" void vulpi_wv2_get_geometry(void *handle_ptr, int *inner_w, int *inner_h,
@@ -2710,18 +3383,65 @@ extern "C" void vulpi_wv2_run(void *handle_ptr) {
     }
 }
 
+static void rebuild_win32_accels(VulpiWv2Handle *handle) {
+    if (handle == nullptr) return;
+    if (handle->menu_accel != nullptr) {
+        DestroyAcceleratorTable(handle->menu_accel);
+        handle->menu_accel = nullptr;
+    }
+    std::vector<ACCEL> accels;
+    const size_t n = handle->menu_accels.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (i < handle->menu_kinds.size() && handle->menu_kinds[i] != 0) continue;
+        if (i < handle->menu_enabled.size() && handle->menu_enabled[i] == 0) continue;
+        if (i < handle->menu_accel_modes.size() && handle->menu_accel_modes[i] != 0) continue;
+        if (i < handle->menu_parents.size() && handle->menu_parents[i] == nullptr) continue;
+        if (handle->menu_accels[i].empty()) continue;
+        ACCEL ac{};
+        if (parse_win32_accel(handle->menu_accels[i].c_str(), static_cast<UINT>(i + 1), &ac)) {
+            accels.push_back(ac);
+        }
+    }
+    if (!accels.empty()) {
+        handle->menu_accel = CreateAcceleratorTableW(accels.data(), static_cast<int>(accels.size()));
+    }
+}
+
+static size_t find_win32_menu_index(const VulpiWv2Handle *handle, const char *id) {
+    if (handle == nullptr || id == nullptr || id[0] == '\0') return static_cast<size_t>(-1);
+    for (size_t i = 0; i < handle->menu_ids.size(); ++i) {
+        if (handle->menu_ids[i] == id &&
+            i < handle->menu_parents.size() && handle->menu_parents[i] != nullptr) {
+            return i;
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
 extern "C" int vulpi_wv2_menu_set(void *handle_ptr,
     const VulpiMenuEntry *entries, int count) {
     auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
     if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
     std::vector<std::string> scripts;
     std::vector<int> roles;
+    std::vector<int> emit_events;
     std::vector<std::string> abouts;
     std::vector<std::string> ids;
     std::vector<int> is_checks;
     std::vector<int> checkeds;
     std::vector<ACCEL> accels;
-    HMENU menu = count > 0 ? build_native_menu(entries, count, true, scripts, roles, abouts, ids, is_checks, checkeds, accels) : nullptr;
+    std::vector<int> kinds;
+    std::vector<int> enableds;
+    std::vector<std::string> labels;
+    std::vector<std::string> accels_canon;
+    std::vector<HMENU> parents_hmenu;
+    std::vector<UINT> positions;
+    std::vector<int> accel_modes;
+    HMENU menu = count > 0
+        ? build_native_menu(entries, count, true, scripts, roles, emit_events, abouts,
+            ids, is_checks, checkeds, accels, &kinds, &enableds, &labels,
+            &accels_canon, &parents_hmenu, &positions, &accel_modes)
+        : nullptr;
     if (count > 0 && menu == nullptr) return 0;
     HMENU old = GetMenu(handle->hwnd);
     if (!SetMenu(handle->hwnd, menu)) {
@@ -2738,12 +3458,108 @@ extern "C" int vulpi_wv2_menu_set(void *handle_ptr,
     }
     handle->menu_scripts = std::move(scripts);
     handle->menu_roles = std::move(roles);
+    handle->menu_emit_event_only = std::move(emit_events);
     handle->menu_about = std::move(abouts);
     handle->menu_ids = std::move(ids);
     handle->menu_is_check = std::move(is_checks);
     handle->menu_checked = std::move(checkeds);
+    handle->menu_kinds = std::move(kinds);
+    handle->menu_enabled = std::move(enableds);
+    handle->menu_labels = std::move(labels);
+    handle->menu_accels = std::move(accels_canon);
+    handle->menu_accel_modes = std::move(accel_modes);
+    handle->menu_parents = std::move(parents_hmenu);
+    handle->menu_positions = std::move(positions);
     DrawMenuBar(handle->hwnd);
     update_bounds(handle);
+    return 1;
+}
+
+extern "C" int vulpi_wv2_menu_update_item_enabled(void *handle_ptr, const char *id, int enabled) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
+    HMENU root = GetMenu(handle->hwnd);
+    if (root == nullptr) return 0;
+    size_t idx = find_win32_menu_index(handle, id);
+    if (idx == static_cast<size_t>(-1)) return 0;
+    UINT flags = enabled ? MF_ENABLED : MF_GRAYED;
+    if (idx < handle->menu_kinds.size() && handle->menu_kinds[idx] == 1) {
+        EnableMenuItem(handle->menu_parents[idx], handle->menu_positions[idx], MF_BYPOSITION | flags);
+    } else {
+        EnableMenuItem(root, static_cast<UINT>(idx + 1), MF_BYCOMMAND | flags);
+    }
+    if (idx < handle->menu_enabled.size()) {
+        handle->menu_enabled[idx] = enabled ? 1 : 0;
+    }
+    rebuild_win32_accels(handle);
+    DrawMenuBar(handle->hwnd);
+    return 1;
+}
+
+extern "C" int vulpi_wv2_menu_update_item_checked(void *handle_ptr, const char *id, int checked) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
+    HMENU root = GetMenu(handle->hwnd);
+    if (root == nullptr) return 0;
+    size_t idx = find_win32_menu_index(handle, id);
+    if (idx == static_cast<size_t>(-1) || (idx < handle->menu_kinds.size() && handle->menu_kinds[idx] != 0)) {
+        return 0;
+    }
+    CheckMenuItem(root, static_cast<UINT>(idx + 1), MF_BYCOMMAND | (checked ? MF_CHECKED : MF_UNCHECKED));
+    if (idx < handle->menu_checked.size()) {
+        handle->menu_checked[idx] = checked ? 1 : 0;
+    }
+    DrawMenuBar(handle->hwnd);
+    return 1;
+}
+
+extern "C" int vulpi_wv2_menu_update_item_accelerator(void *handle_ptr, const char *id, const char *accel) {
+    const char *ids_arr[1] = { id };
+    const char *accels_arr[1] = { accel != nullptr ? accel : "" };
+    return vulpi_wv2_menu_update_accelerators(handle_ptr, ids_arr, accels_arr, 1);
+}
+
+extern "C" int vulpi_wv2_menu_update_accelerators(void *handle_ptr, const char * const *ids,
+    const char * const *accels, int count) {
+    auto *handle = static_cast<VulpiWv2Handle *>(handle_ptr);
+    if (handle == nullptr || handle->closed || !IsWindow(handle->hwnd)) return 0;
+    if (count <= 0) return 1;
+    if (ids == nullptr || accels == nullptr) return 0;
+    HMENU root = GetMenu(handle->hwnd);
+    if (root == nullptr) return 0;
+    std::vector<size_t> target_indices(static_cast<size_t>(count));
+    for (int k = 0; k < count; ++k) {
+        size_t idx = find_win32_menu_index(handle, ids[k]);
+        if (idx == static_cast<size_t>(-1) ||
+            (idx < handle->menu_kinds.size() && handle->menu_kinds[idx] != 0)) {
+            return 0;
+        }
+        const char *a = accels[k];
+        if (a != nullptr && a[0] != '\0') {
+            ACCEL tmp{};
+            if (!parse_win32_accel(a, static_cast<UINT>(idx + 1), &tmp)) {
+                return 0;
+            }
+        }
+        target_indices[static_cast<size_t>(k)] = idx;
+    }
+    for (int k = 0; k < count; ++k) {
+        size_t idx = target_indices[static_cast<size_t>(k)];
+        const char *a = accels[k] != nullptr ? accels[k] : "";
+        if (idx < handle->menu_accels.size()) {
+            handle->menu_accels[idx] = a;
+        }
+        std::wstring new_label = literal_menu_label(
+            idx < handle->menu_labels.size() ? handle->menu_labels[idx].c_str() : "",
+            a);
+        MENUITEMINFOW mii{};
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_STRING;
+        mii.dwTypeData = const_cast<LPWSTR>(new_label.c_str());
+        SetMenuItemInfoW(root, static_cast<UINT>(idx + 1), FALSE, &mii);
+    }
+    rebuild_win32_accels(handle);
+    DrawMenuBar(handle->hwnd);
     return 1;
 }
 
@@ -2755,16 +3571,18 @@ extern "C" int vulpi_wv2_menu_popup_at(void *handle_ptr,
         count <= 0 || handle->pending_popup != nullptr) return 0;
     std::vector<std::string> scripts;
     std::vector<int> roles;
+    std::vector<int> emit_events;
     std::vector<std::string> abouts;
     std::vector<std::string> ids;
     std::vector<int> is_checks;
     std::vector<int> checkeds;
     std::vector<ACCEL> accels;
-    HMENU menu = build_native_menu(entries, count, false, scripts, roles, abouts, ids, is_checks, checkeds, accels);
+    HMENU menu = build_native_menu(entries, count, false, scripts, roles, emit_events, abouts, ids, is_checks, checkeds, accels);
     if (menu == nullptr) return 0;
     handle->pending_popup = menu;
     handle->popup_scripts = std::move(scripts);
     handle->popup_roles = std::move(roles);
+    handle->popup_emit_event_only = std::move(emit_events);
     handle->popup_about = std::move(abouts);
     handle->popup_ids = std::move(ids);
     handle->popup_is_check = std::move(is_checks);

@@ -64,6 +64,102 @@ pub fn (c PackageConfig) ios_ipa_file_name() !string {
 	return '${c.name}-${c.version}.ipa'
 }
 
+// IosDistributionPlan describes validated iOS release signing and
+// TestFlight / App Store Connect / notarization dry-run commands.
+pub struct IosDistributionPlan {
+pub:
+	// bundle_id is the effective iOS CFBundleIdentifier.
+	bundle_id string
+	// team_id is the Apple Developer Team ID.
+	team_id string
+	// signing_identity is the resolved codesign identity (`-` for ad-hoc).
+	signing_identity string
+	// provisioning_profile is the optional `.mobileprovision` path.
+	provisioning_profile string
+	// export_method is `ad-hoc`, `development`, or `app-store`.
+	export_method string
+	// upload_testflight is true when TestFlight upload helper is requested.
+	upload_testflight bool
+	// notarize is true when notarization helper is requested.
+	notarize bool
+	// codesign_cmd is the dry-run `codesign` command vector.
+	codesign_cmd []string
+	// upload_cmd is the dry-run TestFlight / App Store Connect upload command vector.
+	upload_cmd []string
+	// notarize_cmd is the dry-run `xcrun notarytool` command vector.
+	notarize_cmd []string
+}
+
+// validate_ios_release_signing validates iOS release signing and store distribution
+// configuration for `c` and returns a deterministic dry-run plan without requiring macOS/Xcode.
+pub fn (c PackageConfig) validate_ios_release_signing() !IosDistributionPlan {
+	c.validate()!
+	bundle_id := c.effective_ios_bundle_id()
+	if !is_valid_bundle_id(bundle_id) {
+		return IosBuildError{
+			message: 'package ios bundle_id "${bundle_id}" must be a reverse-DNS identifier'
+		}
+	}
+	export_method := if c.ios_export_method.trim_space() != '' {
+		c.ios_export_method.trim_space().to_lower()
+	} else {
+		'ad-hoc'
+	}
+	if export_method !in ['ad-hoc', 'development', 'app-store'] {
+		return IosBuildError{
+			message: 'unsupported ios export_method "${export_method}" (want ad-hoc, development, or app-store)'
+		}
+	}
+	team_id := c.ios_team_id.trim_space()
+	if (export_method == 'app-store' || c.ios_upload_testflight) && team_id == '' {
+		return IosBuildError{
+			message: 'iOS app-store / TestFlight distribution requires mobile.ios.team_id'
+		}
+	}
+	sign_id := if c.ios_signing_identity.trim_space() != '' {
+		c.ios_signing_identity.trim_space()
+	} else if c.codesign_identity.trim_space() != '' {
+		c.codesign_identity.trim_space()
+	} else {
+		'-'
+	}
+	ipa_name := c.ios_ipa_file_name()!
+	app_name := c.ios_app_dir_name()
+	mut cs_cmd := ['codesign', '--force', '--deep', '--sign', sign_id]
+	if c.entitlements.trim_space() != '' {
+		cs_cmd << ['--entitlements', c.entitlements.trim_space()]
+	}
+	cs_cmd << app_name
+	upload_cmd := if c.ios_upload_testflight {
+		['xcrun', 'altool', '--upload-app', '--type', 'ios', '--file', ipa_name, '--apiKey',
+			'$APP_STORE_CONNECT_API_KEY_ID', '--apiIssuer', '$APP_STORE_CONNECT_API_ISSUER_ID']
+	} else {
+		[]string{}
+	}
+	notary_profile := if c.notarize_profile.trim_space() != '' {
+		c.notarize_profile.trim_space()
+	} else {
+		'vulpi-notary'
+	}
+	notarize_cmd := if c.ios_notarize {
+		['xcrun', 'notarytool', 'submit', ipa_name, '--keychain-profile', notary_profile, '--wait']
+	} else {
+		[]string{}
+	}
+	return IosDistributionPlan{
+		bundle_id:            bundle_id
+		team_id:              team_id
+		signing_identity:     sign_id
+		provisioning_profile: c.ios_provisioning_profile.trim_space()
+		export_method:        export_method
+		upload_testflight:    c.ios_upload_testflight
+		notarize:             c.ios_notarize
+		codesign_cmd:         cs_cmd
+		upload_cmd:           upload_cmd
+		notarize_cmd:         notarize_cmd
+	}
+}
+
 // ios_bundle_plan returns the relative destination paths inside an iOS `.app`
 // (or `Payload/<Name>.app/` when `for_ipa` is true).
 pub fn (c PackageConfig) ios_bundle_plan(for_ipa bool) ![]string {
@@ -76,6 +172,9 @@ pub fn (c PackageConfig) ios_bundle_plan(for_ipa bool) ![]string {
 	]
 	if c.icon != '' {
 		plan << '${prefix}/${base_name(c.icon)}'
+	}
+	if c.ios_provisioning_profile != '' {
+		plan << '${prefix}/embedded.mobileprovision'
 	}
 	return plan
 }
@@ -345,6 +444,10 @@ pub fn (c PackageConfig) materialize_ios_bundle(source_dir string, out_dir strin
 	if c.icon != '' {
 		icon_src = resolve_bundle_source(source_dir, 'icon', c.icon)!
 	}
+	mut prov_src := ''
+	if c.ios_provisioning_profile != '' {
+		prov_src = resolve_bundle_source(source_dir, 'ios_provisioning_profile', c.ios_provisioning_profile)!
+	}
 	res_entries := c.effective_resources()
 	if res_entries.len > 0 {
 		resolve_resources(source_dir, res_entries, 'ios', c.architecture)!
@@ -368,6 +471,8 @@ pub fn (c PackageConfig) materialize_ios_bundle(source_dir string, out_dir strin
 			$if !windows {
 				os.chmod(dest, 0o755)!
 			}
+		} else if rel == '${app_dir_name}/embedded.mobileprovision' {
+			os.cp(prov_src, dest)!
 		} else {
 			os.cp(icon_src, dest)!
 		}
@@ -455,10 +560,24 @@ pub fn (c PackageConfig) build_ios_app(source_dir string, entry_target string, o
 	}
 	os.mkdir_all(stage_dir)!
 
-	// 1. Emit iOS C translation unit via `v -os ios`.
+	// 1. Determine target arch & emit iOS C translation unit via `v -os ios -arch <v_arch>`.
+	arch := if is_simulator {
+		if c.architecture != '' {
+			normalize_ios_arch(c.architecture)
+		} else {
+			$if arm64 {
+				'arm64'
+			} $else {
+				'x86_64'
+			}
+		}
+	} else {
+		'arm64'
+	}
+	v_arch := ios_v_arch(arch)
 	c_out := os.join_path(stage_dir, 'vulpi_ios.c')
 	v_exe := os.find_abs_path_of_executable('v') or { 'v' }
-	mut v_cmd := [v_exe, '-no-parallel', '-os', 'ios']
+	mut v_cmd := [v_exe, '-no-parallel', '-os', 'ios', '-arch', v_arch]
 	if release_mode {
 		v_cmd << '-prod'
 	}
@@ -478,20 +597,7 @@ pub fn (c PackageConfig) build_ios_app(source_dir string, entry_target string, o
 	}
 	needs_mbedtls := c_text.contains('mbedtls_')
 
-	// 2. Determine target arch & min-version flag.
-	arch := if is_simulator {
-		if c.architecture != '' {
-			normalize_ios_arch(c.architecture)
-		} else {
-			$if arm64 {
-				'arm64'
-			} $else {
-				'x86_64'
-			}
-		}
-	} else {
-		'arm64'
-	}
+	// 2. Determine min-version flag.
 	deploy_target := if c.ios_deployment_target.trim_space() != '' {
 		c.ios_deployment_target.trim_space()
 	} else {
@@ -591,7 +697,7 @@ pub fn (c PackageConfig) build_ios_app(source_dir string, entry_target string, o
 	link_cmd << ['-framework', 'UIKit', '-framework', 'WebKit', '-framework', 'Foundation', '-framework',
 		'CoreGraphics', '-framework', 'Network', '-framework', 'LocalAuthentication', '-framework',
 		'AVFoundation', '-framework', 'CoreLocation', '-framework', 'UserNotifications', '-framework',
-		'Photos', '-ldl', '-lm', '-pthread']
+		'Photos', '-framework', 'UniformTypeIdentifiers', '-ldl', '-lm', '-pthread']
 	link_res := os.exec(link_cmd)
 	if link_res.exit_code != 0 {
 		return IosBuildError{
@@ -649,8 +755,10 @@ pub fn (c PackageConfig) build_ios_app(source_dir string, entry_target string, o
 			'${c.ios_app_dir_name()}/resources', 'ios', c.architecture)!
 	}
 
-	// Ad-hoc sign when requested or for simulator app
-	sign_id := if c.codesign_identity.trim_space() != '' {
+	// Sign when requested or for simulator app
+	sign_id := if c.ios_signing_identity.trim_space() != '' {
+		c.ios_signing_identity.trim_space()
+	} else if c.codesign_identity.trim_space() != '' {
 		c.codesign_identity.trim_space()
 	} else if is_simulator || c.adhoc_sign {
 		'-'
@@ -686,5 +794,12 @@ fn normalize_ios_arch(arch string) string {
 	match arch.trim_space().to_lower() {
 		'x86_64', 'amd64', 'x64' { return 'x86_64' }
 		else { return 'arm64' }
+	}
+}
+
+fn ios_v_arch(arch string) string {
+	return match normalize_ios_arch(arch) {
+		'x86_64' { 'amd64' }
+		else { 'arm64' }
 	}
 }

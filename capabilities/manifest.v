@@ -24,6 +24,9 @@ pub:
 	paths []string
 	// origins holds explicit allowed webview origins merged with scopes.
 	origins []string
+	// dev_origins holds development-only origins permitted only in non-release
+	// builds when matching the active devUrl (`DEV-8`).
+	dev_origins []string
 	// expires is the Unix expiry timestamp in seconds (0 = no expiry).
 	expires i64
 	// effect is `allow` (default) or `deny`.
@@ -36,8 +39,82 @@ pub:
 	allowed_url_schemes []string
 	// allowed_url_hosts restricts exact hostnames for `opener.open_url`.
 	allowed_url_hosts []string
+	// allowed_labels restricts target window labels for `window.create`.
+	allowed_labels []string
+	// allowed_urls restricts target window URLs or route prefixes for `window.create`.
+	allowed_urls []string
 	// require_grant requires an explicit `GrantRegistry` grant for named-root access.
 	require_grant bool
+	// platforms optionally restricts this rule to specific OS targets
+	// (`linux`, `macos`, `windows`, `android`, `ios`, `desktop`, `mobile`).
+	platforms []string
+	// set references a named permission set or plugin default set (`fs:default`).
+	set string
+}
+
+// WindowCreatePolicy restricts which window labels and URLs a page may create
+// via `window.create`. Empty lists deny by default.
+pub struct WindowCreatePolicy {
+pub:
+	// allowed_labels lists permitted window labels (exact match, `*`, or `prefix*`).
+	allowed_labels []string
+	// allowed_urls lists permitted URLs or prefixes (exact match, `*`, or `prefix*`).
+	allowed_urls []string
+}
+
+// is_label_allowed reports whether `label` is permitted by `p.allowed_labels`.
+pub fn (p WindowCreatePolicy) is_label_allowed(label string) bool {
+	target := label.trim_space()
+	if target == '' || target.contains('\0') {
+		return false
+	}
+	for pattern in p.allowed_labels {
+		pat := pattern.trim_space()
+		if pat == '' {
+			continue
+		}
+		if pat == '*' || pat == target {
+			return true
+		}
+		if pat.ends_with('*') && target.starts_with(pat[..pat.len - 1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// is_url_allowed reports whether `url` is permitted by `p.allowed_urls`.
+// Dangerous schemes (`javascript:`, `data:`, `vbscript:`) and NUL bytes are always denied.
+pub fn (p WindowCreatePolicy) is_url_allowed(url string) bool {
+	target := url.trim_space()
+	if target == '' || target.contains('\0') {
+		return false
+	}
+	lower := target.to_lower()
+	if lower.starts_with('javascript:') || lower.starts_with('data:')
+		|| lower.starts_with('vbscript:') {
+		return false
+	}
+	for pattern in p.allowed_urls {
+		pat := pattern.trim_space()
+		if pat == '' {
+			continue
+		}
+		if pat == '*' || pat == target {
+			return true
+		}
+		if pat.ends_with('*') && target.starts_with(pat[..pat.len - 1]) {
+			return true
+		}
+		if pat.ends_with('/') && target.starts_with(pat) {
+			return true
+		}
+		if target.starts_with('${pat}/') || target.starts_with('${pat}?')
+			|| target.starts_with('${pat}#') {
+			return true
+		}
+	}
+	return false
 }
 
 // WindowManifest describes a window entry and its window-scoped rules.
@@ -55,10 +132,17 @@ pub:
 	url string
 	// origins lists origins allowed for this window.
 	origins []string
+	// dev_origins lists development-only origins permitted for this window only
+	// in non-release builds when matching the active devUrl (`DEV-8`).
+	dev_origins []string
 	// allow holds rules granted for this window.
 	allow []PermissionRule
 	// deny holds rules revoked for this window.
 	deny []PermissionRule
+	// platforms optionally restricts this window capability block to specific OS targets.
+	platforms []string
+	// permission_sets lists named manifest or plugin permission sets applied to this window.
+	permission_sets []string
 }
 
 // RemoteContentPolicy configures remote origin, navigation, and CSP
@@ -135,6 +219,11 @@ pub:
 	deny []PermissionRule
 	// allowed_origins holds global allowed origins.
 	allowed_origins []string
+	// dev_origins holds global development-only origins allowed only in
+	// non-release builds when matching the active devUrl (`DEV-8`).
+	dev_origins []string
+	// dev_url holds the configured development server URL (`devUrl` / `build.devUrl`).
+	dev_url string
 	// http_allowed_hosts holds exact host names permitted for HTTP requests.
 	http_allowed_hosts []string
 	// path_scopes holds global filesystem path scopes.
@@ -143,8 +232,42 @@ pub:
 	remote RemoteContentPolicy
 	// opener holds global opener scope restrictions.
 	opener OpenerPolicy
+	// window_create holds global window creation label/URL allowlists.
+	window_create WindowCreatePolicy
 	// fs holds explicit filesystem scope and named-root grant controls.
 	fs FsPolicy
+	// platforms optionally restricts the entire capability manifest to specific OS targets.
+	platforms []string
+	// permission_sets holds named reusable permission sets declared in the manifest.
+	permission_sets map[string]NamedPermissionSet
+	// use_permission_sets lists top-level named or plugin permission sets applied globally.
+	use_permission_sets []string
+}
+
+// PermissionSetOptions controls optional manifest compilation behavior (`DEV-8`).
+@[params]
+pub struct PermissionSetOptions {
+pub:
+	// include_dev_origins includes `dev_origins` in non-release builds when true.
+	include_dev_origins bool
+	// active_dev_origin restricts included `dev_origins` to those matching this
+	// active dev server origin (e.g. `http://localhost:5173`).
+	active_dev_origin string
+	// target_platform overrides the resolved target platform (`linux`, `macos`,
+	// `windows`, `android`, `ios`). Empty defaults to `current_platform_name()`.
+	target_platform string
+}
+
+fn is_release_build() bool {
+	$if prod || vulpi_release ? {
+		return true
+	}
+	return false
+}
+
+fn sanitize_manifest_json_error(_raw_err string) string {
+	// Omit raw JSON/secret snippets from x.json2 decode errors (V-6).
+	return 'malformed JSON syntax'
 }
 
 // load_manifest_json parses `raw` JSON (`vulpi.config.json` or
@@ -159,7 +282,7 @@ pub fn load_manifest_json(raw string) !ManifestConfig {
 		return error('capabilities: manifest must be a JSON object')
 	}
 	root_any := json2.decode_standard[json2.Any](trimmed) or {
-		return error('capabilities: invalid manifest JSON: ${err.msg()}')
+		return error('capabilities: invalid manifest JSON: ${sanitize_manifest_json_error(err.msg())}')
 	}
 	root := root_any.as_map()
 
@@ -228,6 +351,23 @@ pub fn load_manifest_json(raw string) !ManifestConfig {
 	allowed_origins << json_str_list(cap_section, 'allowed_origins')
 	allowed_origins << json_str_list(cap_section, 'origins')
 
+	mut dev_origins := json_str_list(root, 'dev_origins')
+	dev_origins << json_str_list(cap_section, 'dev_origins')
+
+	mut dev_url := json_str(root, 'devUrl')
+	if dev_url == '' {
+		dev_url = json_str(root, 'dev_url')
+	}
+	if dev_url == '' {
+		if build_any := root['build'] {
+			build_map := build_any.as_map()
+			dev_url = json_str(build_map, 'devUrl')
+			if dev_url == '' {
+				dev_url = json_str(build_map, 'dev_url')
+			}
+		}
+	}
+
 	mut http_hosts := json_str_list(root, 'http_allowed_hosts')
 	http_hosts << json_str_list(cap_section, 'http_allowed_hosts')
 	if http_any := cap_section['http'] {
@@ -247,46 +387,110 @@ pub fn load_manifest_json(raw string) !ManifestConfig {
 	path_scopes << fs_policy.paths
 
 	opener_policy := parse_opener_policy(root, cap_section)
+	window_create_policy := parse_window_create_policy(root, cap_section)
 	remote := parse_remote_policy(root, cap_section, allowed_origins)
 
+	mut root_platforms := json_str_list(root, 'platforms')
+	root_platforms << json_str_list(cap_section, 'platforms')
+	mut perm_sets := parse_named_permission_sets(root)!
+	for k, v in parse_named_permission_sets(cap_section)! {
+		perm_sets[k] = v
+	}
+	mut use_sets := json_str_list(root, 'sets')
+	use_sets << json_str_list(cap_section, 'sets')
+	use_sets << json_str_list(cap_section, 'use_permission_sets')
+	if root_ps := root['permission_sets'] {
+		if root_ps is []json2.Any {
+			use_sets << json_str_list(root, 'permission_sets')
+		}
+	}
+	if cap_ps := cap_section['permission_sets'] {
+		if cap_ps is []json2.Any {
+			use_sets << json_str_list(cap_section, 'permission_sets')
+		}
+	}
+
 	cfg := ManifestConfig{
-		app_id:             app_id
-		name:               name
-		version:            version
-		entry:              entry
-		windows:            windows
-		allow:              allow_rules
-		deny:               deny_rules
-		allowed_origins:    dedup_strings(allowed_origins)
-		http_allowed_hosts: dedup_strings(http_hosts)
-		path_scopes:        dedup_strings(path_scopes)
-		remote:             remote
-		opener:             opener_policy
-		fs:                 fs_policy
+		app_id:              app_id
+		name:                name
+		version:             version
+		entry:               entry
+		windows:             windows
+		allow:               allow_rules
+		deny:                deny_rules
+		allowed_origins:     dedup_strings(allowed_origins)
+		dev_origins:         dedup_strings(dev_origins)
+		dev_url:             dev_url.trim_space()
+		http_allowed_hosts:  dedup_strings(http_hosts)
+		path_scopes:         dedup_strings(path_scopes)
+		remote:              remote
+		opener:              opener_policy
+		window_create:       window_create_policy
+		fs:                  fs_policy
+		platforms:           dedup_strings(root_platforms)
+		permission_sets:     perm_sets
+		use_permission_sets: dedup_strings(use_sets)
 	}
 	cfg.validate()!
 	return cfg
 }
 
-// validate checks every rule, path scope, HTTP host, and navigation
-// allowlist entry for structural safety.
+// validate checks every rule, path scope, HTTP host, platform filter,
+// permission set reference, and navigation allowlist entry for structural safety.
 pub fn (m ManifestConfig) validate() ! {
+	validate_platforms(m.platforms)!
+	for set_name, ps in m.permission_sets {
+		if set_name.trim_space() == '' {
+			return error('capabilities: permission_sets key must not be empty')
+		}
+		validate_platforms(ps.platforms)!
+		for r in ps.allow {
+			validate_rule(r)!
+			m.validate_rule_set_ref(r)!
+		}
+		for r in ps.deny {
+			validate_rule(r)!
+			m.validate_rule_set_ref(r)!
+		}
+		for ref_name in ps.sets {
+			m.validate_permission_set_reference(ref_name)!
+		}
+		mut visiting := map[string]bool{}
+		m.detect_permission_set_cycle(set_name, mut visiting)!
+	}
+	for ref_name in m.use_permission_sets {
+		m.validate_permission_set_reference(ref_name)!
+	}
 	for w in m.windows {
 		if w.id.trim_space() == '' {
 			return error('capabilities: window manifest entry must have a non-empty id')
 		}
+		validate_platforms(w.platforms)!
+		for ref_name in w.permission_sets {
+			m.validate_permission_set_reference(ref_name)!
+		}
+		for o in w.dev_origins {
+			validate_dev_origin(o)!
+		}
 		for r in w.allow {
 			validate_rule(r)!
+			m.validate_rule_set_ref(r)!
 		}
 		for r in w.deny {
 			validate_rule(r)!
+			m.validate_rule_set_ref(r)!
 		}
+	}
+	for o in m.dev_origins {
+		validate_dev_origin(o)!
 	}
 	for r in m.allow {
 		validate_rule(r)!
+		m.validate_rule_set_ref(r)!
 	}
 	for r in m.deny {
 		validate_rule(r)!
+		m.validate_rule_set_ref(r)!
 	}
 	for p in m.path_scopes {
 		clean_path(p)!
@@ -298,55 +502,432 @@ pub fn (m ManifestConfig) validate() ! {
 		validate_navigation_entry(nav)!
 	}
 	validate_opener_policy(m.opener)!
+	validate_window_create_policy(m.window_create)!
 	validate_fs_policy(m.fs)!
 }
 
 // to_permission_set compiles the manifest rules into a deny-by-default
 // `PermissionSet`. Deny rules always override allow rules.
+// `dev_origins` are ignored unless opted in via `to_permission_set_with_options`
+// in a non-release build (`DEV-8`).
 pub fn (m ManifestConfig) to_permission_set() PermissionSet {
-	mut set := new_permission_set()
-	for r in m.allow {
-		set.grant(rule_to_capability(r, m.allowed_origins, m.path_scopes))
+	return m.to_permission_set_with_options(PermissionSetOptions{})
+}
+
+// to_permission_set_with_options compiles the manifest rules into a deny-by-default
+// `PermissionSet`. Release builds (`-prod` or `-d vulpi_release`) always ignore
+// `dev_origins` regardless of `opts` (`DEV-8`).
+pub fn (m ManifestConfig) to_permission_set_with_options(opts PermissionSetOptions) PermissionSet {
+	return m.to_permission_set_internal(opts, is_release_build())
+}
+
+fn (m ManifestConfig) to_permission_set_internal(opts PermissionSetOptions, release bool) PermissionSet {
+	target_platform := if opts.target_platform.trim_space() != '' {
+		normalize_platform_name(opts.target_platform) or { return new_permission_set() }
+	} else {
+		current_platform_name()
 	}
-	for r in m.deny {
-		set.revoke(rule_to_capability(r, m.allowed_origins, m.path_scopes))
+	if !platform_matches(m.platforms, target_platform) {
+		return new_permission_set()
+	}
+	allow_dev := !release && (opts.include_dev_origins || opts.active_dev_origin.trim_space() != '')
+	active_dev := opts.active_dev_origin.trim_space().trim_right('/')
+	mut base_origins := m.allowed_origins.clone()
+	if allow_dev {
+		base_origins << filter_dev_origins(m.dev_origins, active_dev)
+		base_origins = dedup_strings(base_origins)
+	}
+	mut set := new_permission_set()
+	top_allow, top_deny := m.expand_rules_and_sets(m.allow, m.deny, m.use_permission_sets,
+		'*', target_platform)
+	for r in top_allow {
+		if cap := rule_to_capability_opt(r, base_origins, m.path_scopes, allow_dev, active_dev) {
+			set.grant(cap)
+		}
+	}
+	for r in top_deny {
+		if cap := rule_to_capability_opt(r, base_origins, m.path_scopes, allow_dev, active_dev) {
+			set.revoke(cap)
+		}
 	}
 	for w in m.windows {
-		mut win_origins := m.allowed_origins.clone()
-		win_origins << w.origins
-		win_origins = dedup_strings(win_origins)
-		for r in w.allow {
-			mut bound := r
-			if bound.window == '' || bound.window == '*' {
-				bound = PermissionRule{
-					window:  w.id
-					command: r.command
-					scopes:  r.scopes
-					paths:   r.paths
-					origins: r.origins
-					expires: r.expires
-					effect:  r.effect
-				}
-			}
-			set.grant(rule_to_capability(bound, win_origins, m.path_scopes))
+		if !platform_matches(w.platforms, target_platform) {
+			continue
 		}
-		for r in w.deny {
-			mut bound := r
-			if bound.window == '' || bound.window == '*' {
-				bound = PermissionRule{
-					window:  w.id
-					command: r.command
-					scopes:  r.scopes
-					paths:   r.paths
-					origins: r.origins
-					expires: r.expires
-					effect:  r.effect
-				}
+		mut win_origins := base_origins.clone()
+		win_origins << w.origins
+		if allow_dev {
+			win_origins << filter_dev_origins(w.dev_origins, active_dev)
+		}
+		win_origins = dedup_strings(win_origins)
+		win_allow, win_deny := m.expand_rules_and_sets(w.allow, w.deny, w.permission_sets,
+			w.id, target_platform)
+		for r in win_allow {
+			mut bound := bind_rule_to_window(r, w.id)
+			if cap := rule_to_capability_opt(bound, win_origins, m.path_scopes, allow_dev,
+				active_dev) {
+				set.grant(cap)
 			}
-			set.revoke(rule_to_capability(bound, win_origins, m.path_scopes))
+		}
+		for r in win_deny {
+			mut bound := bind_rule_to_window(r, w.id)
+			if cap := rule_to_capability_opt(bound, win_origins, m.path_scopes, allow_dev,
+				active_dev) {
+				set.revoke(cap)
+			}
 		}
 	}
 	return set
+}
+
+// resolve_window_permissions resolves all platform-filtered permission sets and
+// rules for each declared window (plus top-level `*` when present) into flat
+// `ResolvedWindowPermissions` entries for inspection and `vulpi check`.
+pub fn (m ManifestConfig) resolve_window_permissions(opts PermissionSetOptions) ![]ResolvedWindowPermissions {
+	m.validate()!
+	target_platform := if opts.target_platform.trim_space() != '' {
+		normalize_platform_name(opts.target_platform)!
+	} else {
+		current_platform_name()
+	}
+	pset := m.to_permission_set_with_options(PermissionSetOptions{
+		...opts
+		target_platform: target_platform
+	})
+	mut window_order := []string{}
+	for w in m.windows {
+		if platform_matches(w.platforms, target_platform) && w.id !in window_order {
+			window_order << w.id
+		}
+	}
+	for c in pset.allow {
+		if c.window !in window_order {
+			window_order << c.window
+		}
+	}
+	for c in pset.deny {
+		if c.window !in window_order {
+			window_order << c.window
+		}
+	}
+	mut out := []ResolvedWindowPermissions{cap: window_order.len}
+	for win in window_order {
+		mut allows := []Capability{}
+		mut denies := []Capability{}
+		for c in pset.allow {
+			if c.window == win || (win != '*' && c.window == '*') {
+				allows << c
+			}
+		}
+		for c in pset.deny {
+			if c.window == win || (win != '*' && c.window == '*') {
+				denies << c
+			}
+		}
+		out << ResolvedWindowPermissions{
+			window:   win
+			platform: target_platform
+			allow:    allows
+			deny:     denies
+		}
+	}
+	return out
+}
+
+// flatten_for_platform resolves all `permission_sets`, plugin default sets, and
+// `platforms` filters for `target_platform`, returning a flat `ManifestConfig`
+// whose `allow`/`deny` and `windows[].allow`/`deny` contain only concrete rules.
+pub fn (m ManifestConfig) flatten_for_platform(target_platform string) !ManifestConfig {
+	m.validate()!
+	norm_plat := if target_platform.trim_space() != '' {
+		normalize_platform_name(target_platform)!
+	} else {
+		current_platform_name()
+	}
+	if !platform_matches(m.platforms, norm_plat) {
+		return ManifestConfig{
+			app_id:             m.app_id
+			name:               m.name
+			version:            m.version
+			entry:              m.entry
+			allowed_origins:    m.allowed_origins.clone()
+			dev_origins:        m.dev_origins.clone()
+			dev_url:            m.dev_url
+			http_allowed_hosts: m.http_allowed_hosts.clone()
+			path_scopes:        m.path_scopes.clone()
+			remote:             m.remote
+			opener:             m.opener
+			window_create:      m.window_create
+			fs:                 m.fs
+		}
+	}
+	top_allow, top_deny := m.expand_rules_and_sets(m.allow, m.deny, m.use_permission_sets,
+		'*', norm_plat)
+	mut flat_windows := []WindowManifest{}
+	for w in m.windows {
+		if !platform_matches(w.platforms, norm_plat) {
+			continue
+		}
+		w_allow, w_deny := m.expand_rules_and_sets(w.allow, w.deny, w.permission_sets,
+			w.id, norm_plat)
+		flat_windows << WindowManifest{
+			id:          w.id
+			title:       w.title
+			width:       w.width
+			height:      w.height
+			url:         w.url
+			origins:     w.origins.clone()
+			dev_origins: w.dev_origins.clone()
+			allow:       w_allow
+			deny:        w_deny
+		}
+	}
+	return ManifestConfig{
+		app_id:             m.app_id
+		name:               m.name
+		version:            m.version
+		entry:              m.entry
+		windows:            flat_windows
+		allow:              top_allow
+		deny:               top_deny
+		allowed_origins:    m.allowed_origins.clone()
+		dev_origins:        m.dev_origins.clone()
+		dev_url:            m.dev_url
+		http_allowed_hosts: m.http_allowed_hosts.clone()
+		path_scopes:        m.path_scopes.clone()
+		remote:             m.remote
+		opener:             m.opener
+		window_create:      m.window_create
+		fs:                 m.fs
+	}
+}
+
+fn bind_rule_to_window(r PermissionRule, win_id string) PermissionRule {
+	if r.window != '' && r.window != '*' {
+		return r
+	}
+	return PermissionRule{
+		...r
+		window: win_id
+	}
+}
+
+fn (m ManifestConfig) validate_permission_set_reference(raw_name string) ! {
+	name := raw_name.trim_space()
+	if name == '' {
+		return error('capabilities: permission set reference must not be empty')
+	}
+	lookup_name := if name.starts_with('set:') { name['set:'.len..] } else { name }
+	if lookup_name in m.permission_sets || name in m.permission_sets {
+		return
+	}
+	if _ := lookup_plugin_permission_set(name) {
+		return
+	}
+	return error('capabilities: unknown permission set "${raw_name}"')
+}
+
+fn (m ManifestConfig) validate_rule_set_ref(r PermissionRule) ! {
+	if r.set.trim_space() != '' {
+		m.validate_permission_set_reference(r.set)!
+		return
+	}
+	cmd := r.command.trim_space()
+	if cmd == '' {
+		return
+	}
+	if cmd in m.permission_sets {
+		return
+	}
+	if _ := lookup_plugin_permission_set(cmd) {
+		return
+	}
+	if is_plugin_set_syntax(cmd) {
+		return error('capabilities: unknown permission set "${cmd}"')
+	}
+}
+
+fn (m ManifestConfig) detect_permission_set_cycle(set_name string, mut visiting map[string]bool) ! {
+	if visiting[set_name] {
+		return error('capabilities: circular permission_sets reference involving "${set_name}"')
+	}
+	ps := m.permission_sets[set_name] or { return }
+	visiting[set_name] = true
+	for child in ps.sets {
+		clean := if child.starts_with('set:') { child['set:'.len..] } else { child.trim_space() }
+		if clean in m.permission_sets {
+			m.detect_permission_set_cycle(clean, mut visiting)!
+		}
+	}
+	visiting.delete(set_name)
+}
+
+fn (m ManifestConfig) resolve_single_set_rules(raw_name string, fallback_win string, base_rule PermissionRule, target_platform string, mut seen map[string]bool) ([]PermissionRule, []PermissionRule) {
+	mut allows := []PermissionRule{}
+	mut denies := []PermissionRule{}
+	name := raw_name.trim_space()
+	if name == '' || seen[name] {
+		return allows, denies
+	}
+	seen[name] = true
+	defer { seen.delete(name) }
+	lookup_name := if name.starts_with('set:') { name['set:'.len..] } else { name }
+	if ps := m.permission_sets[lookup_name] {
+		if !platform_matches(ps.platforms, target_platform) {
+			return allows, denies
+		}
+		for child in ps.sets {
+			ca, cd := m.resolve_single_set_rules(child, fallback_win, base_rule, target_platform, mut
+				seen)
+			allows << ca
+			denies << cd
+		}
+		for r in ps.allow {
+			if !platform_matches(r.platforms, target_platform) {
+				continue
+			}
+			ea, ed := m.expand_single_rule(r, fallback_win, target_platform, mut seen)
+			allows << ea
+			denies << ed
+		}
+		for r in ps.deny {
+			if !platform_matches(r.platforms, target_platform) {
+				continue
+			}
+			ea, ed := m.expand_single_rule(r, fallback_win, target_platform, mut seen)
+			for item in ea {
+				denies << PermissionRule{
+					...item
+					effect: 'deny'
+				}
+			}
+			denies << ed
+		}
+		return allows, denies
+	}
+	if pset := lookup_plugin_permission_set(name) {
+		if !platform_matches(pset.platforms, target_platform) {
+			return allows, denies
+		}
+		eff := if base_rule.effect == 'deny' { 'deny' } else { 'allow' }
+		win := if base_rule.window != '' && base_rule.window != '*' {
+			base_rule.window
+		} else {
+			fallback_win
+		}
+		for cmd in pset.commands {
+			expanded := PermissionRule{
+				...base_rule
+				window:    win
+				command:   cmd
+				effect:    eff
+				set:       ''
+				platforms: []string{}
+			}
+			if eff == 'deny' {
+				denies << expanded
+			} else {
+				allows << expanded
+			}
+		}
+	}
+	return allows, denies
+}
+
+fn (m ManifestConfig) expand_single_rule(r PermissionRule, fallback_win string, target_platform string, mut seen map[string]bool) ([]PermissionRule, []PermissionRule) {
+	if !platform_matches(r.platforms, target_platform) {
+		return []PermissionRule{}, []PermissionRule{}
+	}
+	if r.set.trim_space() != '' {
+		return m.resolve_single_set_rules(r.set, fallback_win, r, target_platform, mut seen)
+	}
+	cmd := r.command.trim_space()
+	if cmd != '' {
+		lookup_name := if cmd.starts_with('set:') { cmd['set:'.len..] } else { cmd }
+		if lookup_name in m.permission_sets || lookup_plugin_permission_set(cmd) != none {
+			return m.resolve_single_set_rules(cmd, fallback_win, r, target_platform, mut seen)
+		}
+	}
+	clean_rule := PermissionRule{
+		...r
+		platforms: []string{}
+	}
+	if clean_rule.effect == 'deny' {
+		return []PermissionRule{}, [clean_rule]
+	}
+	return [clean_rule], []PermissionRule{}
+}
+
+fn (m ManifestConfig) expand_rules_and_sets(allow_rules []PermissionRule, deny_rules []PermissionRule, set_refs []string, fallback_win string, target_platform string) ([]PermissionRule, []PermissionRule) {
+	mut out_allow := []PermissionRule{}
+	mut out_deny := []PermissionRule{}
+	mut seen := map[string]bool{}
+	for set_name in set_refs {
+		sa, sd := m.resolve_single_set_rules(set_name, fallback_win, PermissionRule{
+			window: fallback_win
+			effect: 'allow'
+		}, target_platform, mut seen)
+		out_allow << sa
+		out_deny << sd
+	}
+	for r in allow_rules {
+		ea, ed := m.expand_single_rule(r, fallback_win, target_platform, mut seen)
+		out_allow << ea
+		out_deny << ed
+	}
+	for r in deny_rules {
+		ea, ed := m.expand_single_rule(PermissionRule{
+			...r
+			effect: 'deny'
+		}, fallback_win, target_platform, mut seen)
+		for item in ea {
+			out_deny << PermissionRule{
+				...item
+				effect: 'deny'
+			}
+		}
+		out_deny << ed
+	}
+	return out_allow, out_deny
+}
+
+// active_dev_origins_for returns all `dev_origins` declared across the manifest
+// matching `active_dev_origin` in non-release builds (`[]` in release builds).
+pub fn (m ManifestConfig) active_dev_origins_for(active_dev_origin string) []string {
+	if is_release_build() {
+		return []string{}
+	}
+	norm := active_dev_origin.trim_space().trim_right('/')
+	if norm == '' {
+		return []string{}
+	}
+	mut all := []string{}
+	all << filter_dev_origins(m.dev_origins, norm)
+	for r in m.allow {
+		all << filter_dev_origins(r.dev_origins, norm)
+	}
+	for w in m.windows {
+		all << filter_dev_origins(w.dev_origins, norm)
+		for r in w.allow {
+			all << filter_dev_origins(r.dev_origins, norm)
+		}
+	}
+	return dedup_strings(all)
+}
+
+fn filter_dev_origins(raw []string, active_dev string) []string {
+	mut out := []string{}
+	for o in raw {
+		t := o.trim_space().trim_right('/')
+		if t == '' {
+			continue
+		}
+		if active_dev != '' && t != active_dev {
+			continue
+		}
+		out << t
+	}
+	return dedup_strings(out)
 }
 
 // is_http_host_allowed reports whether `host` exactly matches the
@@ -469,6 +1050,51 @@ pub fn (m ManifestConfig) opener_policy_for(command string, window string) Opene
 	}
 }
 
+// window_create_policy_for resolves the merged `WindowCreatePolicy` applicable
+// to `window`, combining top-level `m.window_create` with matching `window.create`
+// allow rules across top-level `allow` and per-window `windows[].allow`.
+pub fn (m ManifestConfig) window_create_policy_for(window string) WindowCreatePolicy {
+	mut labels := m.window_create.allowed_labels.clone()
+	mut urls := m.window_create.allowed_urls.clone()
+	for r in m.allow {
+		if window_create_rule_matches(r, window, r.window) {
+			labels << r.allowed_labels
+			urls << r.allowed_urls
+		}
+	}
+	for w in m.windows {
+		if w.id != '*' && window != '' && window != '*' && w.id != window {
+			continue
+		}
+		for r in w.allow {
+			mut eff_win := r.window
+			if eff_win == '' || eff_win == '*' {
+				eff_win = w.id
+			}
+			if window_create_rule_matches(r, window, eff_win) {
+				labels << r.allowed_labels
+				urls << r.allowed_urls
+			}
+		}
+	}
+	return WindowCreatePolicy{
+		allowed_labels: dedup_strings(labels)
+		allowed_urls:   dedup_strings(urls)
+	}
+}
+
+fn window_create_rule_matches(r PermissionRule, window string, rule_window string) bool {
+	if r.effect == 'deny' {
+		return false
+	}
+	w_ok := rule_window == '' || rule_window == '*' || window == '' || window == '*'
+		|| rule_window == window
+	if !w_ok {
+		return false
+	}
+	return r.command == 'window.create' || r.command == 'window.*' || r.command == '*'
+}
+
 // is_fs_root_writable reports whether named root `root_name` allows writes
 // according to `m.fs`.
 pub fn (m ManifestConfig) is_fs_root_writable(root_name string) bool {
@@ -545,9 +1171,47 @@ fn rule_to_capability(r PermissionRule, default_origins []string, default_paths 
 	}
 }
 
+fn rule_to_capability_opt(r PermissionRule, default_origins []string, default_paths []string, allow_dev bool, active_dev string) ?Capability {
+	mut dev_scopes := []string{}
+	if allow_dev && r.dev_origins.len > 0 {
+		dev_scopes = filter_dev_origins(r.dev_origins, active_dev)
+	}
+	mut scopes := []string{}
+	scopes << r.scopes
+	scopes << r.origins
+	scopes << dev_scopes
+	scopes << r.paths
+	// If the rule explicitly declared only dev_origins and none matched (e.g. release
+	// build or mismatched devUrl), do not fall back to default production origins.
+	if r.dev_origins.len > 0 && r.scopes.len == 0 && r.origins.len == 0 && r.paths.len == 0
+		&& dev_scopes.len == 0 {
+		return none
+	}
+	if scopes.len == 0 {
+		scopes << default_origins
+		scopes << default_paths
+	}
+	return Capability{
+		window:  if r.window == '' { '*' } else { r.window }
+		command: r.command
+		scopes:  dedup_strings(scopes)
+		expires: r.expires
+	}
+}
+
+fn validate_dev_origin(origin string) ! {
+	trimmed := origin.trim_space()
+	if trimmed == '' || trimmed.contains('\0') {
+		return error('capabilities: dev_origins entries must be non-empty and NUL-free')
+	}
+	if trimmed == '*' {
+		return error('capabilities: dev_origins must not contain wildcard "*"')
+	}
+}
+
 // validate_rule checks one `PermissionRule` for structural validity.
 fn validate_rule(r PermissionRule) ! {
-	if r.command.trim_space() == '' {
+	if r.command.trim_space() == '' && r.set.trim_space() == '' {
 		return error('capabilities: permission rule command must not be empty')
 	}
 	if r.effect != '' && r.effect != 'allow' && r.effect != 'deny' {
@@ -555,6 +1219,10 @@ fn validate_rule(r PermissionRule) ! {
 	}
 	if r.expires < 0 {
 		return error('capabilities: permission expires must be non-negative')
+	}
+	validate_platforms(r.platforms)!
+	for o in r.dev_origins {
+		validate_dev_origin(o)!
 	}
 	for p in r.paths {
 		clean_path(p)!
@@ -570,6 +1238,28 @@ fn validate_rule(r PermissionRule) ! {
 	}
 	for h in r.allowed_url_hosts {
 		validate_http_host(h)!
+	}
+	for lbl in r.allowed_labels {
+		validate_window_label_pattern(lbl)!
+	}
+	for u in r.allowed_urls {
+		validate_navigation_entry(u)!
+	}
+}
+
+fn validate_window_label_pattern(pattern string) ! {
+	trimmed := pattern.trim_space()
+	if trimmed == '' || trimmed.contains('\0') {
+		return error('capabilities: window label pattern must be non-empty and NUL-free')
+	}
+}
+
+fn validate_window_create_policy(p WindowCreatePolicy) ! {
+	for lbl in p.allowed_labels {
+		validate_window_label_pattern(lbl)!
+	}
+	for u in p.allowed_urls {
+		validate_navigation_entry(u)!
 	}
 }
 
@@ -654,6 +1344,76 @@ fn validate_navigation_entry(nav string) ! {
 	}
 }
 
+// parse_named_permission_sets parses an object map of named reusable permission
+// sets under `permission_sets`.
+fn parse_named_permission_sets(m map[string]json2.Any) !map[string]NamedPermissionSet {
+	val := m['permission_sets'] or { return map[string]NamedPermissionSet{} }
+	if val !is map[string]json2.Any {
+		return map[string]NamedPermissionSet{}
+	}
+	mut out := map[string]NamedPermissionSet{}
+	for name, entry in val.as_map() {
+		match entry {
+			[]json2.Any {
+				mut allow_rules := []PermissionRule{}
+				for item in entry {
+					if item is string {
+						allow_rules << PermissionRule{
+							window:  '*'
+							command: item
+							effect:  'allow'
+						}
+					} else if item is map[string]json2.Any {
+						parsed := parse_rules_field({
+							'items': json2.Any([item])
+						}, 'items', 'allow', '*')!
+						allow_rules << parsed
+					} else {
+						return error('capabilities: invalid entry in permission_sets."${name}"')
+					}
+				}
+				out[name] = NamedPermissionSet{
+					name:  name
+					allow: allow_rules
+				}
+			}
+			map[string]json2.Any {
+				obj := entry.as_map()
+				mut allow_rules := parse_rules_field(obj, 'allow', 'allow', '*')!
+				mut deny_rules := parse_rules_field(obj, 'deny', 'deny', '*')!
+				for rule in parse_rules_field(obj, 'permissions', 'allow', '*')! {
+					if rule.effect == 'deny' {
+						deny_rules << rule
+					} else {
+						allow_rules << rule
+					}
+				}
+				for cmd in json_str_list(obj, 'commands') {
+					allow_rules << PermissionRule{
+						window:  '*'
+						command: cmd
+						effect:  'allow'
+					}
+				}
+				mut nested_sets := json_str_list(obj, 'sets')
+				nested_sets << json_str_list(obj, 'permission_sets')
+				out[name] = NamedPermissionSet{
+					name:        name
+					description: json_str(obj, 'description')
+					platforms:   dedup_strings(json_str_list(obj, 'platforms'))
+					allow:       allow_rules
+					deny:        deny_rules
+					sets:        dedup_strings(nested_sets)
+				}
+			}
+			else {
+				return error('capabilities: permission_sets."${name}" must be an object or array')
+			}
+		}
+	}
+	return out
+}
+
 // parse_window_manifest parses one element of `windows`.
 fn parse_window_manifest(m map[string]json2.Any) !WindowManifest {
 	mut id := json_str(m, 'id')
@@ -670,15 +1430,20 @@ fn parse_window_manifest(m map[string]json2.Any) !WindowManifest {
 			allow_rules << rule
 		}
 	}
+	mut win_sets := json_str_list(m, 'permission_sets')
+	win_sets << json_str_list(m, 'sets')
 	return WindowManifest{
-		id:      id
-		title:   json_str(m, 'title')
-		width:   json_int(m, 'width')
-		height:  json_int(m, 'height')
-		url:     json_str(m, 'url')
-		origins: json_str_list(m, 'origins')
-		allow:   allow_rules
-		deny:    deny_rules
+		id:              id
+		title:           json_str(m, 'title')
+		width:           json_int(m, 'width')
+		height:          json_int(m, 'height')
+		url:             json_str(m, 'url')
+		origins:         json_str_list(m, 'origins')
+		dev_origins:     dedup_strings(json_str_list(m, 'dev_origins'))
+		allow:           allow_rules
+		deny:            deny_rules
+		platforms:       dedup_strings(json_str_list(m, 'platforms'))
+		permission_sets: dedup_strings(win_sets)
 	}
 }
 
@@ -709,11 +1474,19 @@ fn parse_rules_field(m map[string]json2.Any, key string, default_effect string, 
 				scopes := json_str_list(obj, 'scopes')
 				paths := json_str_list(obj, 'paths')
 				origins := json_str_list(obj, 'origins')
+				dev_origins := json_str_list(obj, 'dev_origins')
 				allowed_roots := json_str_list(obj, 'allowed_roots')
 				allowed_paths := json_str_list(obj, 'allowed_paths')
 				allowed_url_schemes := json_str_list(obj, 'allowed_url_schemes')
 				allowed_url_hosts := json_str_list(obj, 'allowed_url_hosts')
+				allowed_labels := json_str_list(obj, 'allowed_labels')
+				allowed_urls := json_str_list(obj, 'allowed_urls')
 				require_grant := json_bool(obj, 'require_grant')
+				rule_platforms := dedup_strings(json_str_list(obj, 'platforms'))
+				mut rule_set := json_str(obj, 'set')
+				if rule_set == '' {
+					rule_set = json_str(obj, 'permission_set')
+				}
 				exp := json_i64(obj, 'expires')
 				cmds := json_str_list(obj, 'commands')
 				if cmds.len > 0 {
@@ -724,13 +1497,17 @@ fn parse_rules_field(m map[string]json2.Any, key string, default_effect string, 
 							scopes:              scopes
 							paths:               paths
 							origins:             origins
+							dev_origins:         dev_origins
 							expires:             exp
 							effect:              eff
 							allowed_roots:       allowed_roots
 							allowed_paths:       allowed_paths
 							allowed_url_schemes: allowed_url_schemes
 							allowed_url_hosts:   allowed_url_hosts
+							allowed_labels:      allowed_labels
+							allowed_urls:        allowed_urls
 							require_grant:       require_grant
+							platforms:           rule_platforms
 						}
 					}
 				} else {
@@ -740,13 +1517,18 @@ fn parse_rules_field(m map[string]json2.Any, key string, default_effect string, 
 						scopes:              scopes
 						paths:               paths
 						origins:             origins
+						dev_origins:         dev_origins
 						expires:             exp
 						effect:              eff
 						allowed_roots:       allowed_roots
 						allowed_paths:       allowed_paths
 						allowed_url_schemes: allowed_url_schemes
 						allowed_url_hosts:   allowed_url_hosts
+						allowed_labels:      allowed_labels
+						allowed_urls:        allowed_urls
 						require_grant:       require_grant
+						platforms:           rule_platforms
+						set:                 rule_set
 					}
 				}
 			}
@@ -796,6 +1578,23 @@ fn parse_opener_policy(root map[string]json2.Any, cap map[string]json2.Any) Open
 		allowed_paths:       dedup_strings(json_str_list(omap, 'allowed_paths'))
 		allowed_url_schemes: dedup_strings(json_str_list(omap, 'allowed_url_schemes'))
 		allowed_url_hosts:   dedup_strings(json_str_list(omap, 'allowed_url_hosts'))
+	}
+}
+
+// parse_window_create_policy extracts global window creation label/URL restrictions.
+fn parse_window_create_policy(root map[string]json2.Any, cap map[string]json2.Any) WindowCreatePolicy {
+	mut wmap := map[string]json2.Any{}
+	if v := cap['window_create'] {
+		wmap = v.as_map()
+	} else if v := root['window_create'] {
+		wmap = v.as_map()
+	}
+	if wmap.len == 0 {
+		return WindowCreatePolicy{}
+	}
+	return WindowCreatePolicy{
+		allowed_labels: dedup_strings(json_str_list(wmap, 'allowed_labels'))
+		allowed_urls:   dedup_strings(json_str_list(wmap, 'allowed_urls'))
 	}
 }
 

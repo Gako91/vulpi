@@ -155,7 +155,11 @@ pub fn (c PackageConfig) android_manifest_xml() !string {
 	lines << '            android:name="dev.vulpi.runtime.VulpiActivity"'
 	lines << '            android:exported="true"'
 	lines << '            android:launchMode="singleTask"'
-	lines << '            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"${orientation_attr}>'
+	// The V runtime cannot be started twice in one process, so the activity
+	// must not be recreated in place: declare every common configuration
+	// change (the WebView adapts on its own, e.g. `prefers-color-scheme`).
+	lines << '            android:configChanges="${android_activity_config_changes}"'
+	lines << '            android:theme="${android_activity_theme}"${orientation_attr}>'
 	lines << '            <intent-filter>'
 	lines << '                <action android:name="android.intent.action.MAIN" />'
 	lines << '                <category android:name="android.intent.category.LAUNCHER" />'
@@ -169,6 +173,9 @@ pub fn (c PackageConfig) android_manifest_xml() !string {
 			lines << '                <data android:scheme="${xml_escape(scheme)}" />'
 		}
 		lines << '            </intent-filter>'
+	}
+	for fa_line in android_file_assoc_intent_filters(c) {
+		lines << fa_line
 	}
 	lines << '        </activity>'
 	lines << '        <provider'
@@ -218,6 +225,16 @@ pub fn (c PackageConfig) android_strings_xml() !string {
 	].join('\n') + '\n'
 }
 
+// android_activity_theme is the framework theme of `VulpiActivity`. The
+// WebView fills the whole window, so the activity must not draw the default
+// title/action bar above the page. `DeviceDefault` keeps the OEM look for
+// system UI; `Light` gives a white window background before the first paint.
+pub const android_activity_theme = '@android:style/Theme.DeviceDefault.Light.NoActionBar'
+
+// android_activity_config_changes lists the configuration changes that
+// `VulpiActivity` handles itself instead of being destroyed and recreated.
+pub const android_activity_config_changes = 'orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode|locale|layoutDirection|fontScale|density|keyboard|navigation'
+
 // vulpi_activity_java returns `dev/vulpi/runtime/VulpiActivity.java` using the
 // fixed `dev.vulpi.runtime` package so JNI symbol names remain independent of
 // the application `bundle_id`.
@@ -242,6 +259,7 @@ public class VulpiActivity extends Activity {
         this.bridge = new VulpiBridge(this);
         handleDeepLinkIntent(getIntent());
         VulpiBridge.nativeInit(this, this.bridge);
+        handleNotificationIntent(getIntent());
         VulpiBridge.nativeOnLifecycle(0);
         if (Build.VERSION.SDK_INT >= 33) {
             OnBackInvokedCallback cb = new OnBackInvokedCallback() {
@@ -265,6 +283,17 @@ public class VulpiActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleDeepLinkIntent(intent);
+        handleNotificationIntent(intent);
+    }
+
+    private void handleNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        String notifId = intent.getStringExtra("vulpi_notif_id");
+        if (notifId != null && !notifId.isEmpty()) {
+            String notifAction = intent.getStringExtra("vulpi_notif_action");
+            VulpiBridge.nativeOnNotificationActivated(notifId,
+                    notifAction != null && !notifAction.isEmpty() ? notifAction : "default");
+        }
     }
 
     private void handleDeepLinkIntent(Intent intent) {
@@ -339,6 +368,12 @@ public class VulpiActivity extends Activity {
             VulpiBridge.destroy(this.bridge.getNativeHandle());
         }
         super.onDestroy();
+        // The V runtime cannot run main a second time in this process: on
+        // the next launch nativeInit would re-run it and the reset closure
+        // state crashes the app (SIGSEGV). End the process now so every
+        // launch starts fresh. killProcess skips native global destructors,
+        // which would otherwise race the WebView RenderThread teardown.
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     @Override
@@ -500,11 +535,21 @@ pub fn vulpi_bridge_java() string {
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.KeyguardManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentResolver;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -528,7 +573,9 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
@@ -537,6 +584,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -548,6 +596,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -566,6 +615,10 @@ public class VulpiBridge {
     private static final int REQ_CAPTURE_PHOTO = 4201;
     private static final int REQ_PICK_IMAGES = 4202;
     private static final int REQ_SCAN_BARCODE = 4203;
+    private static final int REQ_DIALOG_OPEN = 4210;
+    private static final int REQ_DIALOG_SAVE = 4211;
+    private static final int REQ_DIALOG_FOLDER = 4212;
+    private static final String NOTIF_CHANNEL_ID = "vulpi_default";
     private static final Object PERM_LOCK = new Object();
     private static final Object ACT_LOCK = new Object();
     private static final ConcurrentHashMap<String, LocationListener> GEO_WATCHES = new ConcurrentHashMap<>();
@@ -1188,6 +1241,106 @@ public class VulpiBridge {
         });
     }
 
+    // ---------- Secure credential storage (webview.CredentialStore) ----------
+    // Each secret is encrypted with AES-256-GCM under a key generated inside
+    // the Android Keystore (it never leaves it); only the IV and ciphertext
+    // are written, Base64-encoded, to private SharedPreferences. The entry
+    // name is bound as associated data so ciphertexts cannot be swapped.
+    private static final String CREDENTIAL_PREFS = "vulpi_credentials";
+    private static final String CREDENTIAL_ALIAS_PREFIX = "vulpi.credential.";
+
+    private static Context credentialContext() {
+        VulpiBridge target = primaryInstance;
+        return target != null ? target.activity.getApplicationContext() : null;
+    }
+
+    private static javax.crypto.SecretKey credentialKey(String app, boolean create) throws Exception {
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        String alias = CREDENTIAL_ALIAS_PREFIX + app;
+        java.security.Key existing = ks.getKey(alias, null);
+        if (existing instanceof javax.crypto.SecretKey) return (javax.crypto.SecretKey) existing;
+        if (!create) return null;
+        javax.crypto.KeyGenerator gen = javax.crypto.KeyGenerator.getInstance(
+                android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        gen.init(new android.security.keystore.KeyGenParameterSpec.Builder(alias,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                        | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build());
+        return gen.generateKey();
+    }
+
+    private static String credentialEntry(String app, String key) {
+        return app + "/" + key;
+    }
+
+    public static boolean credentialSet(String app, String key, byte[] value) {
+        Context ctx = credentialContext();
+        if (ctx == null || app == null || key == null || value == null) return false;
+        try {
+            String entry = credentialEntry(app, key);
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, credentialKey(app, true));
+            cipher.updateAAD(entry.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] iv = cipher.getIV();
+            byte[] ct = cipher.doFinal(value);
+            byte[] blob = new byte[1 + iv.length + ct.length];
+            blob[0] = (byte) iv.length;
+            System.arraycopy(iv, 0, blob, 1, iv.length);
+            System.arraycopy(ct, 0, blob, 1 + iv.length, ct.length);
+            return ctx.getSharedPreferences(CREDENTIAL_PREFS, Context.MODE_PRIVATE).edit()
+                    .putString(entry, android.util.Base64.encodeToString(blob, android.util.Base64.NO_WRAP))
+                    .commit();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // Returns null on vault error, {0} when the entry is missing, or {1, secret...}.
+    // An entry that no longer decrypts (key invalidated, data tampered) is
+    // removed and reported missing: the caller must sign in again.
+    public static byte[] credentialGet(String app, String key) {
+        Context ctx = credentialContext();
+        if (ctx == null || app == null || key == null) return null;
+        String entry = credentialEntry(app, key);
+        android.content.SharedPreferences prefs = ctx.getSharedPreferences(CREDENTIAL_PREFS, Context.MODE_PRIVATE);
+        String stored = prefs.getString(entry, null);
+        if (stored == null) return new byte[] { 0 };
+        try {
+            javax.crypto.SecretKey sk = credentialKey(app, false);
+            if (sk == null) throw new java.security.GeneralSecurityException("missing key");
+            byte[] blob = android.util.Base64.decode(stored, android.util.Base64.NO_WRAP);
+            if (blob.length < 2) throw new java.security.GeneralSecurityException("bad blob");
+            int ivLen = blob[0] & 0xff;
+            if (ivLen <= 0 || 1 + ivLen >= blob.length) throw new java.security.GeneralSecurityException("bad blob");
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, sk,
+                    new javax.crypto.spec.GCMParameterSpec(128, blob, 1, ivLen));
+            cipher.updateAAD(entry.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] plain = cipher.doFinal(blob, 1 + ivLen, blob.length - 1 - ivLen);
+            byte[] out = new byte[1 + plain.length];
+            out[0] = 1;
+            System.arraycopy(plain, 0, out, 1, plain.length);
+            java.util.Arrays.fill(plain, (byte) 0);
+            return out;
+        } catch (java.security.GeneralSecurityException | IllegalArgumentException e) {
+            prefs.edit().remove(entry).commit();
+            return new byte[] { 0 };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean credentialDelete(String app, String key) {
+        Context ctx = credentialContext();
+        if (ctx == null || app == null || key == null) return false;
+        return ctx.getSharedPreferences(CREDENTIAL_PREFS, Context.MODE_PRIVATE).edit()
+                .remove(credentialEntry(app, key)).commit();
+    }
+
     public static boolean canShare() {
         return primaryInstance != null;
     }
@@ -1589,7 +1742,7 @@ public class VulpiBridge {
     public static String[] capturePhoto(final int quality, final boolean front, final int maxW, final int maxH) {
         final VulpiBridge target = primaryInstance;
         if (target == null) return new String[] { "cancelled" };
-        if (checkPermission(1) != 1) return new String[] { "denied" };
+        if (requestPermission(1) != 1) return new String[] { "denied" };
         try {
             File outFile = new File(target.activity.getCacheDir(), "vulpi_cam_" + System.currentTimeMillis() + ".jpg");
             Uri outUri = VulpiFileProvider.getUriForFile(target.activity, outFile);
@@ -1614,7 +1767,7 @@ public class VulpiBridge {
     public static String[] pickImages(final int quality, final boolean multiple, final int limit) {
         final VulpiBridge target = primaryInstance;
         if (target == null) return new String[] { "cancelled" };
-        if (checkPermission(5) != 1) return new String[] { "denied" };
+        if (requestPermission(5) != 1) return new String[] { "denied" };
         try {
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
@@ -1655,7 +1808,7 @@ public class VulpiBridge {
     public static String[] scanBarcode(final String formatsCsv, final int timeoutMs, final boolean front) {
         final VulpiBridge target = primaryInstance;
         if (target == null) return new String[] { "cancelled" };
-        if (checkPermission(1) != 1) return new String[] { "denied" };
+        if (requestPermission(1) != 1) return new String[] { "denied" };
         try {
             Intent intent = new Intent("com.google.zxing.client.android.SCAN");
             if (formatsCsv != null && !formatsCsv.isEmpty()) {
@@ -1812,6 +1965,543 @@ public class VulpiBridge {
     public static native void nativeOnLocationUpdate(String watchId, double lat, double lon, double acc,
             double alt, double bearing, double speed, long tsMs, String err);
     public static native void nativeOnKeyboardEvent(int visible, int heightPx, int durationMs);
+    public static native void nativeOnPushToken(String endpoint, String token, String transport, String distributor);
+    public static native void nativeOnPushMessage(String id, String title, String body, String transport,
+            int encrypted, String encoding, String ciphertext, int opened);
+    public static native void nativeOnNotificationActivated(String id, String action);
+
+    // ---------- Native Dialogs (SAF & AlertDialog) ----------
+    private static String[] parseFilterMimeTypes(String filtersSpec) {
+        if (filtersSpec == null || filtersSpec.isEmpty()) return new String[0];
+        ArrayList<String> mimes = new ArrayList<>();
+        MimeTypeMap mtm = MimeTypeMap.getSingleton();
+        String[] lines = filtersSpec.split("\\\\r?\\\\n");
+        for (String line : lines) {
+            int bar = line.indexOf("|");
+            if (bar < 0 || bar + 1 >= line.length()) continue;
+            String[] exts = line.substring(bar + 1).split(",");
+            for (String rawExt : exts) {
+                String ext = rawExt.trim().toLowerCase(Locale.ROOT);
+                if (ext.isEmpty()) continue;
+                String mime = mtm != null ? mtm.getMimeTypeFromExtension(ext) : null;
+                if (mime != null && !mime.isEmpty() && !mimes.contains(mime)) {
+                    mimes.add(mime);
+                }
+            }
+        }
+        return mimes.toArray(new String[0]);
+    }
+
+    private static void takePersistablePermissionBestEffort(ContentResolver cr, Uri uri, int flags) {
+        if (cr == null || uri == null) return;
+        int takeFlags = flags & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (takeFlags == 0) {
+            takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        }
+        try {
+            cr.takePersistableUriPermission(uri, takeFlags);
+        } catch (Exception ignored) {
+            try {
+                cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored2) {
+            }
+        }
+    }
+
+    public static String[] dialogPick(final int kind, final String title, final String defaultPath,
+            final String defaultName, final String filtersSpec, final boolean multiple) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null) return new String[] { "error" };
+        try {
+            Intent intent;
+            int reqCode;
+            if (kind == 1) {
+                intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                String[] mimes = parseFilterMimeTypes(filtersSpec);
+                String mime = mimes.length > 0 ? mimes[0] : null;
+                if ((mime == null || mime.isEmpty()) && defaultName != null) {
+                    int dot = defaultName.lastIndexOf(".");
+                    if (dot >= 0 && dot + 1 < defaultName.length()) {
+                        MimeTypeMap mtm = MimeTypeMap.getSingleton();
+                        if (mtm != null) {
+                            mime = mtm.getMimeTypeFromExtension(defaultName.substring(dot + 1).toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+                intent.setType(mime != null && !mime.isEmpty() ? mime : "application/octet-stream");
+                if (defaultName != null && !defaultName.isEmpty()) {
+                    intent.putExtra(Intent.EXTRA_TITLE, defaultName);
+                }
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                reqCode = REQ_DIALOG_SAVE;
+            } else if (kind == 2) {
+                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                reqCode = REQ_DIALOG_FOLDER;
+            } else {
+                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                String[] mimes = parseFilterMimeTypes(filtersSpec);
+                if (mimes.length == 1) {
+                    intent.setType(mimes[0]);
+                } else {
+                    intent.setType("*/*");
+                    if (mimes.length > 1) {
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+                    }
+                }
+                if (multiple) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                reqCode = REQ_DIALOG_OPEN;
+            }
+            if (title != null && !title.isEmpty()) {
+                intent.putExtra(Intent.EXTRA_TITLE,
+                        (kind == 1 && defaultName != null && !defaultName.isEmpty()) ? defaultName : title);
+            }
+            if (!startActivityForResultSync(target.activity, intent, reqCode)) {
+                return new String[] { "cancelled" };
+            }
+            if (pendingActResultCode != Activity.RESULT_OK || pendingActData == null) {
+                return new String[] { "cancelled" };
+            }
+            ContentResolver cr = target.activity.getContentResolver();
+            int resFlags = pendingActData.getFlags();
+            ArrayList<String> uris = new ArrayList<>();
+            ClipData clip = pendingActData.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i) != null ? clip.getItemAt(i).getUri() : null;
+                    if (u != null) {
+                        takePersistablePermissionBestEffort(cr, u, resFlags);
+                        uris.add(u.toString());
+                    }
+                }
+            } else {
+                Uri u = pendingActData.getData();
+                if (u != null) {
+                    takePersistablePermissionBestEffort(cr, u, resFlags);
+                    uris.add(u.toString());
+                }
+            }
+            if (uris.isEmpty()) {
+                return new String[] { "cancelled" };
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < uris.size(); i++) {
+                if (i > 0) sb.append("\\u001e");
+                sb.append(uris.get(i));
+            }
+            return new String[] { "ok", sb.toString() };
+        } catch (Exception e) {
+            return new String[] { "error" };
+        }
+    }
+
+    public static int showMessageDialog(final int kind, final int buttons, final String title,
+            final String message, final String okLabel, final String cancelLabel) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null) return -1;
+        if (Looper.myLooper() == Looper.getMainLooper()) return -1;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger res = new AtomicInteger(-1);
+        final String posText = (okLabel != null && !okLabel.isEmpty())
+                ? okLabel : (buttons == 2 ? "Yes" : "OK");
+        final String negText = (cancelLabel != null && !cancelLabel.isEmpty())
+                ? cancelLabel : (buttons == 2 ? "No" : "Cancel");
+        MAIN_HANDLER.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    AlertDialog.Builder builder = new AlertDialog.Builder(target.activity);
+                    if (title != null && !title.isEmpty()) {
+                        builder.setTitle(title);
+                    }
+                    if (message != null && !message.isEmpty()) {
+                        builder.setMessage(message);
+                    }
+                    builder.setPositiveButton(posText, new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            res.compareAndSet(-1, 1);
+                            latch.countDown();
+                        }
+                    });
+                    if (buttons == 1 || buttons == 2) {
+                        builder.setNegativeButton(negText, new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                res.compareAndSet(-1, 0);
+                                latch.countDown();
+                            }
+                        });
+                    }
+                    builder.setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        @Override
+                        public void onCancel(DialogInterface dialog) {
+                            res.compareAndSet(-1, 0);
+                            latch.countDown();
+                        }
+                    });
+                    builder.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                        @Override
+                        public void onDismiss(DialogInterface dialog) {
+                            res.compareAndSet(-1, 0);
+                            latch.countDown();
+                        }
+                    });
+                    builder.show();
+                } catch (Exception e) {
+                    res.set(-1);
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            if (!latch.await(300, TimeUnit.SECONDS)) {
+                return 0;
+            }
+        } catch (InterruptedException e) {
+            return -1;
+        }
+        return res.get();
+    }
+
+    // ---------- Native Clipboard (ClipboardManager) ----------
+    private static String readClipboardOnMain(Activity act) {
+        try {
+            ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return null;
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return null;
+            ClipData.Item item = clip.getItemAt(0);
+            if (item == null) return null;
+            CharSequence cs = item.coerceToText(act);
+            return cs != null ? cs.toString() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static String clipboardReadText() {
+        final VulpiBridge target = primaryInstance;
+        if (target == null) return null;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardOnMain(target.activity);
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<String> ref = new AtomicReference<>(null);
+        MAIN_HANDLER.post(new Runnable() {
+            @Override
+            public void run() {
+                ref.set(readClipboardOnMain(target.activity));
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return ref.get();
+    }
+
+    private static boolean writeClipboardOnMain(Activity act, String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return false;
+            ClipData clip = ClipData.newPlainText("vulpi", text != null ? text : "");
+            cm.setPrimaryClip(clip);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean clipboardWriteText(final String text) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null) return false;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return writeClipboardOnMain(target.activity, text);
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger ok = new AtomicInteger(0);
+        MAIN_HANDLER.post(new Runnable() {
+            @Override
+            public void run() {
+                ok.set(writeClipboardOnMain(target.activity, text) ? 1 : 0);
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return ok.get() == 1;
+    }
+
+    // ---------- Local Notifications (NotificationChannel + Android 13+ permission) ----------
+    @SuppressWarnings("deprecation")
+    public static String showLocalNotification(final String id, final String title, final String body,
+            final String actionLabel, final String appName) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null) return "Android activity unavailable";
+        Activity act = target.activity;
+        Context ctx = act.getApplicationContext();
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (act.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != PackageManager.PERMISSION_GRANTED) {
+                int granted = requestPermission(4);
+                if (granted != 1) {
+                    return "POST_NOTIFICATIONS permission denied";
+                }
+            }
+        }
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return "NotificationManager unavailable";
+            String effApp = (appName != null && !appName.isEmpty()) ? appName : "Vulpi";
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(
+                        NOTIF_CHANNEL_ID, effApp, NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(ch);
+            }
+            Notification.Builder builder = (Build.VERSION.SDK_INT >= 26)
+                    ? new Notification.Builder(ctx, NOTIF_CHANNEL_ID)
+                    : new Notification.Builder(ctx);
+            int iconRes = ctx.getApplicationInfo() != null ? ctx.getApplicationInfo().icon : 0;
+            if (iconRes == 0) {
+                iconRes = android.R.drawable.ic_dialog_info;
+            }
+            String effId = (id != null && !id.isEmpty()) ? id : ("notif-" + System.currentTimeMillis());
+            int intId = effId.hashCode();
+            Intent tapIntent = new Intent(ctx, act.getClass());
+            tapIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            tapIntent.putExtra("vulpi_notif_id", effId);
+            tapIntent.putExtra("vulpi_notif_action", "default");
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getActivity(ctx, intId, tapIntent, piFlags);
+            builder.setSmallIcon(iconRes)
+                    .setContentTitle(title != null ? title : "")
+                    .setContentText(body != null ? body : "")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            if (actionLabel != null && !actionLabel.isEmpty()) {
+                Intent actIntent = new Intent(ctx, act.getClass());
+                actIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                actIntent.putExtra("vulpi_notif_id", effId);
+                actIntent.putExtra("vulpi_notif_action", actionLabel);
+                PendingIntent actPi = PendingIntent.getActivity(ctx, intId ^ 0x5a5a, actIntent, piFlags);
+                builder.addAction(new Notification.Action.Builder(iconRes, actionLabel, actPi).build());
+            }
+            nm.notify(effId, intId, builder.build());
+            return "ok";
+        } catch (Exception e) {
+            return e.getMessage() != null ? e.getMessage() : "notification failed";
+        }
+    }
+
+    // ---------- Granted SAF content:// URI ContentResolver bridge ----------
+    public static byte[] contentReadBytes(final String uriStr) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null || uriStr == null || uriStr.isEmpty()) return null;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            try (InputStream in = target.activity.getContentResolver().openInputStream(uri)) {
+                if (in == null) return null;
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                }
+                return bos.toByteArray();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean contentWriteBytes(final String uriStr, final byte[] data) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null || uriStr == null || uriStr.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            try (OutputStream out = target.activity.getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) return false;
+                if (data != null && data.length > 0) {
+                    out.write(data);
+                }
+                out.flush();
+                return true;
+            }
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static long[] contentStat(final String uriStr) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null || uriStr == null || uriStr.isEmpty()) return null;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            ContentResolver cr = target.activity.getContentResolver();
+            long size = 0L;
+            long isDir = 0L;
+            long modSec = 0L;
+            String[] cols = new String[] {
+                    OpenableColumns.SIZE,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            };
+            try (Cursor cur = cr.query(uri, cols, null, null, null)) {
+                if (cur == null || !cur.moveToFirst()) return null;
+                int sizeIdx = cur.getColumnIndex(OpenableColumns.SIZE);
+                if (sizeIdx >= 0 && !cur.isNull(sizeIdx)) {
+                    size = cur.getLong(sizeIdx);
+                }
+                int mimeIdx = cur.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                if (mimeIdx >= 0 && !cur.isNull(mimeIdx)) {
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(cur.getString(mimeIdx))) {
+                        isDir = 1L;
+                    }
+                }
+                int modIdx = cur.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                if (modIdx >= 0 && !cur.isNull(modIdx)) {
+                    modSec = cur.getLong(modIdx) / 1000L;
+                }
+            }
+            return new long[] { size, isDir, modSec };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static String contentList(final String uriStr) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null || uriStr == null || uriStr.isEmpty()) return null;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            ContentResolver cr = target.activity.getContentResolver();
+            String docId = DocumentsContract.isTreeUri(uri)
+                    ? DocumentsContract.getTreeDocumentId(uri)
+                    : DocumentsContract.getDocumentId(uri);
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId);
+            StringBuilder sb = new StringBuilder();
+            String[] cols = new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME };
+            try (Cursor cur = cr.query(childrenUri, cols, null, null, null)) {
+                if (cur == null) return "";
+                int nameIdx = cur.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                while (cur.moveToNext()) {
+                    String name = nameIdx >= 0 ? cur.getString(nameIdx) : null;
+                    if (name != null && !name.isEmpty()) {
+                        if (sb.length() > 0) sb.append("\\n");
+                        sb.append(name);
+                    }
+                }
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean contentExists(final String uriStr) {
+        return contentStat(uriStr) != null;
+    }
+
+    public static boolean contentDelete(final String uriStr) {
+        final VulpiBridge target = primaryInstance;
+        if (target == null || uriStr == null || uriStr.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            return DocumentsContract.deleteDocument(target.activity.getContentResolver(), uri);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static volatile String sPushEndpoint = "";
+    private static volatile String sPushDistributor = "";
+
+    public static String[] pushRegister(String transport, String distributor, String vapidKey) {
+        VulpiBridge target = primaryInstance;
+        Activity act = target != null ? target.activity : null;
+        if (act == null) {
+            return null;
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (act.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != PackageManager.PERMISSION_GRANTED) {
+                return new String[] { "__PERMISSION_DENIED__", "" };
+            }
+        }
+        String tr = transport != null ? transport.toLowerCase() : "unifiedpush";
+        if ("fcm".equals(tr)) {
+            // Optional FCM reflection hook (zero compile-time Play Services dependency).
+            try {
+                Class<?> fcmCls = Class.forName("com.google.firebase.messaging.FirebaseMessaging");
+                Object inst = fcmCls.getMethod("getInstance").invoke(null);
+                if (inst != null && sPushEndpoint != null && !sPushEndpoint.isEmpty()) {
+                    return new String[] { sPushEndpoint, "fcm" };
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+            return null;
+        }
+        // UnifiedPush FOSS distributor discovery & registration broadcast.
+        String chosenDist = distributor != null ? distributor.trim() : "";
+        if (chosenDist.isEmpty()) {
+            Intent query = new Intent("org.unifiedpush.android.distributor.REGISTER");
+            List<android.content.pm.ResolveInfo> infos = act.getPackageManager().queryBroadcastReceivers(query, 0);
+            if (infos != null && !infos.isEmpty() && infos.get(0).activityInfo != null) {
+                chosenDist = infos.get(0).activityInfo.packageName;
+            }
+        }
+        if (chosenDist.isEmpty()) {
+            return null;
+        }
+        sPushDistributor = chosenDist;
+        Intent regIntent = new Intent("org.unifiedpush.android.distributor.REGISTER");
+        regIntent.setPackage(chosenDist);
+        regIntent.putExtra("application", act.getPackageName());
+        regIntent.putExtra("token", act.getPackageName() + ":vulpi");
+        if (vapidKey != null && !vapidKey.isEmpty()) {
+            regIntent.putExtra("vapid", vapidKey);
+        }
+        act.sendBroadcast(regIntent);
+        if (sPushEndpoint != null && !sPushEndpoint.isEmpty()) {
+            return new String[] { sPushEndpoint, chosenDist };
+        }
+        return null;
+    }
+
+    public static boolean pushUnregister() {
+        VulpiBridge target = primaryInstance;
+        Activity act = target != null ? target.activity : null;
+        if (act == null) {
+            return false;
+        }
+        if (sPushDistributor != null && !sPushDistributor.isEmpty()) {
+            Intent unreg = new Intent("org.unifiedpush.android.distributor.UNREGISTER");
+            unreg.setPackage(sPushDistributor);
+            unreg.putExtra("token", act.getPackageName() + ":vulpi");
+            act.sendBroadcast(unreg);
+        }
+        sPushEndpoint = "";
+        sPushDistributor = "";
+        return true;
+    }
 }
 '
 }
@@ -1980,6 +2670,40 @@ fn find_sdk_tool(dir string, name string) !string {
 	}
 }
 
+// v_arch_for_android_abi maps an Android ABI to the `v -arch` value whose
+// architecture-dependent code must be compiled into that ABI's library.
+pub fn v_arch_for_android_abi(abi string) !string {
+	return match abi {
+		'arm64-v8a' { 'arm64' }
+		'armeabi-v7a' { 'arm32' }
+		'x86_64' { 'amd64' }
+		'x86' { 'i386' }
+		else {
+			AndroidBuildError{
+				message: 'unsupported Android ABI "${abi}"'
+			}
+		}
+	}
+}
+
+// android_c_file_name is the staged C translation unit V emits for `abi`.
+pub fn android_c_file_name(abi string) string {
+	return 'vulpi_android_${abi}.c'
+}
+
+// android_v_codegen_cmd builds the `v -os android -arch <arch>` command that
+// emits the C translation unit for `abi` into `c_out`.
+pub fn android_v_codegen_cmd(v_exe string, abi string, release_mode bool, c_out string, entry_target string) ![]string {
+	mut cmd := [v_exe, '-no-parallel', '-os', 'android', '-arch', v_arch_for_android_abi(abi)!]
+	if release_mode {
+		cmd << '-prod'
+	}
+	cmd << '-o'
+	cmd << c_out
+	cmd << if entry_target.trim_space() == '' { '.' } else { entry_target.trim_space() }
+	return cmd
+}
+
 // ndk_clang_for_abi resolves the NDK LLVM clang binary for `abi` and `api_level`.
 pub fn ndk_clang_for_abi(ndk_root string, abi string, api_level int) !string {
 	triple := match abi {
@@ -2129,6 +2853,119 @@ pub fn (c PackageConfig) materialize_android_project(source_dir string, stage_di
 	return written
 }
 
+// AndroidSigningPlan describes resolved Android release signing and F-Droid
+// reproducibility settings validated before building or signing an APK/AAB.
+pub struct AndroidSigningPlan {
+pub:
+	// keystore_path is the resolved keystore path (empty when using ephemeral debug signing).
+	keystore_path string
+	// keystore_source describes where the keystore path came from (`config`, `env:<VAR>`, or `debug`).
+	keystore_source string
+	// key_alias is the signing key alias.
+	key_alias string
+	// play_app_signing is true when Google Play App Signing upload-key mode is enabled.
+	play_app_signing bool
+	// reproducible_foss is true when F-Droid / FOSS reproducible mode is enabled.
+	reproducible_foss bool
+	// artifact_format is `aab` when `play_app_signing` is enabled, otherwise `apk`.
+	artifact_format string
+	// normalize_zip_timestamps is true when ZIP entry timestamps are pinned to DOS epoch.
+	normalize_zip_timestamps bool
+}
+
+// validate_android_release_signing validates Android release signing and F-Droid
+// reproducibility configuration for `c` without requiring a live Android SDK.
+pub fn (c PackageConfig) validate_android_release_signing() !AndroidSigningPlan {
+	c.validate()!
+	if c.android_reproducible_foss {
+		for perm in c.mobile_permissions {
+			lower := perm.trim_space().to_lower()
+			if lower.starts_with('com.google.android.c2dm') || lower.starts_with('com.google.android.gms')
+				|| lower.starts_with('com.google.firebase') {
+				return AndroidBuildError{
+					message: 'reproducible_foss build forbids proprietary Google/Firebase permission "${perm}"'
+				}
+			}
+		}
+	}
+	mut ks_path := c.android_keystore_path.trim_space()
+	mut ks_source := 'debug'
+	if ks_path != '' {
+		ks_source = 'config'
+	} else {
+		env_name := if c.android_keystore_env.trim_space() != '' {
+			c.android_keystore_env.trim_space()
+		} else {
+			'VULPI_ANDROID_KEYSTORE'
+		}
+		env_val := os.getenv(env_name).trim_space()
+		if env_val != '' {
+			ks_path = env_val
+			ks_source = 'env:${env_name}'
+		}
+	}
+	mut alias := c.android_key_alias.trim_space()
+	if alias == '' {
+		alias = os.getenv('VULPI_ANDROID_KEY_ALIAS').trim_space()
+	}
+	if ks_path == '' && alias == '' {
+		alias = 'androiddebugkey'
+	}
+	return AndroidSigningPlan{
+		keystore_path:            ks_path
+		keystore_source:          ks_source
+		key_alias:                alias
+		play_app_signing:         c.android_play_app_signing
+		reproducible_foss:        c.android_reproducible_foss
+		artifact_format:          if c.android_play_app_signing { 'aab' } else { 'apk' }
+		normalize_zip_timestamps: c.android_reproducible_foss
+	}
+}
+
+// normalize_zip_timestamps rewrites all Local File Header and Central Directory
+// File Header DOS modification time/date fields in `zip_path` to 1980-01-01 00:00:00
+// (`time=0x0000`, `date=0x0021`) for deterministic F-Droid / FOSS APK reproducibility.
+pub fn normalize_zip_timestamps(zip_path string) !int {
+	mut data := os.read_bytes(zip_path) or {
+		return AndroidBuildError{
+			message: 'failed reading zip for timestamp normalization (${zip_path}): ${err.msg()}'
+		}
+	}
+	mut patched := 0
+	mut i := 0
+	for i + 4 <= data.len {
+		// Local File Header signature: 50 4B 03 04 (mtime at +10..11, mdate at +12..13).
+		if data[i] == 0x50 && data[i + 1] == 0x4b && data[i + 2] == 0x03 && data[i + 3] == 0x04
+			&& i + 30 <= data.len {
+			data[i + 10] = 0x00
+			data[i + 11] = 0x00
+			data[i + 12] = 0x21
+			data[i + 13] = 0x00
+			patched++
+			i += 30
+			continue
+		}
+		// Central Directory File Header signature: 50 4B 01 02 (mtime at +12..13, mdate at +14..15).
+		if data[i] == 0x50 && data[i + 1] == 0x4b && data[i + 2] == 0x01 && data[i + 3] == 0x02
+			&& i + 46 <= data.len {
+			data[i + 12] = 0x00
+			data[i + 13] = 0x00
+			data[i + 14] = 0x21
+			data[i + 15] = 0x00
+			patched++
+			i += 46
+			continue
+		}
+		i++
+	}
+	os.write_file_array(zip_path, data) or {
+		return AndroidBuildError{
+			message: 'failed writing normalized zip (${zip_path}): ${err.msg()}'
+		}
+	}
+	return patched
+}
+
 // build_android_apk compiles the V application for Android, compiles
 // `libvulpi_app.so` via NDK `clang`, compiles and dexes the `dev.vulpi.runtime`
 // Java runtime, links Android resources with `aapt2`, merges JNI libs/dex/assets,
@@ -2160,32 +2997,14 @@ pub fn (c PackageConfig) build_android_apk(source_dir string, entry_target strin
 	os.mkdir_all(stage_dir)!
 	c.materialize_android_project(source_dir, stage_dir)!
 
-	// 1. Emit Android C translation unit from V.
-	c_out := os.join_path(stage_dir, 'vulpi_android.c')
+	// 1. V is run once per ABI, inside the loop below: `v -os android` alone
+	// resolves architecture-dependent code (e.g. the closure trampolines in
+	// vlib/builtin/closure) for the *host* CPU, so it must be told the target
+	// `-arch` of each ABI.
 	v_exe := os.find_abs_path_of_executable('v') or { 'v' }
-	mut v_cmd := [v_exe, '-no-parallel', '-os', 'android']
-	if release_mode {
-		v_cmd << '-prod'
-	}
-	v_cmd << '-o'
-	v_cmd << c_out
-	v_cmd << if entry_target.trim_space() == '' { '.' } else { entry_target.trim_space() }
-	v_res := run_in_dir(source_dir, v_cmd)
-	if v_res.exit_code != 0 {
-		return AndroidBuildError{
-			message: 'v -os android codegen failed (exit ${v_res.exit_code}): ${v_res.output.trim_space()}'
-		}
-	}
-	c_text := os.read_file(c_out) or { '' }
-	if c_text != '' && !c_text.contains('int android_print(') {
-		os.write_file(c_out, 'int android_print(void *stream, const char *format, ...);\n' +
-			c_text)!
-	}
-	needs_mbedtls := c_text.contains('mbedtls_')
 	webview_dir := os.join_path(vulpi_root, 'webview')
 
 	// 2. Compile libvulpi_app.so for each requested ABI.
-	runtime_c_files := collect_v_runtime_c_files(vexeroot, true, needs_mbedtls)
 	gc_inc := os.join_path(vexeroot, 'thirdparty', 'libgc', 'include')
 	atomic_inc := os.join_path(vexeroot, 'thirdparty', 'stdatomic', 'nix')
 	mbedtls_inc := os.join_path(vexeroot, 'thirdparty', 'mbedtls', 'include')
@@ -2200,6 +3019,23 @@ pub fn (c PackageConfig) build_android_apk(source_dir string, entry_target strin
 		lib_dir := os.join_path(stage_dir, 'lib', abi)
 		os.mkdir_all(obj_dir)!
 		os.mkdir_all(lib_dir)!
+
+		// Emit this ABI's C translation unit from V.
+		c_out := os.join_path(stage_dir, android_c_file_name(abi))
+		v_cmd := android_v_codegen_cmd(v_exe, abi, release_mode, c_out, entry_target)!
+		v_res := run_in_dir(source_dir, v_cmd)
+		if v_res.exit_code != 0 {
+			return AndroidBuildError{
+				message: 'v -os android codegen failed for ${abi} (exit ${v_res.exit_code}): ${v_res.output.trim_space()}'
+			}
+		}
+		c_text := os.read_file(c_out) or { '' }
+		if c_text != '' && !c_text.contains('int android_print(') {
+			os.write_file(c_out, 'int android_print(void *stream, const char *format, ...);\n' +
+				c_text)!
+		}
+		needs_mbedtls := c_text.contains('mbedtls_')
+		runtime_c_files := collect_v_runtime_c_files(vexeroot, true, needs_mbedtls)
 
 		mut common_cflags := [
 			'-fPIC',
@@ -2355,6 +3191,9 @@ pub fn (c PackageConfig) build_android_apk(source_dir string, entry_target strin
 
 	// 5. Merge classes.dex, lib/<abi>/libvulpi_app.so, and assets/ into unaligned.apk.
 	merge_android_apk_payloads(unaligned_apk, stage_dir, classes_dex)!
+	if c.android_reproducible_foss {
+		normalize_zip_timestamps(unaligned_apk)!
+	}
 
 	// 6. Align APK with zipalign -p 4.
 	aligned_apk := os.join_path(stage_dir, 'aligned.apk')
@@ -2365,13 +3204,13 @@ pub fn (c PackageConfig) build_android_apk(source_dir string, entry_target strin
 		}
 	}
 
-	// 7. Sign APK using VULPI_ANDROID_KEYSTORE or ephemeral debug keystore.
+	// 7. Sign APK using configured keystore, VULPI_ANDROID_KEYSTORE, or ephemeral debug keystore.
 	prof := if release_mode { 'release' } else { 'dev' }
 	final_apk := os.join_path(out_dir, c.android_apk_file_name(prof)!)
 	if os.exists(final_apk) {
 		os.rm(final_apk)!
 	}
-	sign_android_apk(tc, aligned_apk, final_apk, out_dir)!
+	sign_android_apk_with_config(c, tc, aligned_apk, final_apk, out_dir)!
 	if !os.is_file(final_apk) || os.file_size(final_apk) == 0 {
 		return AndroidBuildError{
 			message: 'apksigner succeeded but produced no APK at ${final_apk}'
@@ -2540,11 +3379,11 @@ fn merge_android_apk_payloads(unaligned_apk string, stage_dir string, classes_de
 	zip.close()
 }
 
-fn sign_android_apk(tc AndroidToolchain, aligned_apk string, signed_apk string, out_dir string) ! {
-	env_ks := os.getenv('VULPI_ANDROID_KEYSTORE').trim_space()
-	mut ks_path := env_ks
+fn sign_android_apk_with_config(c PackageConfig, tc AndroidToolchain, aligned_apk string, signed_apk string, out_dir string) ! {
+	plan := c.validate_android_release_signing()!
+	mut ks_path := plan.keystore_path
 	mut ks_pass := os.getenv('VULPI_ANDROID_KEYSTORE_PASS').trim_space()
-	mut key_alias := os.getenv('VULPI_ANDROID_KEY_ALIAS').trim_space()
+	mut key_alias := plan.key_alias
 	mut key_pass := os.getenv('VULPI_ANDROID_KEY_PASS').trim_space()
 	if ks_path == '' {
 		ks_path = os.join_path(out_dir, 'debug.keystore')

@@ -7,15 +7,27 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef void (*VulpiNotificationActivatedFn)(const char *id, const char *action, const char *token);
+typedef void (*VulpiNotificationActivatedFn)(const char *id, const char *action, const char *token, int already_focused);
+typedef void (*VulpiNotificationClosedFn)(const char *id, unsigned int reason);
+typedef void (*VulpiNotificationStateFn)(const char *id, int state, const char *error_msg);
 
 static VulpiNotificationActivatedFn g_vulpi_notif_activated_cb = NULL;
+static VulpiNotificationClosedFn g_vulpi_notif_closed_cb = NULL;
+static VulpiNotificationStateFn g_vulpi_notif_state_cb = NULL;
 static void *g_vulpi_notif_focus_window = NULL;
 static char g_vulpi_notif_app_name[128] = "Vulpi";
 static char g_vulpi_notif_click_actions[256] = "default";
 
 static void vulpi_notification_set_activated_cb(void *cb) {
     g_vulpi_notif_activated_cb = (VulpiNotificationActivatedFn)cb;
+}
+
+static void vulpi_notification_set_closed_cb(void *cb) {
+    g_vulpi_notif_closed_cb = (VulpiNotificationClosedFn)cb;
+}
+
+static void vulpi_notification_set_state_cb(void *cb) {
+    g_vulpi_notif_state_cb = (VulpiNotificationStateFn)cb;
 }
 
 static void vulpi_notification_set_focus_window(void *win) {
@@ -66,7 +78,7 @@ static void vulpi_notification_remove(VulpiNotificationTicket *ticket) {
     DestroyWindow(window);
 }
 
-static void vulpi_notification_focus_win32(void) {
+static int vulpi_notification_focus_win32(void) {
     HWND target = (HWND)g_vulpi_notif_focus_window;
     if (!target || !IsWindow(target)) {
         target = FindWindowW(L"VulpiWebView2Window", NULL);
@@ -74,7 +86,9 @@ static void vulpi_notification_focus_win32(void) {
     if (target && IsWindow(target)) {
         if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
         SetForegroundWindow(target);
+        return 1;
     }
+    return 0;
 }
 
 static LRESULT CALLBACK vulpi_notification_wndproc(HWND window, UINT msg,
@@ -85,9 +99,9 @@ static LRESULT CALLBACK vulpi_notification_wndproc(HWND window, UINT msg,
         if (vulpi_notification_action_matches(ticket->click_actions, "default")) {
             char id_copy[256] = {0};
             snprintf(id_copy, sizeof(id_copy), "%s", ticket->id);
-            vulpi_notification_focus_win32();
+            int focused = vulpi_notification_focus_win32();
             if (g_vulpi_notif_activated_cb) {
-                g_vulpi_notif_activated_cb(id_copy, "default", "");
+                g_vulpi_notif_activated_cb(id_copy, "default", "", focused);
             }
         }
         vulpi_notification_remove(ticket);
@@ -96,7 +110,13 @@ static LRESULT CALLBACK vulpi_notification_wndproc(HWND window, UINT msg,
     if (ticket && ((msg == WM_TIMER && wparam == 1) ||
         (msg == VULPI_NOTIFICATION_MESSAGE && (lparam == NIN_BALLOONHIDE ||
         lparam == NIN_BALLOONTIMEOUT)))) {
+        char id_copy[256] = {0};
+        snprintf(id_copy, sizeof(id_copy), "%s", ticket->id);
+        unsigned int reason = (lparam == NIN_BALLOONTIMEOUT || msg == WM_TIMER) ? 1u : 2u;
         vulpi_notification_remove(ticket);
+        if (g_vulpi_notif_closed_cb) {
+            g_vulpi_notif_closed_cb(id_copy, reason);
+        }
         return 0;
     }
     return DefWindowProcW(window, msg, wparam, lparam);
@@ -144,7 +164,13 @@ static void *vulpi_notification_show_ex(const char *id, const char *title,
     icon->uFlags = NIF_INFO;
     icon->dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
     if (!Shell_NotifyIconW(NIM_MODIFY, icon) || !SetTimer(window, 1, 30000, NULL)) {
+        if (g_vulpi_notif_state_cb) {
+            g_vulpi_notif_state_cb(ticket->id, -1, "Windows shell notification submission failed");
+        }
         vulpi_notification_remove(ticket); free(ticket); return NULL;
+    }
+    if (g_vulpi_notif_state_cb) {
+        g_vulpi_notif_state_cb(ticket->id, 1, "");
     }
     return ticket;
 }
@@ -167,6 +193,7 @@ static void *vulpi_notification_show(const char *title, const char *body) {
     return vulpi_notification_show_ex("", title, body, "");
 }
 static int vulpi_notification_state(void *handle) { (void)handle; return 1; }
+static const char *vulpi_notification_error(void *handle) { (void)handle; return ""; }
 static void vulpi_notification_close(void *handle) {
     VulpiNotificationTicket *ticket = (VulpiNotificationTicket *)handle;
     if (!ticket) return;
@@ -193,11 +220,14 @@ typedef struct {
     char *click_actions;
     char *resolved_app;
     char *title;
-    char *escaped_body;
+    char *raw_body;
     char *action_label;
+    char *error_msg;
 } VulpiLinuxNotifTicket;
 
 typedef struct {
+    char *app_id;
+    char *action;
     char *token;
 } VulpiLinuxPresentCtx;
 
@@ -210,6 +240,9 @@ static GDBusConnection *g_vulpi_notif_bus = NULL;
 static guint g_vulpi_notif_action_sub = 0;
 static guint g_vulpi_notif_token_sub = 0;
 static guint g_vulpi_notif_closed_sub = 0;
+static int g_vulpi_notif_caps_state = 0; // 0=unchecked, 1=in_flight, 2=checked
+static int g_vulpi_notif_supports_markup = 0;
+static GPtrArray *g_vulpi_notif_caps_waiters = NULL;
 
 static void vulpi_linux_notif_entry_free(gpointer ptr) {
     VulpiLinuxNotifEntry *e = (VulpiLinuxNotifEntry *)ptr;
@@ -232,8 +265,9 @@ static void vulpi_linux_notif_ticket_unref(VulpiLinuxNotifTicket *t) {
         g_free(t->click_actions);
         g_free(t->resolved_app);
         g_free(t->title);
-        g_free(t->escaped_body);
+        g_free(t->raw_body);
         g_free(t->action_label);
+        g_free(t->error_msg);
         g_free(t);
     }
 }
@@ -262,34 +296,75 @@ static void vulpi_linux_notif_track_locked(guint32 nid, const char *app_id, cons
     }
 }
 
-static void vulpi_linux_apply_startup_and_present_now(const char *token) {
-    if (!g_vulpi_notif_focus_window) return;
+static int vulpi_linux_is_wayland_display(void *handle) {
+    typedef void *(*GetDisplayFn)(void *);
+    typedef int (*IsWaylandFn)(void *);
+    if (handle && g_vulpi_notif_focus_window) {
+        GetDisplayFn get_disp = (GetDisplayFn)dlsym(handle, "gtk_widget_get_display");
+        IsWaylandFn is_wl = (IsWaylandFn)dlsym(handle, "gdk_wayland_display_get_type");
+        if (get_disp && is_wl) {
+            void *disp = get_disp(g_vulpi_notif_focus_window);
+            if (disp && g_type_check_instance_is_a((GTypeInstance *)disp, (GType)is_wl(NULL))) {
+                return 1;
+            }
+        }
+    }
+    const char *wl_env = getenv("WAYLAND_DISPLAY"); // DevSkim: ignore DS154189 (read-only Linux display env check)
+    const char *gdk_env = getenv("GDK_BACKEND"); // DevSkim: ignore DS154189 (read-only Linux display env check)
+    if (gdk_env && g_ascii_strcasecmp(gdk_env, "x11") == 0) return 0;
+    return (wl_env != NULL && wl_env[0] != '\0') ? 1 : 0;
+}
+
+static int vulpi_linux_apply_startup_and_present_now(const char *token) {
+    if (!g_vulpi_notif_focus_window) return 0;
     void *handle = dlopen(NULL, RTLD_LAZY);
-    if (!handle) return;
+    if (!handle) return 0;
     typedef void (*SetStartupFn)(void *, const char *);
     typedef void (*PresentFn)(void *);
-    if (token && *token) {
+    int has_token = (token != NULL && token[0] != '\0');
+    int focused = 0;
+    if (has_token) {
         SetStartupFn set_startup = (SetStartupFn)dlsym(handle, "gtk_window_set_startup_id");
-        if (set_startup) set_startup(g_vulpi_notif_focus_window, token);
+        if (set_startup) {
+            set_startup(g_vulpi_notif_focus_window, token);
+            focused = 1;
+        }
     }
-    PresentFn present = (PresentFn)dlsym(handle, "gtk_window_present");
-    if (present) present(g_vulpi_notif_focus_window);
+    // Skip gtk_window_present on Wayland when an activation token is already set
+    // to avoid KWin / Wayland compositor focus-stealing rejection (DESK-2).
+    if (!(has_token && vulpi_linux_is_wayland_display(handle))) {
+        PresentFn present = (PresentFn)dlsym(handle, "gtk_window_present");
+        if (present) {
+            present(g_vulpi_notif_focus_window);
+            focused = 1;
+        }
+    }
     dlclose(handle);
+    return focused;
 }
 
 static gboolean vulpi_linux_present_idle_cb(gpointer data) {
     VulpiLinuxPresentCtx *ctx = (VulpiLinuxPresentCtx *)data;
     if (ctx) {
-        vulpi_linux_apply_startup_and_present_now(ctx->token ? ctx->token : "");
+        int focused = vulpi_linux_apply_startup_and_present_now(ctx->token ? ctx->token : "");
+        if (g_vulpi_notif_activated_cb) {
+            g_vulpi_notif_activated_cb(ctx->app_id ? ctx->app_id : "",
+                ctx->action ? ctx->action : "default",
+                ctx->token ? ctx->token : "",
+                focused);
+        }
+        g_free(ctx->app_id);
+        g_free(ctx->action);
         g_free(ctx->token);
         g_free(ctx);
     }
     return G_SOURCE_REMOVE;
 }
 
-static void vulpi_linux_schedule_present(const char *token) {
-    if (!g_vulpi_notif_focus_window) return;
+static void vulpi_linux_schedule_present_and_notify(const char *app_id, const char *action, const char *token) {
     VulpiLinuxPresentCtx *ctx = g_new0(VulpiLinuxPresentCtx, 1);
+    ctx->app_id = g_strdup(app_id ? app_id : "");
+    ctx->action = g_strdup((action && *action) ? action : "default");
     ctx->token = g_strdup(token ? token : "");
     g_idle_add(vulpi_linux_present_idle_cb, ctx);
 }
@@ -304,12 +379,21 @@ static void on_vulpi_notif_dbus_signal(GDBusConnection *conn, const gchar *sende
         guint32 reason = 0;
         if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(uu)"))) return;
         g_variant_get(parameters, "(uu)", &nid, &reason);
-        (void)reason;
+        char *app_id = NULL;
         g_mutex_lock(&g_vulpi_notif_mu);
         if (g_vulpi_notif_map) {
+            VulpiLinuxNotifEntry *e = (VulpiLinuxNotifEntry *)g_hash_table_lookup(
+                g_vulpi_notif_map, GUINT_TO_POINTER(nid));
+            if (e) {
+                app_id = g_strdup(e->app_id ? e->app_id : "");
+            }
             g_hash_table_remove(g_vulpi_notif_map, GUINT_TO_POINTER(nid));
         }
         g_mutex_unlock(&g_vulpi_notif_mu);
+        if (app_id != NULL && g_vulpi_notif_closed_cb) {
+            g_vulpi_notif_closed_cb(app_id, (unsigned int)reason);
+        }
+        g_free(app_id);
         return;
     }
     if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(us)"))) return;
@@ -347,10 +431,7 @@ static void on_vulpi_notif_dbus_signal(GDBusConnection *conn, const gchar *sende
         }
         g_mutex_unlock(&g_vulpi_notif_mu);
         if (matched && app_id != NULL) {
-            vulpi_linux_schedule_present(tok);
-            if (g_vulpi_notif_activated_cb) {
-                g_vulpi_notif_activated_cb(app_id, arg, tok ? tok : "");
-            }
+            vulpi_linux_schedule_present_and_notify(app_id, arg, tok);
         }
         g_free(app_id);
         g_free(tok);
@@ -382,19 +463,32 @@ static void vulpi_linux_subscribe_bus_locked(GDBusConnection *bus) {
     }
 }
 
+static void vulpi_linux_emit_state(const char *app_id, int state, const char *err_msg) {
+    if (g_vulpi_notif_state_cb != NULL) {
+        g_vulpi_notif_state_cb(app_id ? app_id : "", state, err_msg ? err_msg : "");
+    }
+}
+
 static void on_vulpi_notify_finished(GObject *source, GAsyncResult *res, gpointer user_data) {
     VulpiLinuxNotifTicket *ticket = (VulpiLinuxNotifTicket *)user_data;
     GDBusConnection *conn = G_DBUS_CONNECTION(source);
     GError *err = NULL;
     GVariant *reply = g_dbus_connection_call_finish(conn, res, &err);
-    if (err != NULL) {
-        g_error_free(err);
-    }
     if (!reply) {
+        const char *msg = (err && err->message) ? err->message : "notification submission failed";
+        g_mutex_lock(&g_vulpi_notif_mu);
+        g_free(ticket->error_msg);
+        ticket->error_msg = g_strdup(msg);
+        char *err_copy = g_strdup(ticket->error_msg);
+        g_mutex_unlock(&g_vulpi_notif_mu);
+        if (err != NULL) g_error_free(err);
         g_atomic_int_set(&ticket->state, -1);
+        vulpi_linux_emit_state(ticket->app_id, -1, err_copy);
+        g_free(err_copy);
         vulpi_linux_notif_ticket_unref(ticket);
         return;
     }
+    if (err != NULL) g_error_free(err);
     guint32 nid = 0;
     if (g_variant_is_of_type(reply, G_VARIANT_TYPE("(u)"))) {
         g_variant_get(reply, "(u)", &nid);
@@ -406,13 +500,17 @@ static void on_vulpi_notify_finished(GObject *source, GAsyncResult *res, gpointe
         g_mutex_unlock(&g_vulpi_notif_mu);
     }
     g_atomic_int_set(&ticket->state, 1);
+    vulpi_linux_emit_state(ticket->app_id, 1, "");
     vulpi_linux_notif_ticket_unref(ticket);
 }
 
-static void vulpi_linux_send_notify_async(GDBusConnection *bus, VulpiLinuxNotifTicket *ticket) {
+static void vulpi_linux_send_notify_now(GDBusConnection *bus, VulpiLinuxNotifTicket *ticket, int use_markup) {
     const char *act_label = (ticket->action_label && *ticket->action_label)
         ? ticket->action_label : "Open";
     const char *actions[] = {"default", act_label, NULL};
+    char *body_text = use_markup
+        ? g_markup_escape_text(ticket->raw_body ? ticket->raw_body : "", -1)
+        : g_strdup(ticket->raw_body ? ticket->raw_body : "");
     g_dbus_connection_call(bus,
         "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications", "Notify",
@@ -420,11 +518,88 @@ static void vulpi_linux_send_notify_async(GDBusConnection *bus, VulpiLinuxNotifT
             ticket->resolved_app ? ticket->resolved_app : "Vulpi",
             (guint32)0, "",
             ticket->title ? ticket->title : "",
-            ticket->escaped_body ? ticket->escaped_body : "",
+            body_text ? body_text : "",
             g_variant_new_strv(actions, 2),
             g_variant_new_array(G_VARIANT_TYPE("{sv}"), NULL, 0), -1),
         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
         on_vulpi_notify_finished, ticket);
+    g_free(body_text);
+}
+
+static void on_vulpi_caps_finished(GObject *source, GAsyncResult *res, gpointer user_data) {
+    GDBusConnection *conn = G_DBUS_CONNECTION(source);
+    GDBusConnection *bus = (GDBusConnection *)user_data;
+    GError *err = NULL;
+    GVariant *caps = g_dbus_connection_call_finish(conn, res, &err);
+    if (err != NULL) {
+        g_error_free(err);
+    }
+    int supports = 0;
+    if (caps != NULL) {
+        GVariantIter *iter = NULL;
+        const gchar *cap = NULL;
+        g_variant_get(caps, "(as)", &iter);
+        while (g_variant_iter_loop(iter, "&s", &cap)) {
+            if (g_strcmp0(cap, "body-markup") == 0) {
+                supports = 1;
+                break;
+            }
+        }
+        if (iter) g_variant_iter_free(iter);
+        g_variant_unref(caps);
+    }
+    GPtrArray *waiters = NULL;
+    g_mutex_lock(&g_vulpi_notif_mu);
+    g_vulpi_notif_supports_markup = supports;
+    g_vulpi_notif_caps_state = 2;
+    waiters = g_vulpi_notif_caps_waiters;
+    g_vulpi_notif_caps_waiters = NULL;
+    g_mutex_unlock(&g_vulpi_notif_mu);
+
+    if (waiters != NULL) {
+        for (guint i = 0; i < waiters->len; ++i) {
+            VulpiLinuxNotifTicket *t = (VulpiLinuxNotifTicket *)g_ptr_array_index(waiters, i);
+            vulpi_linux_send_notify_now(bus, t, supports);
+        }
+        g_ptr_array_free(waiters, TRUE);
+    }
+    if (bus != NULL) {
+        g_object_unref(bus);
+    }
+}
+
+static void vulpi_linux_send_notify_async(GDBusConnection *bus, VulpiLinuxNotifTicket *ticket) {
+    int need_caps_query = 0;
+    int cached_markup = 0;
+    int send_immediately = 0;
+    g_mutex_lock(&g_vulpi_notif_mu);
+    if (g_vulpi_notif_caps_state == 2) {
+        cached_markup = g_vulpi_notif_supports_markup;
+        send_immediately = 1;
+    } else {
+        if (g_vulpi_notif_caps_waiters == NULL) {
+            g_vulpi_notif_caps_waiters = g_ptr_array_new();
+        }
+        g_ptr_array_add(g_vulpi_notif_caps_waiters, ticket);
+        if (g_vulpi_notif_caps_state == 0) {
+            g_vulpi_notif_caps_state = 1;
+            need_caps_query = 1;
+        }
+    }
+    g_mutex_unlock(&g_vulpi_notif_mu);
+
+    if (send_immediately) {
+        vulpi_linux_send_notify_now(bus, ticket, cached_markup);
+        return;
+    }
+    if (need_caps_query) {
+        // Asynchronous GetCapabilities avoids blocking the UI thread on slow daemons (#233).
+        g_dbus_connection_call(bus,
+            "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "GetCapabilities",
+            NULL, G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL,
+            on_vulpi_caps_finished, g_object_ref(bus));
+    }
 }
 
 static void on_vulpi_bus_ready(GObject *source, GAsyncResult *res, gpointer user_data) {
@@ -432,14 +607,21 @@ static void on_vulpi_bus_ready(GObject *source, GAsyncResult *res, gpointer user
     VulpiLinuxNotifTicket *ticket = (VulpiLinuxNotifTicket *)user_data;
     GError *err = NULL;
     GDBusConnection *bus = g_bus_get_finish(res, &err);
-    if (err != NULL) {
-        g_error_free(err);
-    }
     if (!bus) {
+        const char *msg = (err && err->message) ? err->message : "session D-Bus unavailable";
+        g_mutex_lock(&g_vulpi_notif_mu);
+        g_free(ticket->error_msg);
+        ticket->error_msg = g_strdup(msg);
+        char *err_copy = g_strdup(ticket->error_msg);
+        g_mutex_unlock(&g_vulpi_notif_mu);
+        if (err != NULL) g_error_free(err);
         g_atomic_int_set(&ticket->state, -1);
+        vulpi_linux_emit_state(ticket->app_id, -1, err_copy);
+        g_free(err_copy);
         vulpi_linux_notif_ticket_unref(ticket);
         return;
     }
+    if (err != NULL) g_error_free(err);
     g_mutex_lock(&g_vulpi_notif_mu);
     vulpi_linux_subscribe_bus_locked(bus);
     GDBusConnection *active_bus = g_vulpi_notif_bus
@@ -447,7 +629,14 @@ static void on_vulpi_bus_ready(GObject *source, GAsyncResult *res, gpointer user
     g_mutex_unlock(&g_vulpi_notif_mu);
     g_object_unref(bus);
     if (!active_bus) {
+        g_mutex_lock(&g_vulpi_notif_mu);
+        g_free(ticket->error_msg);
+        ticket->error_msg = g_strdup("session D-Bus connection lost");
+        char *err_copy = g_strdup(ticket->error_msg);
+        g_mutex_unlock(&g_vulpi_notif_mu);
         g_atomic_int_set(&ticket->state, -1);
+        vulpi_linux_emit_state(ticket->app_id, -1, err_copy);
+        g_free(err_copy);
         vulpi_linux_notif_ticket_unref(ticket);
         return;
     }
@@ -489,7 +678,7 @@ static void *vulpi_notification_show_with_app(const char *id, const char *title,
     ticket->app_id = g_strdup((id && *id) ? id : "");
     ticket->resolved_app = g_strdup(resolved_app);
     ticket->title = g_strdup(safe_title);
-    ticket->escaped_body = g_markup_escape_text(safe_body, -1);
+    ticket->raw_body = g_strdup(safe_body);
     ticket->action_label = g_strdup((action_label && *action_label) ? action_label : "");
     g_mutex_lock(&g_vulpi_notif_mu);
     ticket->click_actions = g_strdup(
@@ -524,6 +713,15 @@ static int vulpi_notification_state(void *handle) {
     VulpiLinuxNotifTicket *ticket = (VulpiLinuxNotifTicket *)handle;
     if (!ticket) return -1;
     return g_atomic_int_get(&ticket->state);
+}
+
+static const char *vulpi_notification_error(void *handle) {
+    VulpiLinuxNotifTicket *ticket = (VulpiLinuxNotifTicket *)handle;
+    if (!ticket) return "";
+    g_mutex_lock(&g_vulpi_notif_mu);
+    const char *msg = ticket->error_msg ? ticket->error_msg : "";
+    g_mutex_unlock(&g_vulpi_notif_mu);
+    return msg;
 }
 
 static void vulpi_notification_close(void *handle) {

@@ -842,6 +842,7 @@ fn window_core_command_specs() []ipc.CommandSpec {
 		ipc.CommandSpec{ command: 'window.maximize', description: 'Maximize the native window.', capability: 'window.maximize', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'window.unmaximize', description: 'Unmaximize (restore) the native window.', capability: 'window.unmaximize', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'window.minimize', description: 'Minimize (iconify) the native window.', capability: 'window.minimize', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'window.unminimize', description: 'Unminimize (deiconify/restore) the native window.', capability: 'window.unminimize', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'window.is_maximized', description: 'Report whether the native window is maximized.', capability: 'window.is_maximized', payload_format: 'json', output_kind: .bool_type },
 		ipc.CommandSpec{ command: 'window.is_minimized', description: 'Report whether the native window is minimized.', capability: 'window.is_minimized', payload_format: 'json', output_kind: .bool_type },
 		ipc.CommandSpec{ command: 'window.is_fullscreen', description: 'Report whether the native window is in fullscreen mode.', capability: 'window.is_fullscreen', payload_format: 'json', output_kind: .bool_type },
@@ -872,6 +873,18 @@ fn window_core_command_specs() []ipc.CommandSpec {
 			command:          'window.outer_size'
 			description:      'Query the outer window frame size in physical pixels.'
 			capability:       'window.outer_size'
+			payload_format:   'json'
+			output_type_name: 'WindowOuterSize'
+			output_fields:    [
+				ipc.FieldSpec{ name: 'width', kind: .int_type },
+				ipc.FieldSpec{ name: 'height', kind: .int_type },
+				ipc.FieldSpec{ name: 'frame_known', kind: .bool_type, required: false },
+			]
+		},
+		ipc.CommandSpec{
+			command:          'window.min_size'
+			description:      'Query the minimum allowed window size in physical pixels.'
+			capability:       'window.min_size'
 			payload_format:   'json'
 			output_type_name: 'WindowSize'
 			output_fields:    [
@@ -1022,6 +1035,17 @@ fn track_c_core_command_specs() []ipc.CommandSpec {
 		ipc.CommandSpec{ command: 'menu.set', description: 'Install or clear the native application menu bar.', capability: 'menu.set', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'menu.popup', description: 'Display a native context menu at the current pointer location.', capability: 'menu.popup', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'menu.set_accelerator', description: 'Update the keyboard accelerator for a native menu item by id.', capability: 'menu.set_accelerator', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{
+			command:         'menu.set_accelerators'
+			description:     'Batch-update keyboard accelerators for multiple native menu items atomically.'
+			capability:      'menu.set_accelerators'
+			payload_format:  'json'
+			input_type_name: 'MenuSetAcceleratorsInput'
+			input_fields:    [
+				ipc.FieldSpec{ name: 'updates', kind: .object_type },
+			]
+			output_kind:     .string_type
+		},
 		ipc.CommandSpec{ command: 'menu.set_checked', description: 'Update the checked state of a check menu item by id.', capability: 'menu.set_checked', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'menu.set_enabled', description: 'Enable or disable a native menu item by id.', capability: 'menu.set_enabled', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'dialog.open', description: 'Open a native single/multi-file or folder picker and issue dynamic grants.', capability: 'dialog.open', payload_format: 'json', output_type_name: 'DialogResult' },
@@ -1062,6 +1086,7 @@ fn dez_core_command_specs() []ipc.CommandSpec {
 		ipc.CommandSpec{ command: 'opener.open_url', description: 'Open an external https/http/mailto URL in the OS default handler.', capability: 'opener.open_url', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'opener.open_path', description: 'Open a scoped or dynamically granted file/directory in the OS handler.', capability: 'opener.open_path', payload_format: 'json', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'opener.reveal_in_dir', description: 'Reveal a scoped or dynamically granted path inside the OS file manager.', capability: 'opener.reveal_in_dir', payload_format: 'json', output_kind: .string_type },
+		ipc.CommandSpec{ command: 'idle.start', description: 'Eagerly initialize OS user idle monitoring.', capability: 'idle.start', payload_format: 'empty', output_kind: .void_type },
 		ipc.CommandSpec{ command: 'idle.user_idle_ms', description: 'Return user inactivity duration in milliseconds, or null when unavailable.', capability: 'idle.user_idle_ms', payload_format: 'empty', output_type_name: 'number | null' },
 		ipc.CommandSpec{ command: 'paths.resolve_resource', description: 'Resolve a relative resource path under the application resource directory.', capability: 'paths.resolve_resource', payload_format: 'text', output_kind: .string_type },
 		ipc.CommandSpec{ command: 'paths.resource_dir', description: 'Return the application resource directory.', capability: 'paths.resource_dir', payload_format: 'empty', output_kind: .string_type },
@@ -1329,6 +1354,91 @@ fn mobile_core_command_specs() []ipc.CommandSpec {
 				ipc.FieldSpec{ name: 'cancelled', kind: .bool_type },
 				ipc.FieldSpec{ name: 'value', kind: .string_type },
 				ipc.FieldSpec{ name: 'format', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:        'push.register'
+			description:    'Register with the native remote push backend (UnifiedPush, APNs, FCM, or Web Push).'
+			capability:     'push:register'
+			payload_format: 'json'
+			input_fields:   [
+				ipc.FieldSpec{ name: 'transport', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'distributor', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'application_server_key', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'topics', kind: .array_type, required: false },
+			]
+			output_fields:  [
+				ipc.FieldSpec{ name: 'endpoint', kind: .string_type },
+				ipc.FieldSpec{ name: 'token', kind: .string_type },
+				ipc.FieldSpec{ name: 'transport', kind: .string_type },
+				ipc.FieldSpec{ name: 'distributor', kind: .string_type },
+				ipc.FieldSpec{ name: 'registered_at_ms', kind: .int_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:        'push.unregister'
+			description:    'Revoke the local remote push registration cleanly.'
+			capability:     'push:register'
+			payload_format: 'empty'
+			output_fields:  [
+				ipc.FieldSpec{ name: 'unregistered', kind: .bool_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:        'push.get_permission_state'
+			description:    'Query OS remote push notification permission state without prompting.'
+			capability:     'push:register'
+			payload_format: 'empty'
+			output_fields:  [
+				ipc.FieldSpec{ name: 'state', kind: .string_type },
+				ipc.FieldSpec{ name: 'granted', kind: .bool_type },
+				ipc.FieldSpec{ name: 'can_ask_again', kind: .bool_type },
+				ipc.FieldSpec{ name: 'reason', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:        'push.request_permission'
+			description:    'Request OS remote push notification permission.'
+			capability:     'push:register'
+			payload_format: 'empty'
+			output_fields:  [
+				ipc.FieldSpec{ name: 'state', kind: .string_type },
+				ipc.FieldSpec{ name: 'granted', kind: .bool_type },
+				ipc.FieldSpec{ name: 'can_ask_again', kind: .bool_type },
+				ipc.FieldSpec{ name: 'reason', kind: .string_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:        'push.get_endpoint'
+			description:    'Return the currently active remote push endpoint or device token.'
+			capability:     'push:register'
+			payload_format: 'empty'
+			output_fields:  [
+				ipc.FieldSpec{ name: 'endpoint', kind: .string_type },
+				ipc.FieldSpec{ name: 'token', kind: .string_type },
+				ipc.FieldSpec{ name: 'transport', kind: .string_type },
+				ipc.FieldSpec{ name: 'distributor', kind: .string_type },
+				ipc.FieldSpec{ name: 'registered_at_ms', kind: .int_type },
+			]
+		},
+		ipc.CommandSpec{
+			command:        'push.deliver_incoming'
+			description:    'Validate and dispatch an incoming or opened remote push payload (including RFC 8291 encrypted envelopes).'
+			capability:     'push:receive'
+			payload_format: 'json'
+			input_fields:   [
+				ipc.FieldSpec{ name: 'id', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'title', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'body', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'transport', kind: .string_type, required: false },
+				ipc.FieldSpec{ name: 'encrypted', kind: .bool_type, required: false },
+				ipc.FieldSpec{ name: 'opened', kind: .bool_type, required: false },
+			]
+			output_fields:  [
+				ipc.FieldSpec{ name: 'id', kind: .string_type },
+				ipc.FieldSpec{ name: 'transport', kind: .string_type },
+				ipc.FieldSpec{ name: 'encrypted', kind: .bool_type },
+				ipc.FieldSpec{ name: 'received_at_ms', kind: .int_type },
 			]
 		},
 	]

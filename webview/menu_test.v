@@ -395,3 +395,310 @@ fn test_menu_popup_options_and_closed_script() {
 	assert menu_closed_event == 'menu:closed'
 	assert menu_closed_script() == 'window.__vulpi__ && window.__vulpi__.emit("menu:closed", "");'
 }
+
+fn test_menu_batch_accelerators_about_png_cache_and_emit_event_only() ! {
+	assert default_linux_role_accelerator(.copy) == 'Ctrl+C'
+	assert default_linux_role_accelerator(.cut) == 'Ctrl+X'
+	assert default_linux_role_accelerator(.paste) == 'Ctrl+V'
+	assert default_linux_role_accelerator(.select_all) == 'Ctrl+A'
+	assert default_linux_role_accelerator(.undo) == 'Ctrl+Z'
+	assert default_linux_role_accelerator(.redo) == 'Ctrl+Shift+Z'
+	assert default_linux_role_accelerator(.quit) == 'Ctrl+Q'
+
+	// DESK-12: PNG bytes & backend icon cache + emit_event_only on Undo/Redo.
+	png_bytes := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]
+	set_about_icon_cache(png_bytes, '')!
+	defer { clear_about_icon_cache() }
+
+	items := [
+		MenuItem{
+			kind:     .submenu
+			label:    'Edit'
+			children: [
+				MenuItem{
+					role:          .about
+					about_options: AboutOptions{
+						app_name: 'Dez'
+					}
+				},
+				MenuItem{
+					id:              'custom_undo'
+					role:            .undo
+					emit_event_only: true
+				},
+				MenuItem{
+					role:            .redo
+					emit_event_only: true
+				},
+				MenuItem{
+					id:          'save'
+					label:       'Save'
+					accelerator: 'CmdOrCtrl+S'
+				},
+			]
+		},
+	]
+	prepared := prepare_menu_owned(items, true)!
+	assert prepared.entries[1].about_icon_png != unsafe { nil }
+	assert prepared.entries[1].about_icon_png_len == i32(png_bytes.len)
+	assert prepared.entries[2].emit_event_only == 1
+	assert prepared.scripts[2].contains('"custom_undo"')
+	assert prepared.entries[3].emit_event_only == 1
+	assert prepared.scripts[3].contains('"redo"')
+
+	// DESK-11: Batch accelerator update validates atomically and updates multiple items.
+	key := u64(554433)
+	store_menu_tree(key, items)
+	defer { store_menu_tree(key, []MenuItem{}) }
+	updated, norm := mutate_stored_menu_accelerators(key, {
+		'custom_undo': ''
+		'save':        'ctrl + shift + s'
+	})!
+	assert norm['custom_undo'] == ''
+	assert norm['save'] == 'Ctrl+Shift+S'
+	assert updated[0].children[1].accelerator == ''
+	assert updated[0].children[3].accelerator == 'Ctrl+Shift+S'
+
+	// Unknown ID in batch fails atomically.
+	mutate_stored_menu_accelerators(key, {
+		'save':    'Ctrl+K'
+		'missing': 'Ctrl+M'
+	}) or {
+		assert err is InvalidConfigError
+		return
+	}
+	assert false, 'expected InvalidConfigError for unknown id in batch'
+}
+
+fn test_menu_in_place_mutations_preserve_tree_and_handle_errors() ! {
+	key := u64(778899)
+	items := [
+		MenuItem{
+			id:       'file_menu'
+			kind:     .submenu
+			label:    'File'
+			children: [
+				MenuItem{
+					id:          'save'
+					label:       'Save'
+					accelerator: 'CmdOrCtrl+S'
+					enabled:     false
+				},
+				MenuItem{
+					id:       'autosave'
+					label:    'Autosave'
+					is_check: true
+					checked:  false
+					enabled:  true
+				},
+				MenuItem{
+					id:          'close_tab'
+					label:       'Close Tab'
+					accelerator: 'CmdOrCtrl+W'
+					enabled:     true
+				},
+			]
+		},
+	]
+	store_menu_tree(key, items)
+	defer { store_menu_tree(key, []MenuItem{}) }
+
+	// Single-item mutations preserve sibling state.
+	t1 := mutate_stored_menu_tree(key, 'save', .set_enabled, '', true)!
+	store_menu_tree(key, t1)
+	t2 := mutate_stored_menu_tree(key, 'autosave', .set_checked, '', true)!
+	store_menu_tree(key, t2)
+	t3 := mutate_stored_menu_tree(key, 'close_tab', .set_accelerator, 'Ctrl+Shift+W', false)!
+	store_menu_tree(key, t3)
+	assert t3[0].children[0].enabled
+	assert t3[0].children[0].accelerator == 'CmdOrCtrl+S'
+	assert t3[0].children[1].checked
+	assert t3[0].children[2].accelerator == 'Ctrl+Shift+W'
+
+	// Missing ID errors across set_enabled, set_checked, set_accelerator.
+	for kind in [MenuMutationKind.set_enabled, .set_checked, .set_accelerator] {
+		mut missed := false
+		mutate_stored_menu_tree(key, 'missing_id', kind, 'Ctrl+K', true) or {
+			assert err is InvalidConfigError
+			missed = true
+		}
+		assert missed
+	}
+
+	// Closed view errors and native nil-handle safety per platform.
+	$if linux {
+		closed_wv := LinuxWebView{
+			closed:     true
+			bridge_ctx: unsafe { nil }
+		}
+		mut err_count := 0
+		closed_wv.set_enabled('save', false) or { err_count++ }
+		closed_wv.set_checked('autosave', true) or { err_count++ }
+		closed_wv.set_accelerator('save', 'Ctrl+S') or { err_count++ }
+		closed_wv.set_accelerators({
+			'save': 'Ctrl+K'
+		}) or { err_count++ }
+		assert err_count == 4
+
+		if has_display() {
+			mut wv := new_linux_webview(Config{
+				app_id:  'dev.vulpi.desk11test'
+				title:   'DESK11'
+				url:     'about:blank'
+				visible: false
+			}) or {
+				if err is NoDisplayError {
+					return
+				}
+				return err
+			}
+			defer { wv.close() }
+			wv.set_menu(items)!
+			wv.set_enabled('save', true)!
+			wv.set_checked('autosave', true)!
+			wv.set_accelerator('save', 'Ctrl+Shift+S')!
+			wv.set_accelerators({
+				'save':      ''
+				'close_tab': 'Ctrl+Alt+W'
+			})!
+			mut mreg := unsafe { g_menu_trees }
+			mreg.mu.lock()
+			stored := mreg.trees[u64(wv.window)].clone()
+			mreg.mu.unlock()
+			assert stored.len == 1
+			assert stored[0].children[0].enabled
+			assert stored[0].children[0].accelerator == ''
+			assert stored[0].children[1].checked
+			assert stored[0].children[2].accelerator == 'Ctrl+Alt+W'
+
+			mut missing_err := false
+			wv.set_enabled('nonexistent', true) or {
+				assert err is InvalidConfigError
+				missing_err = true
+			}
+			assert missing_err
+		}
+	} $else $if darwin {
+		unsafe {
+			assert C.vulpi_darwin_menu_update_item_enabled(nil, c'save', 1) == 0
+			assert C.vulpi_darwin_menu_update_item_checked(nil, c'autosave', 1) == 0
+			assert C.vulpi_darwin_menu_update_item_accelerator(nil, c'save', c'Ctrl+S') == 0
+			assert C.vulpi_darwin_menu_update_accelerators(nil, nil, nil, 0) == 0
+		}
+		closed_wv := DarwinWebView{
+			closed:     true
+			bridge_ctx: unsafe { nil }
+		}
+		mut err_count := 0
+		closed_wv.set_enabled('save', false) or { err_count++ }
+		closed_wv.set_checked('autosave', true) or { err_count++ }
+		closed_wv.set_accelerator('save', 'Ctrl+S') or { err_count++ }
+		closed_wv.set_accelerators({
+			'save': 'Ctrl+K'
+		}) or { err_count++ }
+		assert err_count == 4
+	} $else $if windows {
+		unsafe {
+			assert C.vulpi_wv2_menu_update_item_enabled(nil, c'save', 1) == 0
+			assert C.vulpi_wv2_menu_update_item_checked(nil, c'autosave', 1) == 0
+			assert C.vulpi_wv2_menu_update_item_accelerator(nil, c'save', c'Ctrl+S') == 0
+			assert C.vulpi_wv2_menu_update_accelerators(nil, nil, nil, 0) == 0
+		}
+		closed_wv := WindowsWebView{
+			closed:     true
+			bridge_ctx: unsafe { nil }
+		}
+		mut err_count := 0
+		closed_wv.set_enabled('save', false) or { err_count++ }
+		closed_wv.set_checked('autosave', true) or { err_count++ }
+		closed_wv.set_accelerator('save', 'Ctrl+S') or { err_count++ }
+		closed_wv.set_accelerators({
+			'save': 'Ctrl+K'
+		}) or { err_count++ }
+		assert err_count == 4
+	}
+}
+
+fn test_menu_accelerator_mode_about_icon_scale_and_v_action_handler() ! {
+	// #229: AcceleratorMode parsing and MenuItem flattening.
+	assert parse_accelerator_mode('')! == .default
+	assert parse_accelerator_mode('default')! == .default
+	assert parse_accelerator_mode('none')! == .none
+	assert parse_accelerator_mode('off')! == .none
+	assert parse_accelerator_mode('display_only')! == .display_only
+	assert parse_accelerator_mode('display-only')! == .display_only
+
+	mut bad_mode := false
+	parse_accelerator_mode('bogus') or {
+		assert err is InvalidConfigError
+		bad_mode = true
+	}
+	assert bad_mode
+
+	items := [
+		MenuItem{
+			kind:     .submenu
+			label:    'Edit'
+			children: [
+				MenuItem{
+					id:               'undo_display'
+					role:             .undo
+					accelerator_mode: .display_only
+					emit_event_only:  true
+				},
+				MenuItem{
+					id:               'paste_none'
+					role:             .paste
+					accelerator:      'CmdOrCtrl+V'
+					accelerator_mode: .none
+				},
+				MenuItem{
+					id:               'new_window'
+					label:            'New Window'
+					accelerator:      'CmdOrCtrl+N'
+					accelerator_mode: .default
+				},
+			]
+		},
+	]
+	prepared := prepare_menu_owned(items, true)!
+	assert prepared.entries.len == 4
+	assert prepared.entries[1].accelerator_mode == int(AcceleratorMode.display_only)
+	assert prepared.entries[2].accelerator_mode == int(AcceleratorMode.none)
+	// Mode `.none` clears even an explicitly supplied accelerator.
+	assert unsafe { cstring_to_vstring(prepared.entries[2].accelerator) } == ''
+	assert prepared.entries[3].accelerator_mode == int(AcceleratorMode.default)
+	assert unsafe { cstring_to_vstring(prepared.entries[3].accelerator) } == 'CmdOrCtrl+N'
+
+	// Stored-tree mutations preserve accelerator_mode.
+	key := u64(443322)
+	store_menu_tree(key, items)
+	defer { store_menu_tree(key, []MenuItem{}) }
+	updated := mutate_stored_menu_tree(key, 'undo_display', .set_enabled, '', false)!
+	assert updated[0].children[0].accelerator_mode == .display_only
+	assert updated[0].children[1].accelerator_mode == .none
+
+	// #229: About icon target sizing scales down only above 128 px preserving aspect ratio.
+	w1, h1 := compute_about_icon_target_size(64, 32, 128)
+	assert w1 == 64 && h1 == 32
+	w2, h2 := compute_about_icon_target_size(128, 128, 128)
+	assert w2 == 128 && h2 == 128
+	w3, h3 := compute_about_icon_target_size(256, 128, 128)
+	assert w3 == 128 && h3 == 64
+	w4, h4 := compute_about_icon_target_size(100, 400, 128)
+	assert w4 == 32 && h4 == 128
+
+	// #230: V-side menu action callback fires without requiring a webview page round trip.
+	clear_menu_action_callbacks()
+	defer { clear_menu_action_callbacks() }
+	mut fired := []string{}
+	mut fired_ptr := &fired
+	on_menu_action(fn [mut fired_ptr] (id string) {
+		unsafe {
+			*fired_ptr << id
+		}
+	})
+	dispatch_menu_action('new_window')
+	dispatch_menu_action('settings')
+	assert fired == ['new_window', 'settings']
+}

@@ -11,7 +11,7 @@ $if windows {
 	@[typedef]
 	struct C.VulpiSidecarWinSpawnResult {
 	mut:
-		pid            int
+		pid            i32
 		process_handle voidptr
 		job_handle     voidptr
 		stdin_handle   voidptr
@@ -20,48 +20,13 @@ $if windows {
 		err_msg        [256]u8
 	}
 
-	fn C.vulpi_sidecar_win_spawn(app_path &u16, cmd_line &u16, env_block voidptr, working_dir &u16, mandatory int, max_mem u64, max_procs u64, max_cpu u64, out &C.VulpiSidecarWinSpawnResult) int
-	fn C.vulpi_sidecar_win_write(h voidptr, buf voidptr, len uint) int
-	fn C.vulpi_sidecar_win_read(h voidptr, buf voidptr, cap uint) int
-	fn C.vulpi_sidecar_win_wait(proc voidptr, exit_code &int) int
+	fn C.vulpi_sidecar_win_spawn(app_path &u16, cmd_line &u16, env_block voidptr, working_dir &u16, mandatory i32, max_mem u64, max_procs u64, max_cpu u64, out &C.VulpiSidecarWinSpawnResult) i32
+	fn C.vulpi_sidecar_win_write(h voidptr, buf voidptr, len uint) i32
+	fn C.vulpi_sidecar_win_write_cancellable(h voidptr, buf voidptr, len uint, cancelled &i32) i32
+	fn C.vulpi_sidecar_win_read(h voidptr, buf voidptr, cap uint) i32
+	fn C.vulpi_sidecar_win_wait(proc voidptr, exit_code &i32) i32
 	fn C.vulpi_sidecar_win_terminate_tree(job voidptr, proc voidptr)
 	fn C.vulpi_sidecar_win_close_handle(h voidptr)
-
-	// quote_windows_arg quotes a Windows CreateProcessW argument token cleanly.
-	fn quote_windows_arg(arg string) string {
-		if arg.len == 0 {
-			return '""'
-		}
-		needs_quote := arg.contains_any(' \t\n\v"')
-		if !needs_quote {
-			return arg
-		}
-		mut out := []u8{cap: arg.len + 8}
-		out << `"`
-		mut backslashes := 0
-		for ch in arg.bytes() {
-			if ch == `\\` {
-				backslashes++
-			} else if ch == `"` {
-				for _ in 0 .. (backslashes * 2 + 1) {
-					out << `\\`
-				}
-				out << `"`
-				backslashes = 0
-			} else {
-				for _ in 0 .. backslashes {
-					out << `\\`
-				}
-				backslashes = 0
-				out << ch
-			}
-		}
-		for _ in 0 .. (backslashes * 2) {
-			out << `\\`
-		}
-		out << `"`
-		return out.bytestr()
-	}
 
 	// build_windows_env_block creates a double-NUL-terminated UTF-16 block.
 	fn build_windows_env_block(env []string) []u16 {
@@ -96,11 +61,7 @@ $if windows {
 		}
 		confinement.validate_policy(policy)!
 
-		mut quoted_args := [quote_windows_arg(cfg.executable)]
-		for a in cfg.args {
-			quoted_args << quote_windows_arg(a)
-		}
-		cmd_str := quoted_args.join(' ')
+		cmd_str := validate_windows_command_line(cfg.executable, cfg.args)!
 		env_block := build_windows_env_block(cfg.env)
 		wd_wide := if cfg.working_dir != '' {
 			cfg.working_dir.to_wide()
@@ -110,7 +71,7 @@ $if windows {
 		mut res := C.VulpiSidecarWinSpawnResult{}
 		rc := unsafe {
 			C.vulpi_sidecar_win_spawn(cfg.executable.to_wide(), cmd_str.to_wide(),
-				voidptr(env_block.data), wd_wide, if policy.mandatory { 1 } else { 0 },
+				voidptr(env_block.data), wd_wide, if policy.mandatory { i32(1) } else { i32(0) },
 				policy.max_memory_bytes, policy.max_processes, policy.max_cpu_seconds, &res)
 		}
 		if rc != 0 {
@@ -122,8 +83,8 @@ $if windows {
 			})
 		}
 		return SpawnedChild{
-			pid:           res.pid
-			pgid:          res.pid
+			pid:           int(res.pid)
+			pgid:          int(res.pid)
 			proc_handle:   res.process_handle
 			job_handle:    res.job_handle
 			stdin_handle:  res.stdin_handle
@@ -133,22 +94,35 @@ $if windows {
 	}
 
 	fn platform_write_pipe(child &SpawnedChild, data []u8) !int {
+		return platform_write_pipe_cancellable(child, data, unsafe { nil })
+	}
+
+	fn platform_write_pipe_cancellable(child &SpawnedChild, data []u8, cancelled &i32) !int {
 		if data.len == 0 {
 			return 0
 		}
-		n := unsafe { C.vulpi_sidecar_win_write(child.stdin_handle, data.data, uint(data.len)) }
+		n := unsafe {
+			C.vulpi_sidecar_win_write_cancellable(child.stdin_handle, data.data, uint(data.len),
+				cancelled)
+		}
+		if n == -3 {
+			return error('vulpi.plugins.sidecar: stdin write cancelled')
+		}
+		if n == -2 {
+			return error('vulpi.plugins.sidecar: stdin pipe closed (EPIPE)')
+		}
 		if n < 0 {
 			return error('vulpi.plugins.sidecar: Windows stdin write failed')
 		}
-		return n
+		return int(n)
 	}
 
 	fn platform_read_stdout(child &SpawnedChild, mut buf []u8) int {
-		return unsafe { C.vulpi_sidecar_win_read(child.stdout_handle, buf.data, uint(buf.len)) }
+		return int(unsafe { C.vulpi_sidecar_win_read(child.stdout_handle, buf.data, uint(buf.len)) })
 	}
 
 	fn platform_read_stderr(child &SpawnedChild, mut buf []u8) int {
-		return unsafe { C.vulpi_sidecar_win_read(child.stderr_handle, buf.data, uint(buf.len)) }
+		return int(unsafe { C.vulpi_sidecar_win_read(child.stderr_handle, buf.data, uint(buf.len)) })
 	}
 
 	fn platform_close_stdin(mut child SpawnedChild) {
@@ -173,13 +147,21 @@ $if windows {
 	}
 
 	fn platform_wait_child(child &SpawnedChild) !ChildWaitOutcome {
-		mut code := 0
+		mut code := i32(0)
 		if unsafe { C.vulpi_sidecar_win_wait(child.proc_handle, &code) } != 0 {
 			return error('vulpi.plugins.sidecar: WaitForSingleObject failed')
 		}
 		return ChildWaitOutcome{
-			exit_code: code
+			exit_code: int(code)
 		}
+	}
+
+	fn platform_wait_child_nowait(child &SpawnedChild) ! {
+		_ = platform_wait_child(child)!
+	}
+
+	fn platform_reap_child(child &SpawnedChild) !ChildWaitOutcome {
+		return platform_wait_child(child)
 	}
 
 	fn platform_terminate_tree(child &SpawnedChild) ! {

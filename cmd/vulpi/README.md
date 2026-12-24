@@ -26,13 +26,13 @@ vulpi info [--json]                 Print framework metadata and synced CLI vers
 vulpi capabilities [--json]         Print deny-by-default capability policy
 vulpi version [--json]              Print CLI version (also --version / -V)
 vulpi init [name] [flags]           Delegate project scaffolding strictly to create-vlang-app or create-node-app
-vulpi build [path] [flags]          Build V binary (--profile dev|release, --target), run frontend build,
+vulpi build [path] [flags]          Build V binary (--profile dev|release, --target <os|os-arch|mobile>), run frontend build,
                                     embed dist/ into vulpi://app/, stage WebView2 DLL
-vulpi dev [path] [--devtools]       Watch source files, coordinate .vulpi/dev-url HMR, rebuild, and restart
+vulpi dev [path] [--devtools]       Watch source/native files, coordinate .vulpi/dev-url HMR, rebuild, and restart
 vulpi run [path] [--json]           Run the built application (building first if missing)
 vulpi test [path] [--prod] [--json] Run project tests
 vulpi check [path] [--json]         Validate JSON schemas, verify formatting, and run project tests
-vulpi lint [path] [--json]          Run v fmt, v vet, tools/audit_public_docs.py, and capability manifest checks
+vulpi lint [path] [--json]          Run v fmt, v vet, tools/audit_public_docs.vsh, and capability manifest checks
 vulpi bundle [path] [flags]         Bundle into target/bundle or target/package
                                     (--format bundle|deb|appimage|rpm|tar.gz|app|dmg|pkg|windows|nsis|msi)
 vulpi package [path] [flags]        Build OS packages + SHA256SUMS + CycloneDX/SPDX SBOMs
