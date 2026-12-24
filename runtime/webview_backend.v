@@ -1454,7 +1454,10 @@ pub fn (mut b WebviewBackend) create_window_with(opts WindowCreateOptions) !int 
 	b.next_id++
 	b.mu.unlock()
 
-	mut b_ref := b
+	// `b` is a `mut` receiver: `mut b_ref := b` would capture a copy of the
+	// backend in the closures below (view ids, page loads, dropped paths,
+	// notifications, and mobile lifecycle state would be recorded on the copy).
+	mut b_ref := &b
 	user_page_load := b.cfg.on_page_load
 	user_ready := b.cfg.on_webview_ready
 	wv_cfg := webview.Config{
@@ -1507,18 +1510,14 @@ pub fn (mut b WebviewBackend) create_window_with(opts WindowCreateOptions) !int 
 				view.attach_async_queue(mut b.queue)
 			}
 		}
-		webview.set_mobile_lifecycle_handler(fn [mut b_ref] (ev platform.MobileLifecycleEvent) {
-			b_ref.on_mobile_lifecycle_event(ev)
-		})
+		webview.set_mobile_lifecycle_handler(b.mobile_lifecycle_handler())
 	} $else $if ios {
 		if b.queue != unsafe { nil } {
 			if mut view is webview.IosWebView {
 				view.attach_async_queue(mut b.queue)
 			}
 		}
-		webview.set_mobile_lifecycle_handler(fn [mut b_ref] (ev platform.MobileLifecycleEvent) {
-			b_ref.on_mobile_lifecycle_event(ev)
-		})
+		webview.set_mobile_lifecycle_handler(b.mobile_lifecycle_handler())
 	}
 	b.mu.lock()
 	b.views[id] = view
@@ -3918,7 +3917,7 @@ fn (mut b WebviewBackend) ensure_darwin_terminate_hook() {
 	b.darwin_terminate_hook_registered = true
 	b.mu.unlock()
 	$if darwin {
-		mut b_ref := unsafe { b }
+		mut b_ref := &b
 		webview.register_darwin_terminate_hook(fn [mut b_ref] () {
 			b_ref.run_cleanup_hooks()
 		})
@@ -4005,7 +4004,7 @@ pub fn (mut b WebviewBackend) bind_window_adapters(ads hosts.Bindings) {
 			registry: b.asset_registry
 		})
 	}
-	mut self_ptr := b
+	mut self_ptr := &b
 	ads.set_channel_emitter(fn [mut self_ptr] (channel_id string, kind ipc.ChannelEventKind, payload_json string) {
 		self_ptr.emit_channel(0, channel_id, kind, payload_json) or {}
 	})
@@ -4273,6 +4272,15 @@ pub fn (mut b WebviewBackend) is_mobile_paused() bool {
 	b.mu.lock()
 	defer { b.mu.unlock() }
 	return b.mobile_paused
+}
+
+// mobile_lifecycle_handler returns the native lifecycle callback registered by
+// `create_window_with` on Android and iOS; it updates this backend, not a copy.
+pub fn (mut b WebviewBackend) mobile_lifecycle_handler() webview.MobileLifecycleCallback {
+	mut b_ref := &b
+	return fn [mut b_ref] (ev platform.MobileLifecycleEvent) {
+		b_ref.on_mobile_lifecycle_event(ev)
+	}
 }
 
 // on_mobile_lifecycle_event maps Android Activity and iOS UIApplication
